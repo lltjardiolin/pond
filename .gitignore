@@ -1,0 +1,72 @@
+# --- build and tool output ---
+.venv/
+__pycache__/
+node_modules/
+dist/
+*.pyc
+.pytest_cache/
+.ruff_cache/
+*.log
+*.tmp
+*.swp
+*~
+.DS_Store
+/tmp/
+scratch/
+*.scratch.*
+
+# --- your install's private settings (examples are committed next to them) ---
+# Environment: every UACC_* setting (see .env.example).
+.env
+.env.*
+*.env
+!.env.example
+!**/*.env.example
+!backend/tests/data/test.env
+frontend/.env.local
+# Agents, gateways and instance settings (see config/integrations.example.json).
+config/*
+!config/integrations.example.json
+!config/README.md
+# Secrets: keys, tokens, vault and database passwords, SSH keys, certificates.
+.secrets/
+secrets/
+*.cred
+*.key
+*.pem
+*.p12
+*.vault
+id_ed25519*
+id_rsa*
+# Probe records, vault and memory data, uploads (they live in the state directory, never in the tree).
+*.probe.json
+vault-data/
+graph-data/
+data/
+!backend/tests/data/
+
+# --- deploy files for your own hosts (generic templates are deploy/**/*.example) ---
+deploy/*
+!deploy/README.md
+!deploy/systemd/
+!deploy/caddy/
+!deploy/openclaw/
+!deploy/ssh/
+# The memory graph job (units, proxy, probe, lock file); its runbook stays out of the export (export-exclude.txt).
+!deploy/release32a/
+deploy/systemd/*
+deploy/caddy/*
+deploy/openclaw/*
+deploy/ssh/*
+!deploy/**/*.example
+# Gateway, API, MCP and connector settings for real hosts.
+*.caddy
+Caddyfile*
+mcp*.json
+.mcp.json
+connector*.json
+
+# --- private notes and tooling ---
+.superpowers/
+.claude/
+scripts/*.local

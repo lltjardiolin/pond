@@ -1,0 +1,190 @@
+#!/usr/bin/env python3
+"""Check that a tree is safe to publish: no private strings, accounts, hosts, secrets or stray binaries.
+
+    scripts/publish-check            the files that would be published: git ls-files (plus new, not ignored files)
+                                     minus scripts/export-exclude.txt
+    scripts/publish-check DIR        every file under DIR (for example the export made by scripts/export-public)
+
+Options: --denylist FILE (default scripts/publish-denylist.local, falling back to the .example with a warning).
+Exit status 0 = clean, 1 = findings (each printed as path:line: rule: text), 2 = usage error.
+Standard library only.
+"""
+import argparse
+import fnmatch
+import ipaddress
+import re
+import subprocess
+import sys
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+REPO = HERE.parent
+MAX_BYTES = 512 * 1024
+
+# Built from pieces so this file does not trip its own check.
+TRAILERS = ["Co-" + "Authored-By", "Claude-" + "Session"]
+
+EMAIL = re.compile(r"(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]+@([A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,})(?![A-Za-z0-9-])")
+SAFE_EMAIL_DOMAINS = ("example.com", "example.org", "example.net", "users.noreply.github.com")
+SAFE_EMAIL_TLDS = (".example", ".test", ".invalid", ".localhost")
+IPV4 = re.compile(r"(?<![0-9.])(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})(?![0-9]|\.[0-9])")
+SAFE_NETS = [ipaddress.ip_network(n) for n in (
+    "0.0.0.0/8", "10.0.0.0/8", "127.0.0.0/8", "169.254.0.0/16", "172.16.0.0/12", "192.168.0.0/16",
+    "192.0.2.0/24", "198.51.100.0/24", "203.0.113.0/24", "224.0.0.0/4", "255.255.255.255/32")]
+# 100.64/10 (CGNAT, Tailscale) is NOT safe: tailnet addresses identify your devices.
+TAILNET = re.compile(r"[A-Za-z0-9-]+\.ts\.net\b|\btail[0-9a-f]{6}\b")
+SECRETS = [
+    ("private key", re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----")),
+    ("anthropic key", re.compile(r"\bsk-ant-[A-Za-z0-9_-]{16,}")),
+    ("openai key", re.compile(r"\bsk-(?:proj-)?[A-Za-z0-9]{32,}")),
+    ("github token", re.compile(r"\b(?:ghp|gho|ghs|ghu|ghr)_[A-Za-z0-9]{30,}|\bgithub_pat_[A-Za-z0-9_]{30,}")),
+    ("slack token", re.compile(r"\bxox[abprs]-[A-Za-z0-9-]{10,}")),
+    ("aws key", re.compile(r"\bAKIA[0-9A-Z]{16}\b")),
+    ("google key", re.compile(r"\bAIza[0-9A-Za-z_-]{35}\b")),
+    ("telegram bot token", re.compile(r"\b\d{8,10}:AA[A-Za-z0-9_-]{30,}\b")),
+    ("jwt", re.compile(r"\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.")),
+    ("ssh public key", re.compile(r"\bssh-(?:ed25519|rsa|dss|ecdsa-[a-z0-9-]+) AAAA[0-9A-Za-z+/]{40,}")),
+    ("fernet/vault blob", re.compile(r"\bgAAAAA[A-Za-z0-9_-]{60,}")),
+]
+# key = value with a long literal, in config-like files only (tests use obvious fakes).
+CONFIG_SUFFIXES = (".env", ".json", ".toml", ".yaml", ".yml", ".ini", ".cfg", ".conf", ".service", ".socket",
+                   ".timer", ".caddy", ".example", ".properties")
+ASSIGN = re.compile(r"(?i)\b(password|passwd|secret|api[_-]?key|access[_-]?token|auth[_-]?token|private[_-]?key)"
+                    r"[\"']?\s*[=:]\s*[\"']?([A-Za-z0-9/+_=.-]{16,})")
+PLACEHOLDER = re.compile(r"(?i)example|your|changeme|placeholder|xxxx|\.\.\.|<|/absolute/path|^\$")
+
+
+def read_list(path: Path) -> list[str]:
+    if not path.exists():
+        return []
+    return [ln.strip() for ln in path.read_text().splitlines() if ln.strip() and not ln.lstrip().startswith("#")]
+
+
+def compile_denylist(lines: list[str]) -> list[tuple[str, re.Pattern]]:
+    out = []
+    for ln in lines:
+        if ln.startswith("re:"):
+            out.append((ln, re.compile(ln[3:])))
+        elif ln.startswith("wordi:"):
+            out.append((ln, re.compile(r"(?<![A-Za-z0-9])" + re.escape(ln[6:]) + r"(?![A-Za-z0-9])", re.I)))
+        elif ln.startswith("word:"):
+            out.append((ln, re.compile(r"(?<![A-Za-z0-9])" + re.escape(ln[5:]) + r"(?![A-Za-z0-9])")))
+        else:
+            out.append((ln, re.compile(re.escape(ln), re.I)))
+    return out
+
+
+def excluded(rel: str, patterns: list[str]) -> bool:
+    for p in patterns:
+        if p.endswith("/") and (rel + "/").startswith(p):
+            return True
+        if rel == p or fnmatch.fnmatch(rel, p):
+            return True
+    return False
+
+
+def tree_files(root: Path | None) -> tuple[Path, list[str]]:
+    if root is not None:
+        return root, sorted(str(p.relative_to(root)) for p in root.rglob("*")
+                            if p.is_file() and ".git" not in p.relative_to(root).parts)
+    out = subprocess.run(["git", "-C", str(REPO), "ls-files", "--cached", "--others", "--exclude-standard", "-z"],
+                         capture_output=True, check=True).stdout.decode()
+    excludes = read_list(HERE / "export-exclude.txt")
+    return REPO, sorted(f for f in out.split("\0") if f and (REPO / f).is_file() and not excluded(f, excludes))
+
+
+def safe_ip(text: str) -> bool:
+    try:
+        ip = ipaddress.ip_address(text)
+    except ValueError:
+        return True  # not an address (an octet over 255): a version number or similar
+    return any(ip in n for n in SAFE_NETS)
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    ap.add_argument("dir", nargs="?", type=Path)
+    ap.add_argument("--denylist", type=Path, default=HERE / "publish-denylist.local")
+    ap.add_argument("--quiet", action="store_true")
+    args = ap.parse_args()
+    if args.dir is not None and not args.dir.is_dir():
+        print(f"not a directory: {args.dir}", file=sys.stderr)
+        return 2
+
+    deny_file = args.denylist
+    if not deny_file.exists():
+        print(f"warning: {deny_file} not found; using the generic {HERE / 'publish-denylist.example'} "
+              "(copy it and list your private strings)", file=sys.stderr)
+        deny_file = HERE / "publish-denylist.example"
+    deny = compile_denylist(read_list(deny_file))
+    allow = [re.compile(a) for a in read_list(HERE / "publish-allow.txt")]
+    binaries = {ln.split()[0] for ln in read_list(HERE / "publish-binaries.txt")}
+
+    root, files = tree_files(args.dir)
+    findings: list[str] = []
+
+    def flag(rel: str, n: int, rule: str, text: str) -> None:
+        if any(a.search(text) for a in allow):
+            return
+        findings.append(f"{rel}:{n}: {rule}: {text[:120]}")
+
+    for rel in files:
+        path = root / rel
+        for label, pat in deny:  # file names too
+            if pat.search(rel):
+                flag(rel, 0, f"denylisted name ({label})", rel)
+        data = path.read_bytes()
+        is_binary = b"\0" in data[:8192]
+        if is_binary or len(data) > MAX_BYTES:
+            if rel not in binaries:
+                flag(rel, 0, "binary or large file not in scripts/publish-binaries.txt", f"{len(data)} bytes")
+            if is_binary:
+                continue
+        try:
+            text = data.decode("utf-8")
+        except UnicodeDecodeError:
+            flag(rel, 0, "not UTF-8 text", rel)
+            continue
+        lockfile = "lock" in Path(rel).name
+        config_like = rel.endswith(CONFIG_SUFFIXES) or Path(rel).name.startswith(".env")
+        for n, line in enumerate(text.splitlines(), 1):
+            for label, pat in deny:
+                if lockfile and len(label.split(":", 1)[-1]) < 6:
+                    continue  # short words occur by chance inside lock-file hashes
+                for m in pat.finditer(line):
+                    flag(rel, n, f"denylisted ({label})", m.group(0))
+            if lockfile:
+                continue
+            for t in TRAILERS:
+                if t.lower() in line.lower():
+                    flag(rel, n, "commit trailer", t)
+            for m in EMAIL.finditer(line):
+                dom = m.group(1).lower()
+                local = m.group(0).split("@", 1)[0].lower()
+                if dom.endswith(SAFE_EMAIL_DOMAINS) or dom.endswith(SAFE_EMAIL_TLDS) or local in ("noreply", "no-reply"):
+                    continue
+                flag(rel, n, "email outside example.com", m.group(0))
+            for m in IPV4.finditer(line):
+                if not safe_ip(m.group(0)):
+                    flag(rel, n, "public or tailnet IP", m.group(0))
+            for m in TAILNET.finditer(line):
+                flag(rel, n, "tailnet name", m.group(0))
+            for label, pat in SECRETS:
+                for m in pat.finditer(line):
+                    flag(rel, n, f"secret ({label})", m.group(0)[:24] + "...")
+            if config_like:
+                for m in ASSIGN.finditer(line):
+                    if not PLACEHOLDER.search(m.group(2)):
+                        flag(rel, n, "secret-looking value in config", m.group(1) + "=...")
+
+    if findings:
+        print("\n".join(findings))
+        print(f"\npublish-check: FAIL, {len(findings)} finding(s) in {len(files)} files under {root}", file=sys.stderr)
+        return 1
+    if not args.quiet:
+        print(f"publish-check: OK, {len(files)} files under {root} (denylist: {deny_file.name}, {len(deny)} entries)")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

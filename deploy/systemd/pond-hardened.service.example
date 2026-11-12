@@ -1,0 +1,46 @@
+# Pond as a dedicated, locked-down system user (recommended once it works). Assumes:
+#   - a `pond` system user and group, state in /var/lib/pond, config in /etc/pond (pond.env, integrations.json)
+#   - a release tree at /opt/pond/current (backend/, frontend/dist, venv/) built from a commit you reviewed
+#   - migrations run separately with the owner database role (`uacc-admin migrate`), the app as a least-privilege role
+# Copy to /etc/systemd/system/pond.service and adjust.
+[Unit]
+Description=Pond command center (pond user, 127.0.0.1:9140)
+After=network-online.target postgresql.service
+Wants=network-online.target
+
+[Service]
+User=pond
+Group=pond
+WorkingDirectory=/opt/pond/current/backend
+Environment=HOME=/var/lib/pond LANG=C.UTF-8 UACC_ENV_FILE=/etc/pond/pond.env UACC_SECRETS_DIR=/var/lib/pond
+# Optional: the Claude CLI for subscription sign-in, and the OpenClaw bridge socket (pond-openclaw.socket).
+#Environment=UACC_CLAUDE_BIN=/var/lib/pond/.local/bin/claude UACC_OPENCLAW_SOCKET=/run/pond-openclaw/openclaw.sock
+ExecStart=/opt/pond/current/venv/bin/python -m uvicorn --factory uacc.main:create_app --host 127.0.0.1 --port 9140 --proxy-headers --forwarded-allow-ips 127.0.0.1
+Restart=on-failure
+RestartSec=5
+CPUQuota=100%
+MemoryHigh=1536M
+MemoryMax=2G
+IOWeight=50
+UMask=0077
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectHome=yes
+ProtectSystem=strict
+ReadWritePaths=/var/lib/pond
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictSUIDSGID=yes
+RestrictRealtime=yes
+LockPersonality=yes
+CapabilityBoundingSet=
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+SystemCallArchitectures=native
+
+[Install]
+WantedBy=multi-user.target

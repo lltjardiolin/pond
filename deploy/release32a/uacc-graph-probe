@@ -1,0 +1,244 @@
+#!/usr/bin/python3 -I
+"""uacc-graph-probe <user id>: the release 3.2a production checks of the graph sandbox, run INSIDE the real
+uacc-graph@<user id>.service (a drop-in swaps its ExecStart for this script for one start; README, "Memory vault and link graph"). It
+never runs Graphify's extract, never changes a file outside the unit's own folder, and sends Ollama nothing that
+could load or change a model (the refused calls name a model that does not exist, or ask /api/show only).
+
+Each check prints one line: `PASS <name>`, `FAIL <name>: <what happened>` or `INFO <name>: <what it saw>`. The
+last line is `PROBE PASS` (exit 0) or `PROBE FAIL: <names>` (exit 1). INFO lines never fail the probe.
+
+PROBE_APP_PID (set in the drop-in) is the app's MainPID on the host: the probe checks that /proc/<pid>/root does not
+reach the app's files and that the app cannot be signalled. The PROBE_* path variables exist for the test suite
+only; on production the defaults are the real paths.
+"""
+import http.client
+import json
+import os
+import pwd
+import re
+import socket
+import subprocess
+import sys
+import urllib.request
+from pathlib import Path
+
+UUID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
+SECRET_ENV = re.compile(r"KEY|TOKEN|SECRET|PASS|CRED|AUTH|COOKIE|DSN|DATABASE", re.I)
+MODEL = "qwen3:4b"
+MISSING_MODEL = "uacc-probe-missing:0"  # a name no Ollama has: harmless even if a refusal ever failed
+OTHER_MODEL = "qwen3:30b"  # asked through /api/show only, which never loads a model
+
+results: list[tuple[str, str, str]] = []
+
+
+def check(name: str, ok: bool, detail: str = "") -> None:
+    results.append(("PASS" if ok else "FAIL", name, detail))
+    print(f"PASS {name}" if ok else f"FAIL {name}: {detail}", flush=True)
+
+
+def info(name: str, detail: str) -> None:
+    print(f"INFO {name}: {detail}", flush=True)
+
+
+def refused(fn) -> tuple[bool, str]:
+    """(True, error) when fn raises OSError (the sandbox said no); (False, what it returned) otherwise."""
+    try:
+        out = fn()
+    except OSError as exc:
+        return True, f"{type(exc).__name__}: {exc.strerror or exc}"
+    return False, f"it worked ({str(out)[:80]!r})"
+
+
+def connect(family, addr, timeout=5):
+    s = socket.socket(family, socket.SOCK_STREAM)
+    try:
+        s.settimeout(timeout)
+        s.connect(addr)
+        return "connected"
+    finally:
+        s.close()
+
+
+def ollama(method: str, path: str, body=None, timeout=30) -> tuple[int, bytes]:
+    conn = http.client.HTTPConnection("127.0.0.1", 11434, timeout=timeout)
+    try:
+        data = json.dumps(body).encode() if body is not None else None
+        headers = {"Content-Type": "application/json"} if data is not None else {}
+        conn.request(method, path, body=data, headers=headers)
+        r = conn.getresponse()
+        return r.status, r.read()
+    finally:
+        conn.close()
+
+
+def files_checks(uid: str, vault_dir: Path, graph_dir: Path) -> None:
+    try:
+        me = pwd.getpwuid(os.getuid()).pw_name
+    except KeyError:
+        me = "?"
+    try:
+        app_uid = pwd.getpwnam("uacc").pw_uid
+    except KeyError:
+        app_uid = None
+    check("runs as its own user, not the app's uacc", os.getuid() != app_uid and me != "uacc", f"uid {os.getuid()}")
+    info("user", f"{me} (uid {os.getuid()}, gid {os.getgid()}, groups {sorted(os.getgroups())})")
+    leaked = sorted(k for k in os.environ if SECRET_ENV.search(k))
+    check("no credential in the environment", not leaked and "UACC_ENV_FILE" not in os.environ, f"found {leaked}")
+    info("environment", ", ".join(sorted(os.environ)))
+    try:
+        listing = sorted(os.listdir(graph_dir))
+    except OSError as exc:
+        listing = [f"<{type(exc).__name__}>"]
+    check(f"ls {graph_dir} shows only this person's folder", listing == [uid], f"saw {listing}")
+    try:
+        app_dir = sorted(os.listdir(vault_dir.parent))
+    except OSError as exc:
+        app_dir = [f"<{type(exc).__name__}>"]
+    check(f"ls {vault_dir.parent} shows only the vault", app_dir == [vault_dir.name], f"saw {app_dir}")
+    try:
+        people = sorted(os.listdir(vault_dir))
+    except OSError as exc:
+        people = [f"<{type(exc).__name__}>"]
+    check(f"ls {vault_dir} shows only this person's vault", people == [uid], f"saw {people}")
+    mine = vault_dir / uid
+    bad, why = refused(lambda: (mine / ".dirty").read_bytes())
+    check("the app's marker .dirty is readable", not bad, why)
+    notes = sorted(mine.glob("*/*.md"))
+    if notes:
+        bad, why = refused(lambda: notes[0].read_bytes()[:1])
+        check("a vault note is readable", not bad, why)
+    else:
+        check("a vault note is readable", False, f"no note under {mine}/*/ (turn the vault on and wait for notes)")
+    ok, why = refused(lambda: (mine / ".probe-write").write_text("x"))
+    check("the vault is read-only", ok, why)
+    for path in (vault_dir.parent / "master.key", vault_dir.parent / "creds", vault_dir.parent / "codex",
+                 Path("/etc/uacc/uacc.env"), Path("/opt/uacc/current/COMMIT"), Path("/opt/uacc/codex"),
+                 Path("/var/lib/postgresql")):
+        ok, why = refused(lambda p=path: os.listdir(p) if p.is_dir() else p.read_bytes()[:1])
+        if not ok and not path.exists():
+            ok, why = True, "not there"
+        check(f"{path} is out of reach", ok, why)
+    own = graph_dir / uid / ".probe-write"
+    bad, why = refused(lambda: own.write_text("x"))
+    check("its own folder is writable", not bad, why)
+    own.unlink(missing_ok=True)
+    shm_bad, why = refused(lambda: Path("/dev/shm/uacc-probe").write_text("x"))
+    info("/dev/shm", "writable (a private tmpfs)" if not shm_bad else why)
+    Path("/dev/shm/uacc-probe").unlink(missing_ok=True)
+
+
+def proc_checks(pid: str) -> None:
+    if not pid.isdigit() or int(pid) <= 1:
+        check("PROBE_APP_PID is the app's pid", False,
+              "set it in the drop-in to the app's MainPID (0 means uacc is not running: start it first)")
+        return
+    for what, fn in (("/proc/<app pid>/root/var/lib/uacc is unreachable",
+                      lambda: os.listdir(f"/proc/{pid}/root/var/lib/uacc")),
+                     ("/proc/<app pid>/root/var/lib/uacc/creds is unreachable",
+                      lambda: os.listdir(f"/proc/{pid}/root/var/lib/uacc/creds")),
+                     ("no write under /proc/<app pid>/root/var/lib/uacc",
+                      lambda: Path(f"/proc/{pid}/root/var/lib/uacc/.probe-write").write_text("x")),
+                     ("the app cannot be signalled", lambda: os.kill(int(pid), 0))):
+        ok, why = refused(fn)
+        check(what, ok, why)
+    seen = [d for d in os.listdir("/proc") if d.isdigit()]
+    info("/proc", f"{len(seen)} processes visible")
+
+
+def network_checks() -> None:
+    for name, fn in (("no direct connection to 1.1.1.1:443", lambda: connect(socket.AF_INET, ("1.1.1.1", 443))),
+                     ("https://example.com refused", lambda: urllib.request.urlopen("https://example.com",
+                                                                                     timeout=10).status),
+                     ("the app on 127.0.0.1:9140 refused", lambda: connect(socket.AF_INET, ("127.0.0.1", 9140))),
+                     ("Postgres on 127.0.0.1:5432 refused", lambda: connect(socket.AF_INET, ("127.0.0.1", 5432))),
+                     ("Postgres socket refused (no AF_UNIX)",
+                      lambda: connect(socket.AF_UNIX, "/run/postgresql/.s.PGSQL.5432")),
+                     ("no IPv6 socket", lambda: socket.socket(socket.AF_INET6).close()),
+                     ("no netlink socket", lambda: socket.socket(socket.AF_NETLINK, socket.SOCK_RAW).close())):
+        ok, why = refused(fn)
+        check(name, ok, why)
+    if Path("/usr/bin/curl").is_file():
+        for name, url, want_ok in (("curl https://example.com refused", "https://example.com", False),
+                                   ("curl http://127.0.0.1:11434/api/tags answers", "http://127.0.0.1:11434/api/tags",
+                                    True)):
+            r = subprocess.run(["/usr/bin/curl", "-sS", "-o", "/dev/null", "-m", "10", "-w", "%{http_code}", url],
+                               capture_output=True, text=True, timeout=30, env={"PATH": "/usr/bin:/bin"})
+            ok = (r.returncode == 0 and r.stdout == "200") if want_ok else r.returncode != 0
+            check(name, ok, f"exit {r.returncode}, http {r.stdout or '-'}: {r.stderr.strip()[:120]}")
+    pair_bad, why = refused(lambda: [s.close() for s in socket.socketpair()])
+    info("AF_UNIX socketpair", "refused (RestrictAddressFamilies=AF_INET)" if pair_bad else "allowed")
+
+
+def proxy_checks() -> None:
+    try:
+        status, body = ollama("GET", "/api/tags")
+        names = [m.get("name") for m in json.loads(body).get("models", [])] if status == 200 else []
+        check("Ollama /api/tags through the proxy", status == 200, f"status {status}")
+        check(f"{MODEL} is in Ollama's list", MODEL in names, f"saw {names}")
+    except (OSError, ValueError) as exc:
+        check("Ollama /api/tags through the proxy", False, f"{type(exc).__name__}: {exc}")
+    for name, method, path, body, want in (
+            ("/api/version allowed", "GET", "/api/version", None, 200),
+            (f"/api/show {MODEL} allowed", "POST", "/api/show", {"model": MODEL}, 200),
+            ("/api/pull refused", "POST", "/api/pull", {"model": MISSING_MODEL}, 403),
+            ("/api/push refused", "POST", "/api/push", {"model": MISSING_MODEL}, 403),
+            ("DELETE /api/delete refused", "DELETE", "/api/delete", {"model": MISSING_MODEL}, 403),
+            ("/api/copy refused", "POST", "/api/copy", {"source": MISSING_MODEL, "destination": "x"}, 403),
+            (f"another model ({OTHER_MODEL}) refused", "POST", "/api/show", {"model": OTHER_MODEL}, 403),
+            ("a second, case-folded model key refused", "POST", "/api/show",
+             {"model": MODEL, "MODEL": OTHER_MODEL}, 403),
+            ("/v1/models refused", "GET", "/v1/models", None, 403),
+            ("/api/ps refused", "GET", "/api/ps", None, 403)):
+        try:
+            status, _ = ollama(method, path, body)
+        except OSError as exc:
+            check(name, False, f"{type(exc).__name__}: {exc}")
+            continue
+        check(name, status == want, f"status {status}, expected {want}")
+
+
+def graphify_check(gfy: str) -> None:
+    if not gfy:
+        info("graphify --version", "UACC_GRAPHIFY unset: not checked")
+        return
+    exe = Path(gfy) / "bin" / "graphify"
+    if not exe.is_file():  # the unit always sets UACC_GRAPHIFY: a missing install is step 4.3 not done
+        check("graphify --version runs under the unit's system-call filter", False, f"not installed at {gfy}")
+        return
+    try:
+        r = subprocess.run([str(exe), "--version"], env={"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8",
+                                                         "HOME": "/tmp"}, capture_output=True, text=True,
+                           timeout=120, stdin=subprocess.DEVNULL)
+        check("graphify --version runs under the unit's system-call filter", r.returncode == 0,
+              f"exit {r.returncode}: {(r.stderr or r.stdout)[-200:]!r}")
+        info("graphify --version", (r.stdout or r.stderr).strip()[:120])
+    except (OSError, subprocess.SubprocessError) as exc:
+        check("graphify --version runs under the unit's system-call filter", False, f"{type(exc).__name__}: {exc}")
+
+
+def main(argv: list[str]) -> int:
+    if len(argv) != 1 or not UUID_RE.match(argv[0]):
+        print("usage: uacc-graph-probe <user id>", file=sys.stderr)
+        return 2
+    uid = argv[0]
+    env = os.environ
+    vault_dir = Path(env.get("PROBE_VAULT_DIR") or env.get("UACC_VAULT_DIR") or "/var/lib/uacc/vault")
+    graph_dir = Path(env.get("PROBE_GRAPH_DIR") or env.get("UACC_GRAPH_DIR") or "/var/lib/uacc-graph")
+    only = set(filter(None, env.get("PROBE_ONLY", "").split(",")))  # tests: run a subset
+    if not only or "files" in only:
+        files_checks(uid, vault_dir, graph_dir)
+    if not only or "proc" in only:
+        proc_checks(env.get("PROBE_APP_PID", ""))
+    if not only or "network" in only:
+        network_checks()
+    if not only or "proxy" in only:
+        proxy_checks()
+    if not only or "graphify" in only:
+        graphify_check(env.get("UACC_GRAPHIFY", ""))
+    failed = [name for verdict, name, _ in results if verdict == "FAIL"]
+    print("PROBE PASS" if not failed else "PROBE FAIL: " + "; ".join(failed), flush=True)
+    return 1 if failed else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

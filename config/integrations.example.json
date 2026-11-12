@@ -1,0 +1,70 @@
+{
+  "_comment": "Copy to config/integrations.json (gitignored). Keys starting with _ are ignored. See README.md, Link your own agent.",
+  "instance": {
+    "owner_name": "Sam",
+    "orchestrator_name": "Orchestrator",
+    "utc_offset_minutes": 0,
+    "timezone_label": "UTC",
+    "bridge_name": "pond",
+    "connector_scope": "pond",
+    "internal_names": ["Example Co", "Example Labs"],
+    "channels": [
+      {"slug": "research", "title": "Research", "integration": "hermes-main"},
+      {"slug": "ops", "title": "Ops", "integration": "openclaw-main"},
+      {"slug": "sales", "title": "Sales", "integration": "hermes-laptop"},
+      {"slug": "general", "title": "General"}
+    ],
+    "orchestrator_notes": "",
+    "voice_lang": "en-US"
+  },
+  "integrations": [
+    {
+      "id": "hermes-main",
+      "runtime_kind": "hermes",
+      "display_name": "Research",
+      "host": "This server",
+      "operator": "Sam",
+      "base_url": "http://127.0.0.1:8642",
+      "pinned_version": "0.23.0",
+      "use_profile_prefix": true,
+      "send_verified": false,
+      "main_profile": "default",
+      "profiles": [
+        {"key": "default", "display_name": "Agent A", "role": "Orchestrator", "secret_ref": "vault:/absolute/path/.secrets/hermes-main.vault"},
+        {"key": "analyst", "display_name": "Agent B", "role": "Analytics", "secret_ref": null}
+      ]
+    },
+    {
+      "id": "hermes-laptop",
+      "runtime_kind": "hermes",
+      "display_name": "Sales",
+      "host": "Laptop (SSH tunnel)",
+      "operator": "Sam",
+      "base_url": "http://127.0.0.1:8650",
+      "pinned_version": "0.23.0",
+      "use_profile_prefix": false,
+      "send_verified": false,
+      "main_profile": "default",
+      "profiles": [
+        {"key": "default", "display_name": "Agent C", "role": "Sales and outreach", "secret_ref": "file:/absolute/path/.secrets/hermes-laptop.key"}
+      ]
+    },
+    {
+      "id": "openclaw-main",
+      "runtime_kind": "openclaw",
+      "display_name": "Ops",
+      "host": "This server",
+      "operator": "Sam",
+      "base_url": "http://127.0.0.1:18789",
+      "pinned_version": "2026.11.1",
+      "use_profile_prefix": false,
+      "status_only": true,
+      "session_send": true,
+      "send_verified": false,
+      "main_profile": "main",
+      "profiles": [
+        {"key": "main", "display_name": "Agent D", "role": "Main agent", "secret_ref": null}
+      ]
+    }
+  ]
+}

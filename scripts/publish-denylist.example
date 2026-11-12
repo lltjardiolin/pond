@@ -1,0 +1,12 @@
+# Copy to scripts/publish-denylist.local (gitignored) and list YOUR private strings: names of people and agents,
+# companies, domains, host names, user names, emails, IPs. scripts/publish-check fails when the published tree
+# contains any of them. One entry per line:
+#   text          case-insensitive substring
+#   wordi:text    case-insensitive whole word
+#   word:Text     case-sensitive whole word (for short or common words, e.g. word:SAM)
+#   re:pattern    Python regular expression (case-sensitive; add (?i) for case-insensitive)
+# Examples (made up):
+example-company.com
+wordi:agentname
+word:ACME
+re:(?i)my-laptop-[0-9]+

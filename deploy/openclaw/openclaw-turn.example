@@ -1,0 +1,36 @@
+#!/bin/bash
+# OpenClaw bridge for Pond. Socket-activated as the OpenClaw owner (pond-openclaw@.service), one connection per
+# request. Install root-owned at /usr/local/libexec/pond/openclaw-turn and set AGENT_HOME below.
+# Input line 1 is one of:
+#   <session key>                    dispatch: the rest of the input is the message for the main agent's turn
+#   @sessions <limit>                read-only: list the main agent's sessions
+#   @history <session key> <limit>   read-only: one session's messages
+# Output: the CLI's stdout, then "__UACC_EXIT__ <code>".
+# Every command is fixed here; only the validated key and limit come from the command center.
+set -u
+end() { printf '\n__UACC_EXIT__ %d\n' "$1"; exit 0; }
+AGENT_HOME=/home/YOUR_AGENT_USER   # the home of the user that owns the OpenClaw install
+IFS= read -r line || end 65
+
+node_bin=$(ls -d "$AGENT_HOME"/.nvm/versions/node/v24.*/bin 2>/dev/null | sort -V | tail -n 1)
+[ -x "$node_bin/openclaw" ] || end 69
+export HOME="$AGENT_HOME" LANG=C.UTF-8 PATH="$node_bin:/usr/bin:/bin"
+
+if [[ $line =~ ^@sessions\ ([0-9]{1,3})$ ]]; then
+  timeout 60 openclaw sessions --agent main --json --limit "${BASH_REMATCH[1]}" </dev/null 2>/dev/null
+  end $?
+fi
+if [[ $line =~ ^@history\ (agent:main:[A-Za-z0-9:._@+-]{1,200})\ ([0-9]{1,3})$ ]]; then
+  params=$(printf '{"sessionKey":"%s","limit":%d}' "${BASH_REMATCH[1]}" "${BASH_REMATCH[2]}")
+  timeout 60 openclaw gateway call chat.history --params "$params" --json </dev/null 2>/dev/null
+  end $?
+fi
+
+key=$line
+[[ $key =~ ^agent:main:uacc-[A-Za-z0-9-]{1,80}$ || $key =~ ^agent:main:(main|(telegram|discord|dashboard|openresponses):[A-Za-z0-9:._@+-]{1,180})$ ]] || end 64
+tmp=$(mktemp -d) || end 70
+trap 'rm -rf "$tmp"' EXIT
+head -c 262145 > "$tmp/msg.txt"
+[ "$(stat -c %s "$tmp/msg.txt")" -le 262144 ] || end 66
+openclaw agent --agent main --message-file "$tmp/msg.txt" --json --session-key "$key" --timeout 600 </dev/null
+end $?

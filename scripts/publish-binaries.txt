@@ -1,0 +1,11 @@
+# Binary files allowed in the public copy (scripts/publish-check fails on any other binary or any file over 512 KB).
+# path  sha256-prefix (optional; when given, the file must still match it)
+frontend/public/icons/apple-touch-icon.png
+frontend/public/icons/badge-96.png
+frontend/public/icons/favicon-32.png
+frontend/public/icons/icon-192.png
+frontend/public/icons/icon-512.png
+frontend/public/icons/maskable-512.png
+frontend/brand-src/pond-logo-source.webp
+# Large text files that are generated lock files:
+backend/uv.lock

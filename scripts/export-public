@@ -1,0 +1,67 @@
+#!/usr/bin/env bash
+# Build a clean public copy of this repository: the current tree (tracked and new, not-ignored files) minus
+# scripts/export-exclude.txt, checked by scripts/publish-check, in a fresh git repository with ONE commit.
+# Nothing is pushed and no remote is added.
+#
+#   scripts/export-public [--force] [--author "Name <email>"] [DEST]     (DEST defaults to /tmp/pond-public)
+#
+# The commit author is --author, else the first line of scripts/export-author.local (gitignored), else your git
+# user.name/user.email. The commit carries no trailers.
+set -Eeuo pipefail
+HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+REPO=$(cd "$HERE/.." && pwd)
+DEST=/tmp/pond-public FORCE=0 AUTHOR=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --force) FORCE=1 ;;
+    --author) AUTHOR=${2:?--author needs a value}; shift ;;
+    -h|--help) sed -n '2,10p' "$0"; exit 0 ;;
+    -*) echo "unknown option $1" >&2; exit 2 ;;
+    *) DEST=$1 ;;
+  esac
+  shift
+done
+if [ -z "$AUTHOR" ] && [ -f "$HERE/export-author.local" ]; then AUTHOR=$(head -n 1 "$HERE/export-author.local"); fi
+if [ -z "$AUTHOR" ]; then AUTHOR="$(git -C "$REPO" config user.name) <$(git -C "$REPO" config user.email)>"; fi
+[[ $AUTHOR =~ ^([^<>]+)\ \<([^<>@]+@[^<>]+)\>$ ]] || { echo "author must look like: Name <email>" >&2; exit 2; }
+NAME=${BASH_REMATCH[1]} EMAIL=${BASH_REMATCH[2]}
+
+case "$DEST" in /|"$REPO"|"$REPO"/*|"$HOME"|"$HOME"/) echo "refusing to export into $DEST" >&2; exit 2 ;; esac
+if [ -e "$DEST" ]; then
+  [ $FORCE = 1 ] || { echo "$DEST exists; pass --force to replace it" >&2; exit 2; }
+  rm -rf -- "$DEST"
+fi
+[ -z "$(git -C "$REPO" status --porcelain)" ] || echo "note: the working tree has uncommitted changes; they are exported as they are" >&2
+
+mkdir -p "$DEST"
+mapfile -d '' FILES < <(git -C "$REPO" ls-files --cached --others --exclude-standard -z)
+EXCLUDES=()
+while IFS= read -r line; do
+  line=${line%%#*}; line=${line%"${line##*[![:space:]]}"}
+  [ -n "$line" ] && EXCLUDES+=("$line")
+done < "$HERE/export-exclude.txt"
+n=0
+for f in "${FILES[@]}"; do
+  [ -f "$REPO/$f" ] || continue
+  skip=0
+  for p in "${EXCLUDES[@]}"; do
+    if [[ $p == */ ]]; then [[ $f == "$p"* ]] && skip=1
+    else [[ $f == $p ]] && skip=1   # glob match
+    fi
+  done
+  [ $skip = 1 ] && continue
+  mkdir -p "$DEST/$(dirname "$f")"
+  cp -p -- "$REPO/$f" "$DEST/$f"
+  n=$((n + 1))
+done
+echo "exported $n files to $DEST"
+
+"$HERE/publish-check" "$DEST" --denylist "$HERE/publish-denylist.local" || {
+  echo "publish-check failed: fix the findings above; $DEST was left for inspection, not committed" >&2; exit 1; }
+
+cd "$DEST"
+git init -q -b main --template=
+git add -A
+GIT_AUTHOR_NAME=$NAME GIT_AUTHOR_EMAIL=$EMAIL GIT_COMMITTER_NAME=$NAME GIT_COMMITTER_EMAIL=$EMAIL \
+  git -c commit.gpgsign=false -c core.hooksPath=/dev/null commit -q -m "Pond: initial public release"
+echo "committed $(git rev-parse --short HEAD) in $DEST as $NAME <$EMAIL> (no remote; push it yourself)"

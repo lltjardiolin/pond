@@ -1,0 +1,269 @@
+#!/usr/bin/python3 -I
+"""uacc-graph-ollama-proxy: the graph sandbox's only way out (Release 3.2a, Task 3 fix round, review I1).
+
+Socket-activated by uacc-graph-ollama@<user id>.socket, which listens on 127.0.0.1:11434 inside the graph unit's
+private network namespace. Forwards to the host's Ollama (--upstream, 127.0.0.1:11434) only:
+  POST /api/chat, /api/generate, /api/show   with a JSON body whose model is --model (qwen3:4b)
+  GET  /api/tags, /api/version               without a body
+Everything else is 403: /api/pull and /api/push (they make Ollama reach the internet, a way to send vault text
+off the box), /api/create, /api/copy, DELETE /api/delete (they change or remove the shared models), /api/ps,
+/api/embed*, /v1/*, any other model (a bigger model would load outside the unit's memory cap), query strings.
+The body is parsed and rebuilt (fix round 2, review R1/RM1): Ollama decodes JSON keys case-insensitively with the
+last match winning, so a body with any second key that folds to "model" or "name", a duplicate key anywhere, or a
+model other than --model is refused; what goes upstream is re-serialised from the checked fields only (unknown
+fields dropped, keep_alive at most 5 minutes, num_ctx and num_predict bounded, a few options kept), never the raw
+bytes. A body is at most MAX_BODY bytes and needs a Content-Length (no chunked uploads). At most MAX_INFLIGHT requests at a
+time. The response is read whole (at most MAX_RESPONSE bytes) and passed back. One log line per request: method,
+path, status; never a body. Python standard library only, run with -I.
+"""
+import argparse
+import http.client
+import http.server
+import json
+import os
+import socket
+import socketserver
+import sys
+import threading
+
+MAX_BODY = 2 * 1024 * 1024  # Graphify's chunks are 60,000 tokens at most (about 240 KB of text)
+MAX_RESPONSE = 32 * 1024 * 1024
+MAX_INFLIGHT = 4
+UPSTREAM_TIMEOUT = 1_900  # outlives the job's GRAPHIFY_API_TIMEOUT (1800 s, CPU-only Ollama): Graphify gives up first
+MAX_NUM_CTX = 32_768  # qwen3:4b's KV cache at 32k is about 4.7 GB in Ollama; Graphify sizes num_ctx to the prompt
+MAX_NUM_PREDICT = 16_384  # Graphify's own output cap for the ollama backend
+MAX_KEEP_ALIVE_S = 300
+_UNITS = {"s": 1, "m": 60, "h": 3600}
+ALLOWED = {("POST", "/api/chat"), ("POST", "/api/generate"), ("POST", "/api/show"),
+           ("GET", "/api/tags"), ("GET", "/api/version")}
+
+
+def log(msg: str) -> None:
+    print(f"uacc-graph-ollama-proxy: {msg}", file=sys.stderr, flush=True)
+
+
+class Refused(Exception):
+    def __init__(self, status: int, reason: str):
+        super().__init__(reason)
+        self.status, self.reason = status, reason
+
+
+def _no_dupes(pairs):
+    keys = [k for k, _ in pairs]
+    if len(set(keys)) != len(keys):
+        raise Refused(403, "a key appears twice")
+    return dict(pairs)
+
+
+def _keep_alive(raw) -> str:
+    """At most MAX_KEEP_ALIVE_S; a negative (pinned for ever), unparsable or odd value becomes the maximum."""
+    secs = None
+    if isinstance(raw, (int, float)) and not isinstance(raw, bool):
+        secs = raw
+    elif isinstance(raw, str) and raw[:-1].replace(".", "", 1).isdigit() and raw[-1:] in _UNITS:
+        secs = float(raw[:-1]) * _UNITS[raw[-1]]
+    elif isinstance(raw, str) and raw.isdigit():
+        secs = int(raw)
+    if secs is None or secs != secs or secs < 0 or secs > MAX_KEEP_ALIVE_S:
+        secs = MAX_KEEP_ALIVE_S
+    return f"{int(secs)}s"
+
+
+def _bounded_int(raw, low: int, high: int) -> int | None:
+    if isinstance(raw, int) and not isinstance(raw, bool):
+        return high if raw < low else min(raw, high)
+    return None
+
+
+def _options(raw) -> dict:
+    if not isinstance(raw, dict):
+        raise Refused(400, "options must be an object")
+    out = {}
+    if (v := _bounded_int(raw.get("num_ctx"), 1, MAX_NUM_CTX)) is not None:
+        out["num_ctx"] = v
+    if (v := _bounded_int(raw.get("num_predict"), 1, MAX_NUM_PREDICT)) is not None:
+        out["num_predict"] = v  # -1 (no limit) becomes the cap
+    for key in ("temperature", "top_p"):
+        v = raw.get(key)
+        if isinstance(v, (int, float)) and not isinstance(v, bool) and 0 <= v <= 2:
+            out[key] = v
+    if isinstance(raw.get("seed"), int) and not isinstance(raw.get("seed"), bool) and abs(raw["seed"]) < 2**31:
+        out["seed"] = raw["seed"]
+    if isinstance(raw.get("top_k"), int) and not isinstance(raw.get("top_k"), bool) and 0 < raw["top_k"] <= 1000:
+        out["top_k"] = raw["top_k"]
+    return out
+
+
+def vet(method: str, path: str, body: bytes | None, model: str) -> bytes | None:
+    """The body to send upstream (re-serialised from checked fields; None for a GET), or Refused."""
+    if (method, path) not in ALLOWED:
+        raise Refused(403, "not allowed")
+    if method == "GET":
+        if body:
+            raise Refused(403, "a GET has no body")
+        return None
+    try:
+        data = json.loads(body or b"", object_pairs_hook=_no_dupes)
+    except (ValueError, RecursionError):
+        raise Refused(400, "the body is not JSON") from None
+    if not isinstance(data, dict):
+        raise Refused(400, "the body is not a JSON object")
+    names = [k for k in data if k.casefold() in ("model", "name")]
+    if names != ["model"] or data["model"] != model:
+        raise Refused(403, f"only the model {model}, named once as \"model\", is allowed")
+    out: dict = {"model": model}
+    if path == "/api/show":
+        return json.dumps(out).encode()
+    if path == "/api/chat":
+        msgs = data.get("messages")
+        if not isinstance(msgs, list) or not all(isinstance(m, dict) and isinstance(m.get("role"), str)
+                                                 and isinstance(m.get("content"), str) for m in msgs):
+            raise Refused(400, "messages must be a list of {role, content} strings")
+        out["messages"] = [{"role": m["role"], "content": m["content"]} for m in msgs]
+    else:
+        for key in ("prompt", "system"):
+            if key in data:
+                if not isinstance(data[key], str):
+                    raise Refused(400, f"{key} must be a string")
+                out[key] = data[key]
+    if isinstance(data.get("stream"), bool):
+        out["stream"] = data["stream"]
+    if data.get("format") == "json" or isinstance(data.get("format"), dict):
+        out["format"] = data["format"]
+    if isinstance(data.get("think"), bool) or data.get("think") in ("low", "medium", "high"):
+        out["think"] = data["think"]
+    out["keep_alive"] = _keep_alive(data.get("keep_alive", "5m"))
+    if "options" in data:
+        out["options"] = _options(data["options"])
+    return json.dumps(out, ensure_ascii=False).encode()
+
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    server_version = "uacc-graph-ollama-proxy"
+    sys_version = ""
+    protocol_version = "HTTP/1.0"  # one request per connection: nothing to smuggle a second one in
+
+    def log_message(self, fmt, *args):  # one line per request from _done, nothing else
+        pass
+
+    def _reply(self, status: int, body: bytes, ctype: str = "application/json") -> None:
+        self.send_response(status)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+        log(f"{self.command} {self.path[:80]} {status}")
+
+    def _deny(self, status: int, reason: str) -> None:
+        self._reply(status, json.dumps({"error": reason}).encode())
+
+    def _handle(self) -> None:
+        method, path = self.command, self.path
+        body = None
+        if "transfer-encoding" in {k.lower() for k in self.headers}:
+            return self._deny(411, "chunked bodies are not accepted")
+        length = self.headers.get("Content-Length")
+        if length is not None:
+            if not length.isdigit():
+                return self._deny(400, "bad Content-Length")
+            if int(length) > MAX_BODY:
+                return self._deny(413, "the body is too large")
+            body = self.rfile.read(int(length))
+        elif method == "POST":
+            return self._deny(411, "a POST needs a Content-Length")
+        try:
+            body = vet(method, path, body, self.server.model)
+        except Refused as exc:
+            return self._deny(exc.status, exc.reason)
+        if not self.server.slots.acquire(blocking=False):
+            return self._deny(503, "busy")
+        try:
+            host, port = self.server.upstream
+            conn = http.client.HTTPConnection(host, port, timeout=UPSTREAM_TIMEOUT)
+            try:
+                headers = {"Content-Type": "application/json", "Accept": "application/json"}
+                conn.request(method, path, body=body, headers=headers)
+                resp = conn.getresponse()
+                data = resp.read(MAX_RESPONSE + 1)
+                if len(data) > MAX_RESPONSE:
+                    return self._deny(502, "the response is too large")
+                self._reply(resp.status, data, resp.getheader("Content-Type") or "application/json")
+            finally:
+                conn.close()
+        except OSError as exc:
+            self._deny(502, f"Ollama is not reachable ({type(exc).__name__})")
+        finally:
+            self.server.slots.release()
+
+    def do_GET(self):
+        self._handle()
+
+    def do_POST(self):
+        self._handle()
+
+    def do_DELETE(self):
+        self._handle()
+
+    def do_PUT(self):
+        self._handle()
+
+    def do_HEAD(self):
+        self._deny(403, "not allowed")
+
+    def do_PATCH(self):
+        self._handle()
+
+    def do_OPTIONS(self):
+        self._handle()
+
+
+class Server(socketserver.ThreadingMixIn, http.server.HTTPServer):
+    daemon_threads = True
+
+    def __init__(self, sock: socket.socket | None, listen, model: str, upstream: tuple[str, int]):
+        self.model, self.upstream = model, upstream
+        self.slots = threading.BoundedSemaphore(MAX_INFLIGHT)
+        if sock is None:
+            super().__init__(listen, Handler)
+        else:
+            super().__init__(sock.getsockname()[:2], Handler, bind_and_activate=False)
+            self.socket.close()
+            self.socket = sock
+
+
+def _activated() -> socket.socket | None:
+    """The socket systemd passed (LISTEN_FDS=1, fd 3), or None."""
+    if os.environ.get("LISTEN_PID") == str(os.getpid()) and os.environ.get("LISTEN_FDS") == "1":
+        return socket.socket(fileno=3)
+    return None
+
+
+def _hostport(raw: str) -> tuple[str, int]:
+    host, _, port = raw.rpartition(":")
+    return host, int(port)
+
+
+def build(argv: list[str]) -> Server:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--model", required=True)
+    ap.add_argument("--upstream", default="127.0.0.1:11434")
+    ap.add_argument("--listen", default=None, help="host:port when not socket-activated (tests)")
+    args = ap.parse_args(argv)
+    upstream = _hostport(args.upstream)
+    if upstream[0] != "127.0.0.1":
+        ap.error("the upstream must be on 127.0.0.1")
+    sock = _activated()
+    if sock is None and not args.listen:
+        ap.error("no socket from systemd and no --listen")
+    return Server(sock, _hostport(args.listen) if sock is None else None, args.model, upstream)
+
+
+def main(argv: list[str]) -> int:
+    server = build(argv)
+    log(f"forwarding the allowed calls for {server.model} to {server.upstream[0]}:{server.upstream[1]}")
+    server.serve_forever()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

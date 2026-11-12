@@ -1,0 +1,17 @@
+# Paths left out of the public copy (scripts/export-public). One git pathspec-style prefix or glob per line.
+# Private design docs, plans and release notes of the original install:
+docs/superpowers/
+deploy/release3/
+deploy/release3.1/
+deploy/chat/
+deploy/connector/
+# Release 3.2a: the original install's deploy runbook (the README's "Memory vault and link graph" section is the
+# generic version); the graph unit, its Ollama proxy, probe and lock file ship.
+deploy/release32a/README.md
+# A one-off migration helper of the original install and its test:
+backend/tests/test_rollback_cleanup.py
+deploy/release32a/rollback_cleanup.py
+backend/tests/test_rollback_cleanup_32a.py
+# Local tooling:
+.superpowers/
+.claude/

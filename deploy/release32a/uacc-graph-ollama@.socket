@@ -1,0 +1,12 @@
+# Release 3.2a: 127.0.0.1:11434 inside uacc-graph@<user id>.service's private network namespace, the only address
+# that unit can reach. Connections go to uacc-graph-ollama@<user id>.service, the allowlisting proxy, which
+# forwards only the few Ollama calls Graphify needs to the host's Ollama on 127.0.0.1:11434.
+[Unit]
+Description=Ollama proxy socket inside the memory graph sandbox of %i
+JoinsNamespaceOf=uacc-graph@%i.service
+StopWhenUnneeded=yes
+
+[Socket]
+ListenStream=127.0.0.1:11434
+PrivateNetwork=yes
+Accept=no

@@ -1,0 +1,580 @@
+// Thin client for the UACC API. Cookies are httpOnly; the browser never sees an agent key.
+import type { GraphStatus } from "./vaultText.ts";
+
+export class ApiError extends Error {
+  status: number;
+  detail: unknown;
+  constructor(status: number, detail: unknown) {
+    super(typeof detail === "string" ? detail : `HTTP ${status}`);
+    this.status = status;
+    this.detail = detail;
+  }
+}
+
+let onUnauthorized: () => void = () => {};
+export const setUnauthorizedHandler = (fn: () => void) => { onUnauthorized = fn; };
+
+async function request<T>(method: string, path: string, body?: unknown): Promise<T> {
+  const headers: Record<string, string> = {};
+  if (method !== "GET") headers["x-uacc-request"] = "1";
+  if (body !== undefined) headers["content-type"] = "application/json";
+  const resp = await fetch(path, {
+    method, headers, credentials: "same-origin", cache: "no-store",
+    body: body === undefined ? undefined : JSON.stringify(body),
+  });
+  const data = await resp.json().catch(() => ({}));
+  if (!resp.ok) {
+    const detail = (data as { detail?: unknown }).detail ?? data;
+    // A step-up request is not a signed-out session: withStepUp asks for the passkey and retries.
+    const stepUpRequired = typeof detail === "object" && detail !== null
+      && (detail as { step_up_required?: boolean }).step_up_required === true;
+    if (resp.status === 401 && !stepUpRequired && !path.startsWith("/api/v2/auth/")) onUnauthorized();
+    throw new ApiError(resp.status, detail);
+  }
+  return data as T;
+}
+
+/** One file as multipart field `file`, with upload progress (fetch has none). `abort()` cancels it; the promise then
+ * rejects with an ApiError of status 0. Same CSRF header and sign-out handling as `request`. */
+export function upload<T>(path: string, file: File, onProgress?: (fraction: number) => void): { done: Promise<T>; abort: () => void } {
+  const xhr = new XMLHttpRequest();
+  const done = new Promise<T>((resolve, reject) => {
+    xhr.open("POST", path);
+    xhr.withCredentials = true;
+    xhr.setRequestHeader("x-uacc-request", "1");
+    xhr.upload.onprogress = (e) => { if (e.lengthComputable && onProgress) onProgress(e.loaded / e.total); };
+    xhr.onload = () => {
+      let data: unknown = {};
+      try { data = JSON.parse(xhr.responseText || "{}"); } catch { /* not JSON */ }
+      if (xhr.status >= 200 && xhr.status < 300) { resolve(data as T); return; }
+      const detail = (data as { detail?: unknown }).detail ?? data;
+      if (xhr.status === 401) onUnauthorized();
+      reject(new ApiError(xhr.status, detail));
+    };
+    xhr.onerror = () => reject(new ApiError(0, "Couldn't upload. Check your connection and try again."));
+    xhr.onabort = () => reject(new ApiError(0, "cancelled"));
+    const form = new FormData();
+    form.append("file", file, file.name);
+    xhr.send(form);
+  });
+  return { done, abort: () => xhr.abort() };
+}
+
+export const api = {
+  get: <T>(path: string) => request<T>("GET", path),
+  post: <T>(path: string, body?: unknown) => request<T>("POST", path, body ?? {}),
+  put: <T>(path: string, body?: unknown) => request<T>("PUT", path, body ?? {}),
+  patch: <T>(path: string, body?: unknown) => request<T>("PATCH", path, body ?? {}),
+  del: <T>(path: string, body?: unknown) => request<T>("DELETE", path, body),
+};
+
+export type Connectivity = "unknown" | "online" | "degraded" | "offline" | "auth_error";
+
+export interface Profile {
+  integration_id: string;
+  profile_key: string;
+  display_name: string;
+  role_summary: string | null;
+  connectivity: Connectivity;
+  capabilities_checked_at: string | null;
+  has_secret_ref: boolean;
+}
+
+export interface Integration {
+  id: string;
+  runtime_kind: string;
+  status_only: boolean;
+  session_send?: boolean;
+  send_verified: boolean;
+  main_profile: string | null;
+  display_name: string;
+  host: string;
+  operator: string;
+  pinned_version: string;
+  observed_version: string | null;
+  connector_version: string;
+  connectivity: Connectivity;
+  contract_state: "unknown" | "ok" | "contract_mismatch";
+  last_success_at: string | null;
+  last_attempt_at: string | null;
+  last_error_class: string | null;
+  profiles: Profile[];
+}
+
+export interface SessionSummary {
+  id: string;
+  native_session_id: string;
+  source: string | null;
+  title: string | null;
+  preview: string | null;
+  message_count: number | null;
+  started_at: string | null;
+  last_active_at: string | null;
+  ended_at: string | null;
+  model: string | null;
+  input_tokens: number | null;
+  estimated_cost_usd: number | null;
+  resume_verified: boolean;
+  participants?: string[] | null;
+  sendable?: boolean;
+}
+
+export interface Message {
+  native_message_id: number | string | null;
+  role: string;
+  content: unknown;
+  timestamp: string | null;
+  display_kind: string | null;
+  origin_hint: string | null;
+  sender_label?: string | null;
+}
+
+export interface SessionDetail {
+  session: {
+    id: string; integration_id: string; profile_key: string; native_session_id: string;
+    live_tip_native_session_id: string; source: string | null; title: string | null; resume_verified: boolean;
+  };
+  data: Message[];
+  observed_at: string;
+}
+
+export interface Device {
+  id: string; label: string; created_at: string; last_used_at: string | null; revoked_at: string | null;
+  current: boolean;
+}
+
+export interface AuthStatus {
+  authenticated: boolean; has_owner: boolean; device_id: string | null; user_id?: string | null;
+  verified?: boolean; display_name?: string | null; role?: string | null;
+  /** The instance's wall clock and (signed in) the connector address for Claude / ChatGPT. */
+  instance?: { utc_offset_minutes: number; timezone_label: string; voice_lang?: string; connector_url: string | null;
+    orchestrator_name?: string; orchestrator_tag?: string };
+}
+
+export interface Person {
+  id: string; display_name: string; role: string; created_at: string; disabled_at: string | null;
+  devices: number; last_sign_in: string | null; me: boolean;
+  vault_enabled?: boolean; vault_notes?: number;  // Release 3.2a: the person's memory vault
+}
+
+/** GET /api/v2/memory/vault (Release 3.2a): the signed-in person's own memory vault. Titles are plain text. */
+export interface VaultStatus {
+  enabled: boolean; name: string | null; icm: { installed: boolean }; not_found_week: number;
+  rebuilding: { started_at: string; by: string; done: number; total: number } | null;
+  rebuild_failed_at: string | null;
+  counts?: Record<string, number>; notes?: number; row_notes?: number; links?: number; app_links?: number; last_reconcile?: string | null;
+  refused?: { kind: string; db_id: string; title: string; reason: string; at: string }[];
+  hidden?: { kind: string; db_id: string; title: string }[]; hidden_more?: boolean;
+  graph?: GraphStatus;
+}
+
+export interface OpenInvite { id: string; display_name: string; created_at: string; expires_at: string; created_by_name: string }
+
+export interface NewInvite { id: string; code: string; link: string; expires_at: string }
+
+export interface Command {
+  id: string; client_command_id: string;
+  state: "prepared" | "sent" | "acknowledged" | "uncertain" | "failed";
+  native_run_id: string | null; native_status: string | null; reconciliation: string | null;
+  created_at: string; updated_at: string;
+}
+
+export interface Task {
+  id: string; integration_id: string; profile_key: string; profile_name: string; integration_name: string;
+  session_id: string | null; session_title: string | null; goal: string; title: string | null; acceptance: string[];
+  execution_state: string; verification_status: string; result_excerpt: string | null; native_run_id: string | null;
+  created_at: string; updated_at: string; decided_at: string | null; decision_reason: string | null;
+}
+
+export interface Notice {
+  id: number; kind: string; title: string; body: string;
+  /** Connector cards link to the card and its conversation (release 2). */
+  link: { session_id?: string; task_id?: string | null; card_id?: string; thread_id?: string; mail_thread?: string; account_id?: string };
+  created_at: string; read_at: string | null;
+}
+
+/** Card kinds (release 3). `payload` is the kind's signed data: render email cards only from it. */
+export type CardKind = "agent_message" | "email_send" | "playbook" | "morning_plan" | "reminder";
+
+export interface EmailPayload {
+  account_id: string; account_address: string; to: string[]; cc: string[]; bcc: string[]; subject: string; body: string;
+  in_reply_to: string | null; references?: string[]; thread_key: string | null; draft_id: string;
+  new_addresses: string[]; tainted: boolean;
+}
+
+export interface PlaybookPayload {
+  agent_key: string; agent: string; integration_id: string; profile_key: string; playbook_id: string; text: string;
+  base_version: number | null; previous_text: string | null;
+}
+
+export interface PlanAgent {
+  agent_key: string; integration_id: string; profile_key: string; agent: string; playbook_version: number | null;
+  diff_items: { n: number; text: string }[];
+}
+export interface MorningPlanPayload { date: string; agents: PlanAgent[]; separate_cards: string[] }
+
+export interface Proposal {
+  id: string; turn_id: string | null; integration_id: string | null; profile_key: string | null; title: string; instructions: string;
+  rationale: string; evidence_ids: string[]; status: "proposed" | "approved" | "dismissed" | "expired" | "refused";
+  refusal_reason: string | null; expires_at: string; decided_at: string | null; task_id: string | null;
+  created_at: string; nonce: string | null; from_agent_content?: boolean;
+  /** Orchestrator cards only (null on older suggestions). */
+  effect?: string | null; reason?: string | null; taint_source?: string | null; batch_id?: string | null;
+  thread_id?: string | null;
+  /** Release 3.1: a card the owner's tag made in Chat (null for the orchestrator's). */
+  chat_conversation_id?: string | null;
+  /** Release 3: older cards have no kind (agent_message). */
+  kind?: CardKind; payload?: Record<string, unknown>;
+  snoozed_until?: string | null; snoozed?: boolean;
+  /** Snoozed past its 24 hours: "Expired: ask again", never approvable; the orchestrator makes a fresh card. */
+  ask_again?: boolean; label?: string | null;
+  /** Decisions only. */
+  age_s?: number; expires_in_s?: number;
+  /** Decisions, release 3.1: whether this card's agent can be sent to right now (null: no agent). */
+  can_send?: CanSend | null;
+}
+
+export interface Decisions { data: Proposal[]; count: number; ask_again: Proposal[]; snoozed?: Proposal[] }
+
+export interface Reminder {
+  id: string; text: string; due_at: string; snoozed_until: string | null; next_at: string; due_label: string;
+  due: boolean; status: "open" | "done"; created_at: string; done_at: string | null; thread_id: string | null;
+  /** Untrusted sources the orchestrator had read when it made this reminder (null: none). */
+  taint_source?: string | null;
+}
+
+/** One catch-me-up line. Titles of mail items are the email subject: untrusted text, shown as text only. */
+export interface CatchupItem {
+  kind: string; id: string; title: string; age_s: number; at?: string; agent?: string | null; thread_id?: string | null;
+  card_kind?: CardKind; expires_in_s?: number; source?: string; account?: string; vip?: boolean; untrusted?: boolean;
+  /** Release 3.1: who set the status, its label, the server's wording ("Atlas reports done: …") and a board link. */
+  by?: string | null; label?: TrustLabel; line?: string | null; link?: string | null; reason?: string | null;
+  nudges?: number; n?: number | null; status?: string;
+}
+export interface Catchup { since: string; now: string; changed: CatchupItem[]; waiting: CatchupItem[] }
+
+export type TrustLabel = "VERIFIED" | "OWNER-CONFIRMED" | "AGENT-REPORTED" | "UNKNOWN";
+
+/** `label` is missing on citations stored before trust labels existed. */
+export interface Citation {
+  id: string; kind: string; label?: TrustLabel; session_id?: string | null; task_id?: string | null;
+  /** D: citations (a document the orchestrator read): its id, and whether it came from outside (Claude, ChatGPT, an agent). */
+  document_id?: string | null; untrusted?: boolean; source?: string;
+  /** V: citations (a memory vault note, release 3.2a): the note, and the record it was written from (D:/M:/T:). */
+  note_id?: string; ref?: string | null; trust?: TrustLabel;
+}
+
+/** One tool call the orchestrator made during a turn. */
+export interface Step { tool: string; args?: Record<string, unknown>; ok: boolean; summary: string }
+
+export interface MemoryNote { id: string; content: string; status: string; origin?: string; pinned?: boolean; created_at?: string }
+
+export interface Turn {
+  id: string; question: string; answer: string; stop_reason: string | null; citations: Citation[];
+  invalid_citations: string[]; evidence_count: number; created_at: string; thread_id?: string;
+  usage: { input_tokens?: number; output_tokens?: number; cost_usd?: number | null; served_by?: string; billing?: string };
+  steps?: Step[]; cards?: Proposal[]; instructions?: string[];
+  /** Legacy suggestion list; cards supersede it. */
+  proposals?: Proposal[];
+  memory_suggestions?: MemoryNote[]; memory_used?: { id: string; content: string }[];
+  /** Where the conversation is filed after this turn (release 1.1). */
+  channel?: ChannelRef; topic?: string | null;
+  /** Release 3.1: the turn ran on Claude because the chosen ChatGPT was unavailable (why, and on which model). */
+  engine_notice?: string | null;
+}
+
+/** A channel as a conversation refers to it. */
+export interface ChannelRef { id: string; slug: string; title: string }
+
+/** A conversation inside a channel: its topic, or its title when it has none. */
+export interface Topic { thread_id: string; topic: string; updated_at: string }
+
+export interface Channel extends ChannelRef {
+  /** Display name of the channel's main agent, or null. */
+  main_agent: string | null;
+  created_by: "seed" | "loki" | "owner";
+  archived: boolean;
+  /** Newest first, at most 20. */
+  topics: Topic[];
+}
+
+/** An instruction the orchestrator gave an agent. `result_excerpt` is the agent's reply: agent-written data. */
+export interface Instruction {
+  id: string; title: string | null; agent: string; integration_id: string;
+  tracker_state: string | null; result_excerpt: string | null; created_at: string; updated_at: string;
+  thread_id?: string | null;
+}
+
+/** Only each company's main agent is managed by the command center. */
+export const mainProfiles = (i: Integration) => i.profiles.filter((p) => p.profile_key === i.main_profile);
+
+/** What to show for a failed call: the server's message (a string detail, or detail.message), else the fallback.
+ *  Anything that is not an API error (offline, a cancelled passkey prompt) shows the fallback too. */
+export const errorText = (e: unknown, fallback = "Something went wrong. Try again.") => {
+  if (!(e instanceof ApiError)) return fallback;
+  const d = e.detail;
+  if (typeof d === "string" && d) return d;
+  if (typeof d === "object" && d !== null && "message" in d) return String((d as { message: unknown }).message);
+  return fallback;
+};
+
+/** A strict UUID, for ids taken from the address bar before they go anywhere near an API path. */
+export const isUuid = (s: string | null | undefined): s is string =>
+  !!s && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(s);
+
+export function agentOf(p: { integration_id: string | null; profile_key: string | null }, integrations: Integration[]) {
+  const integ = integrations.find((i) => i.id === p.integration_id);
+  const agent = integ?.profiles.find((x) => x.profile_key === p.profile_key)?.display_name ?? p.profile_key ?? "the agent";
+  return { agent, company: integ?.display_name ?? p.integration_id ?? "" };
+}
+
+/** The company an integration id belongs to, for agent rows that name only their integration. */
+export const companyOf = (id: string | null | undefined, integrations: Integration[]) =>
+  integrations.find((i) => i.id === id)?.display_name ?? id ?? "";
+
+/** Where a document came from: the app, the orchestrator, an outside app through the connector (claude, chatgpt, other), or a
+ * file attached in Chat and saved with Save to Documents (chat). */
+export type DocSource = "app" | "loki" | "claude" | "chatgpt" | "other" | "chat";
+
+/** A document as the list shows it: no body, a short snippet instead. */
+export interface DocSummary {
+  id: string; title: string; source: DocSource; untrusted: boolean; channel_id: string | null; version: number;
+  created_at: string; updated_at: string; snippet?: string;
+}
+
+export interface OutlineEntry { index: number; level: number; title: string }
+
+export interface Doc extends DocSummary {
+  body: string; outline?: OutlineEntry[];
+  /** Only on create: the person's documents with a near-identical title. */
+  similar?: { id: string; title: string; version: number }[];
+}
+
+/** One saved version: metadata only in the list; GET /versions/{v} adds the body. */
+export interface DocVersion { version: number; title: string; source: DocSource; created_at: string; body?: string }
+
+/** A 409 from a save or "Written by me": the document moved on; this is what it holds now. */
+export interface DocConflict { current_version: number; title: string; body: string }
+
+export type ConnApp = "claude" | "chatgpt" | "other";
+
+export interface Connection {
+  id: string; client_name: string; app: ConnApp; created_at: string; last_used_at: string | null; revoked_at: string | null;
+}
+
+export interface PendingRequest {
+  id: string; client_name: string; short_code: string; app: ConnApp; redirect_host: string | null; created_at: string;
+  /** Seconds left when the server answered. */
+  expires_in: number; consent_path: string; tools: string[];
+}
+
+/** The 409 for a request already answered: how and when (server time). */
+export interface DecidedRequest { message: string; status: "approved" | "denied" | null; decided_at: string | null }
+
+// ---------- Chat (release 2.1): the owner with Claude and ChatGPT on his own sign-ins ----------
+
+export type ChatEngine = "claude" | "chatgpt";
+
+/** A null model means the default from /engines. `preview` is in the list only. */
+export interface ChatConversation {
+  id: string; title: string; model_claude: string | null; model_chatgpt: string | null; last_engine: ChatEngine | null;
+  notice: string | null; archived: boolean; generating: boolean; created_at: string; updated_at: string; preview?: string | null;
+}
+
+/** A file attached in Chat (release 3.1). Never its text. `summary` is what the engines got ("12 pages", "3 sheets,
+ * 420 rows", "1920×1080", "Couldn't read: password protected"). `removed`: Remove file deleted the original. */
+export type AttachmentKind = "pdf" | "docx" | "txt" | "md" | "csv" | "xlsx" | "png" | "jpg";
+export interface ChatAttachment {
+  id: string; conversation_id: string; message_id: string | null; name: string; kind: AttachmentKind; mime: string;
+  size: number; sha256: string; pages: number | null; rows: number | null; width: number | null; height: number | null;
+  status: "read" | "unreadable" | "cut"; error: string | null; summary: string; removed: boolean;
+  original_deleted_at: string | null; created_at: string;
+}
+
+/** Send state of an agent (Task 4's send_state, short form). */
+export interface CanSend {
+  ok: boolean; code: "not_enabled" | "unreachable" | "contract" | "cap" | "busy" | null; reason: string | null;
+  sent_today: number; cap: number; busy_since: string | null;
+}
+
+/** What one of the owner's tags did (release 3.1, spec 15.6). */
+export interface Dispatched {
+  agent: string; tag: string; integration_id?: string; profile_key?: string;
+  kind: "sent" | "card" | "refused" | "asked";
+  task_id?: string; request?: string; title?: string; card_id?: string; batch_id?: string; effect?: string;
+  reason?: string; can_send?: CanSend; waiting?: string | null; thread_id?: string; link?: string; cut?: number;
+}
+
+/** A tag inside a message that is not the owner's: a chip that only prefills his composer. */
+export interface InertTag { tag: string; name: string; prefill: string }
+
+export type ChatRole = "owner" | ChatEngine | "agent" | "loki";
+
+export interface ChatMessage {
+  id: string; role: ChatRole; label: string; model: string | null; text: string;
+  status: "done" | "generating" | "stopped" | "error"; error: string | null;
+  error_kind: "signed_out" | "limit" | "timeout" | "failed" | null; handoff_depth: number; created_at: string;
+  /** How many characters Send to the orchestrator would leave out (the orchestrator's question limit); 0 when the whole reply fits. For a
+   * The owner message that asked the orchestrator: how much of his question was left out. */
+  loki_cut?: number;
+  attachments?: ChatAttachment[];
+  /** Release 3.1 tags: who it is from, whether it is outside text, and the inert tag chips in it. */
+  speaker?: string; untrusted?: boolean; inert_tags?: InertTag[];
+  /** The owner's messages. */
+  tainted_by?: string[]; taint_detail?: string[]; dispatched?: Dispatched[];
+  /** An agent's reply (always AGENT-REPORTED) and its board link. */
+  agent?: { integration_id: string; profile_key: string; name: string }; task_id?: string | null;
+  agent_event?: "replied" | "stuck" | null; trust_label?: TrustLabel; link?: string | null;
+  /** The orchestrator's answer to an @orchestrator question. */
+  loki?: {
+    thread_id: string | null; turn_id: string | null; citations: Citation[]; invalid_citations: string[];
+    cards: { card_id: string; title: string; kind: string }[]; notices: string[]; engine_notice: string | null; link: string | null;
+    /** The model that answered (e.g. claude-opus-5-5), for "the orchestrator · Claude Opus 5.5". */
+    model?: string | null;
+  };
+}
+
+/** Open text: exactly what the engines read from a file (JSON, shown as plain text). */
+export interface AttachmentText { id: string; name: string; kind: AttachmentKind; status: string; summary: string; cut: boolean; text: string }
+
+export interface ChatThread {
+  conversation: ChatConversation; messages: ChatMessage[]; generating: boolean; notice?: string | null;
+  pending_attachments?: ChatAttachment[]; cards?: Record<string, Proposal>; pending_quotes?: { kind: string; id: string }[];
+}
+
+export interface ChatQuote { kind: "message" | "attachment"; id: string; source: string; taint: string[]; text: string }
+
+export interface ChatStorage {
+  used: number; cap: number; files: number; conversations?: { id: string; title: string; used: number; files: number }[];
+}
+
+/** One check behind the Can send chip (send_state, fixed order: enabled, reachable, contract, cap, busy). */
+export interface SendCheck { key: "enabled" | "reachable" | "contract" | "cap" | "busy"; ok: boolean; text: string }
+
+/** The full send_state on the board: the chip, its reasons, and whether the gate refuses outright. */
+export interface BoardCanSend extends CanSend {
+  gate_open?: boolean; checks?: SendCheck[]; busy_task?: { task_id: string; title: string } | null;
+}
+
+/** The four stages of an item (spec 15.3), kept apart: planned, delivered (app record), reported (agent), confirmed. */
+export interface Stages {
+  /** `label` per stage from the server: Planned is OWNER-CONFIRMED only for the owner's word (a card, a plan, a Chat tag);
+   * the orchestrator's own card-less fixed request is VERIFIED. Missing on an older server. */
+  planned: { done: boolean; at: string | null; label?: TrustLabel };
+  delivered: { done: boolean | null; at: string | null; reason: string | null; label?: TrustLabel };
+  reported: { done: boolean; at: string | null; status: string | null; label?: TrustLabel };
+  confirmed: { done: boolean; at: string | null; label?: TrustLabel };
+}
+
+export type By = "agent" | "owner" | "app" | null;
+
+/** An instruction on Working on. `reply_excerpt_untrusted` is the agent's own words: plain text only. */
+export interface BoardInstruction {
+  task_id: string; title: string; from: "loki" | "plan" | "app" | "chat"; card: boolean; created_at: string | null;
+  sent_at: string | null; delivered: boolean | null; delivered_reason: string | null; replied_at: string | null;
+  state: "queued" | "sent" | "replied" | "done" | "stuck" | "failed"; by: By; label: TrustLabel; line: string | null;
+  reply_excerpt_untrusted: string | null; confirmed_at: string | null; nudges: number; thread_id: string | null;
+  session_id: string | null; snoozed_until: string | null; stages: Stages;
+}
+
+export interface BoardPlanItem {
+  n: number; text: string; status: "open" | "done" | "in_progress" | "blocked"; by: By; at: string | null;
+  confirmed_at: string | null; label: TrustLabel; line: string | null; stages: Stages;
+}
+
+export interface BoardPlan {
+  task_id: string; date: string | null; title: string; created_at: string | null; sent_at: string | null;
+  delivered: boolean | null; delivered_reason: string | null; replied_at: string | null; thread_id: string | null;
+  session_id: string | null; total: number; done: number; confirmed: number; reported_done: number; blocked: number;
+  not_delivered: number; items: BoardPlanItem[]; snoozed_until?: string | null;
+}
+
+export interface BoardStuck {
+  task_id: string; title: string; from: BoardInstruction["from"]; card?: boolean; since: string | null; nudges: number; reason: string;
+  by: By; label: TrustLabel; delivered: boolean | null; sent_at: string | null; snoozed_until: string | null;
+  thread_id: string | null; session_id: string | null; stages: Stages;
+}
+
+export interface BoardAgent {
+  integration_id: string; profile_key: string; name: string; company: string; runtime_kind: string;
+  online: { state: string; label: string; checked: string | null };
+  can_send: BoardCanSend;
+  authorized: { free_requests?: string[]; acts_by_card?: boolean; plan_today: "approved" | "waiting" | "skipped" | "none";
+    plan_at: string | null; paused: boolean; text: string };
+  /** The full board only (the @ menu reads the indicators). */
+  working_on?: BoardInstruction[]; plan_today?: BoardPlan | null; stuck?: BoardStuck[];
+  /** Earlier plans (last 7 days) with items an agent reports done that the owner has not confirmed. */
+  plans_open?: BoardPlan[];
+  last_update?: { at: string | null; excerpt_untrusted: string | null; task_id: string | null; label: TrustLabel;
+    status_check?: boolean; waiting_since?: string | null };
+  done_week?: { task_id: string; n: number | null; title: string; by: By; at: string | null; label: TrustLabel; line: string | null }[];
+}
+
+export interface Board {
+  now: string; labels?: TrustLabel[];
+  counts: { agents: number; online: number; can_send: number; plans_approved: number };
+  agents: BoardAgent[];
+}
+
+export interface ChatEngines {
+  /** `needs_sign_in`: a token is stored but Claude rejected it on the last reply (expired or revoked). */
+  claude: { signed_in: boolean; needs_sign_in?: boolean; models: string[]; default: string | null; images?: boolean };
+  /** `tools: false`: ChatGPT is talk only on this server. */
+  chatgpt: { signed_in: boolean; models: string[]; default: string | null; tools: boolean; version_ok: boolean; images?: boolean };
+}
+
+export const ENGINE_NAME: Record<ChatEngine, string> = { claude: "Claude", chatgpt: "ChatGPT" };
+
+/** "claude-opus-5-5" -> "Opus 5.5", "gpt-6.1-sol" -> "GPT-6.1-sol"; anything else as it is. */
+export function modelName(id: string | null | undefined): string {
+  if (!id) return "";
+  const c = /^claude-([a-z]+)-(\d+)(?:-(\d+))?(?:-.*)?$/i.exec(id);
+  if (c) return `${c[1][0].toUpperCase()}${c[1].slice(1)} ${c[2]}${c[3] ? `.${c[3]}` : ""}`;
+  if (/^gpt-/i.test(id)) return `GPT-${id.slice(4)}`;
+  return id;
+}
+
+// Release 3: phone push, mail, automations (Settings and the Mail tab).
+export interface PushPrefs {
+  quiet_start: string; quiet_end: string; kinds: Record<string, boolean>; muted_until: string | null;
+}
+
+/** A mail account as the server shows it: never the password. */
+export interface MailAccount {
+  id: string; address: string; provider: string; provider_label: string; imap_host: string; imap_port: number;
+  smtp_host: string; smtp_port: number; smtp_security: "ssl" | "starttls"; username: string; created_at: string;
+  last_sync_at: string | null; last_error: string | null; note: string | null;
+}
+export interface MailPreset {
+  provider: string; label: string; imap_host: string | null; imap_port: number | null; smtp_host: string | null;
+  smtp_port: number | null; smtp_security: string | null; note: string | null;
+}
+export interface MailTest { imap: "ok" | "error"; imap_detail: string | null; smtp: "ok" | "error"; smtp_detail: string | null; note: string | null }
+
+/** Subjects, names, snippets and bodies come from email: untrusted text, always rendered as plain text. */
+export interface NeedsReply {
+  account_id: string; account_address: string; thread_key: string; subject: string | null; from_addr: string;
+  from_name: string | null; vip: boolean; snippet: string | null; has_attachments: boolean; message_count: number;
+  last_from_other_at: string | null; age_s: number; untrusted: true;
+}
+export interface MailMessage {
+  id: number; folder: "inbox" | "sent"; message_id: string | null; from_addr: string; from_name: string | null;
+  to_addrs: string[]; cc_addrs: string[]; subject: string | null; sent_at: string | null; body_text: string | null;
+  attachments: { name: string; size: number }[]; is_bulk: boolean; from_me: boolean; vip: boolean; from_me_unconfirmed?: boolean;
+}
+export interface MailThread {
+  account_id: string; account_address: string; thread_key: string; subject: string | null; needs_reply: boolean;
+  no_reply_needed: boolean; last_from_other_at: string | null; last_from_me_at: string | null; untrusted: true;
+  messages: MailMessage[];
+}
+
+export type AutomationName = "morning_plan" | "evening_report";
+export interface Automation {
+  name: AutomationName; label: string; at: string; cutoff: string; paused: boolean;
+  last_run: { run_date: string; status: string; started_at: string | null; finished_at: string | null } | null;
+}
+export interface PlaybookRow {
+  agent_key: string; integration_id: string; profile_key: string; agent: string;
+  active: { id: string; version: number; text: string; approved_at: string | null } | null;
+  pending: { id: string; card_id: string; created_at: string }[]; versions: number[];
+}

@@ -1,0 +1,14 @@
+# One OpenClaw request per connection, run as the user that owns OpenClaw (replace YOUR_AGENT_USER).
+# The script is deploy/openclaw/openclaw-turn.example, installed root-owned at /usr/local/libexec/pond/openclaw-turn.
+[Unit]
+Description=Pond to OpenClaw dispatch (one request, runs the main agent's turn as YOUR_AGENT_USER)
+
+[Service]
+User=YOUR_AGENT_USER
+Group=YOUR_AGENT_USER
+ExecStart=/usr/local/libexec/pond/openclaw-turn
+StandardInput=socket
+StandardOutput=socket
+StandardError=journal
+RuntimeMaxSec=720
+NoNewPrivileges=yes

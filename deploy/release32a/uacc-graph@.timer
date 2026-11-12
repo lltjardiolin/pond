@@ -1,0 +1,16 @@
+# Release 3.2a: the graph run for one person (instance = user id). Fires hourly at :30 (host clock); the script runs at
+# the nightly hour (UACC_GRAPH_NIGHTLY_HOUR, local time from UACC_UTC_OFFSET_MINUTES; after a nightly backup, if
+# you run one) and at other hours only when the vault's dirty marker counts 20 or more
+# changed notes, and never more than 3 runs a day. Enable only for a person with the vault on:
+#   systemctl enable --now uacc-graph@<user id>.timer
+[Unit]
+Description=Pond memory graph for %i: nightly, and hourly when 20+ notes changed
+
+[Timer]
+OnCalendar=*-*-* *:30:00
+Unit=uacc-graph@%i.service
+Persistent=false
+RandomizedDelaySec=0
+
+[Install]
+WantedBy=timers.target

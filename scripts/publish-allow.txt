@@ -1,0 +1,7 @@
+# Matches publish-check would otherwise flag, known to be fine. One regular expression per line, matched against
+# the flagged text itself (an email, an IP, a host name).
+# Push-service and OAuth hosts used as test inputs for SSRF and redirect checks (not anyone's account):
+^user@fcm\.googleapis\.com$
+^user@claude\.ai$
+# A well-known public resolver, used only as an address the graph sandbox must NOT reach (egress probe and tests):
+^1\.1\.1\.1$

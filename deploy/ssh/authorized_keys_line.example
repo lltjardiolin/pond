@@ -1,0 +1,1 @@
+restrict,port-forwarding,permitopen="127.0.0.1:8650",command="/usr/bin/false",from="100.x.y.z" ssh-ed25519 AAAA...your-tunnel-public-key... pond-tunnel

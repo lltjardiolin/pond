@@ -1,0 +1,473 @@
+#!/usr/bin/python3 -I
+"""uacc-graph-run <user id>: one Graphify pass over one person's memory vault (Release 3.2a, spec 19.2).
+
+Run only by uacc-graph@<user id>.service, as its own user `uacc-graph` (never the app's uid), sandboxed: the vault
+read-only (through the group uacc-graph), its StateDirectory /var/lib/uacc-graph/<user id> the only writable path,
+a private network where only the allowlisting Ollama proxy on 127.0.0.1:11434 answers. The app never starts it.
+Python standard library only, run with -I.
+
+In order:
+1. The vault is on: <vault>/<user>/.dirty (the app's marker, read-only here) says enabled. Otherwise the job
+   empties its own folder (the copy of the vault, the graph, the results: nothing of a switched-off vault stays)
+   and exits.
+2. A run started earlier and killed (timeout, stop, reboot, OOM) left pending.json: its staged notes are put back
+   first, so they are sent again within the cap and never on top of it.
+3. The app has read the last result (marker.folded_run is its run id), or that result is over two hours old.
+   Otherwise it exits quietly: one result.json at a time, and the dirty count is exact.
+4. Due: no graph yet, or the nightly hour (UACC_GRAPH_NIGHTLY_HOUR, default 3, local time: see below), or the dirty
+   count is at least UACC_GRAPH_DIRTY_MIN (20),
+   or notes were deferred by the last run. Otherwise it exits quietly.
+5. Limits (Ollama may be shared with other work): at most UACC_GRAPH_RUNS_PER_DAY (3) runs per local day, counted by
+   both this job (runs.json) and the app (marker.day/runs, which this job cannot change); refused past the larger
+   with a result the panel shows. At most UACC_GRAPH_NOTES_PER_RUN (200) new or changed notes are staged per run
+   into the job's accumulating copy of the vault (corpus/); the rest are `deferred`; removed notes leave the copy
+   at once and are never put back, not even by a failed run (final review I3). After FAIL_BACKOFF failed runs in a
+   row only the nightly hour is due, until a run passes (a chunk that always fails costs one run a night, not
+   three a day).
+6. `graphify extract <corpus> --backend ollama --model <model> --out <dir> --max-concurrency 1 --token-budget
+   6000` in an environment built from nothing (env -i), GRAPHIFY_MAX_RETRY_DEPTH=1 and GRAPHIFY_API_TIMEOUT
+   (UACC_GRAPH_API_TIMEOUT_S, 1800 s: Ollama on this host is CPU only). graphifyy 0.9.106 `extract` is incremental
+   once graph.json exists; `update` is code-only there (no LLM, rejects --backend) and is not used. Graphify's
+   stdout and stderr go to <out>/graphify.log (0640, new each run), never to the journal: Graphify echoes model
+   replies, which describe the notes (final review I2). The journal gets the exit code only.
+   After the run: the outputs the app never imports (wiki/, obsidian/, GRAPH_REPORT.md, graph.html, the analysis
+   and label sidecars) are deleted, and semantic cache entries of notes no longer in the copy are pruned (Graphify
+   prunes by content hash itself, but only in a run that reaches its semantic pass).
+7. result.json (0640, the app reads it through the group): {run_id, at, day, ok, exit_code, duration_s, notes,
+   deleted, deferred, requests, requests_estimate, input_tokens, output_tokens, graphify_version, model,
+   refused_reason, dirty_seen, day_runs, day_notes}. `requests` is an estimate: Graphify cuts a note into slices of
+   20,000 characters, one request each (sum of ceil(characters / 20000)); a retry adds at most one. A failed run
+   counts and its staged notes are put back.
+Local time is UTC plus UACC_UTC_OFFSET_MINUTES (default 0): set it to the instance's utc_offset_minutes (the
+"instance" block of the integrations file), so this job's day matches the day the app counts runs by.
+Exit codes: 0 done, skipped or refused; 1 Graphify failed; 2 bad arguments.
+"""
+import contextlib
+import fcntl
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+import uuid
+from datetime import UTC, datetime, timedelta, timezone
+from pathlib import Path
+
+UUID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
+NOTE_RE = re.compile(r"^[a-z]+(?:-[a-z]+)*-[0-9a-f]{12}\.md$")  # <kind>-<12 hex>.md, the writer's names only
+MAX_NOTE_BYTES = 512 * 1024  # the writer caps notes at 256 KB; anything bigger is not a note
+SLICE_CHARS = 20_000  # graphifyy 0.9.106 llm._FILE_CHAR_CAP: a longer text file goes in slices, one request each
+TOKEN_BUDGET = 6_000  # input tokens per chunk. Graphify asks num_ctx = input + 16384 + 2000 and the proxy caps
+#                      num_ctx at 32768, so 12,000 would still fit; 6,000 halves each request's wall time on a
+#                      CPU-only Ollama (final review I1), so one request stays well inside GRAPHIFY_API_TIMEOUT, and
+#                      a failed chunk loses less. One 20,000-character slice (about 5,000 tokens) still fits a chunk.
+FAIL_BACKOFF = 2  # failed runs in a row after which only the nightly hour is due
+# Graphify outputs the app never reads (it imports graph.json only): deleted after every run, so no rendered note
+# text outlives the run that wrote it (final review I3). cache/, cost.json, manifest.json and the .graphify_root
+# and semantic markers stay: incremental extraction needs them.
+UNUSED_OUTPUTS = ("wiki", "obsidian", "GRAPH_REPORT.md", "graph.html", ".graphify_analysis.json",
+                  ".graphify_labels.json", ".graphify_cached.json", "graph.svg", "graph.graphml", "cypher.txt")
+FOLD_WAIT = timedelta(hours=2)  # how long a result may wait for the app before the job goes on without it
+OWN_FILES = ("corpus", "graphify-out", "home", "pending", "pending.json", "result.json", "runs.json", "graphify.log",
+             ".run.lock")
+DEFAULTS = {"UACC_VAULT_DIR": "/var/lib/uacc/vault", "UACC_GRAPH_DIR": "/var/lib/uacc-graph",
+            "UACC_GRAPHIFY": "", "UACC_GRAPH_MODEL": "qwen3:4b", "UACC_GRAPH_NOTES_PER_RUN": "200",
+            "UACC_GRAPH_RUNS_PER_DAY": "3", "UACC_GRAPH_DIRTY_MIN": "20", "UACC_GRAPH_NIGHTLY_HOUR": "3",
+            "UACC_GRAPH_TIMEOUT_S": "7000", "UACC_GRAPH_API_TIMEOUT_S": "1800", "UACC_UTC_OFFSET_MINUTES": "0",
+            "OLLAMA_BASE_URL": "http://127.0.0.1:11434"}
+
+
+def log(msg: str) -> None:
+    print(f"uacc-graph-run: {msg}", file=sys.stderr, flush=True)
+
+
+def _read_json(path: Path):
+    try:
+        if path.is_symlink() or path.stat().st_size > 1024 * 1024:
+            return None
+        return json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError, RecursionError):
+        return None
+
+
+def _write_json(path: Path, data) -> None:
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=".tmp-")
+    try:
+        os.fchmod(fd, 0o640)  # the app reads results through the group uacc-graph
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(data, f, indent=1, sort_keys=True)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.unlink(tmp)
+        raise
+
+
+def _write_bytes(path: Path, data: bytes) -> None:
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=".tmp-")
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.unlink(tmp)
+        raise
+
+
+def notes_in(base: Path) -> dict[str, bytes]:
+    """rel path -> bytes of every note file under base: regular files named <kind>-<12 hex>.md, no symlinks, no
+    hidden parts, at most MAX_NOTE_BYTES."""
+    out: dict[str, bytes] = {}
+    if not base.is_dir():
+        return out
+    for dirpath, dirnames, filenames in os.walk(base, followlinks=False):
+        dirnames[:] = sorted(d for d in dirnames if not d.startswith(".")
+                             and not os.path.islink(os.path.join(dirpath, d)))
+        for name in sorted(filenames):
+            if not NOTE_RE.match(name):
+                continue
+            path = Path(dirpath) / name
+            try:
+                st = path.lstat()
+            except OSError:
+                continue
+            if not (st.st_mode & 0o170000 == 0o100000) or st.st_size > MAX_NOTE_BYTES:
+                continue
+            try:
+                out[str(path.relative_to(base))] = path.read_bytes()
+            except OSError:
+                continue
+    return out
+
+
+def graphify_version(gfy: Path) -> str | None:
+    """From the install's dist-info folder name (nothing is executed)."""
+    for info in sorted(gfy.glob("lib/python*/site-packages/graphifyy-*.dist-info")):
+        return info.name.removeprefix("graphifyy-").removesuffix(".dist-info")
+    return None
+
+
+def child_env(out: Path, cfg: dict) -> dict:
+    """The whole environment Graphify gets (env -i): no key, no token, nothing from the unit's own environment."""
+    home = out / "home"
+    for d in (home, home / "cache", home / "config", home / "data", home / "tmp"):
+        d.mkdir(mode=0o700, parents=True, exist_ok=True)
+    return {"PATH": "/usr/bin:/bin", "HOME": str(home), "LANG": "C.UTF-8", "TMPDIR": str(home / "tmp"),
+            "XDG_CACHE_HOME": str(home / "cache"), "XDG_CONFIG_HOME": str(home / "config"),
+            "XDG_DATA_HOME": str(home / "data"), "PYTHONDONTWRITEBYTECODE": "1",
+            "OLLAMA_BASE_URL": cfg["OLLAMA_BASE_URL"], "OLLAMA_MODEL": cfg["UACC_GRAPH_MODEL"],
+            "GRAPHIFY_BACKEND": "ollama", "GRAPHIFY_QUERY_LOG_DISABLE": "1", "GRAPHIFY_NO_TIPS": "1",
+            "GRAPHIFY_MAX_RETRY_DEPTH": "1", "GRAPHIFY_OLLAMA_KEEP_ALIVE": "5m",
+            # per request (graphifyy 0.9.106 llm.py: default 600 s). qwen3:4b on CPU, sharing Ollama with other work,
+            # needs minutes per chunk; the proxy's upstream timeout is longer than this (final review I1).
+            "GRAPHIFY_API_TIMEOUT": cfg["UACC_GRAPH_API_TIMEOUT_S"],
+            # graphifyy 0.9.106 extract.py: 1 = serial, in this process. A process pool cannot work in the unit
+            # (no AF_UNIX for its pipes, /dev/shm not writable for its semaphores).
+            "GRAPHIFY_MAX_WORKERS": "1"}
+
+
+def argv_for(gfy: Path, corpus: Path, out: Path, model: str) -> list[str]:
+    return [str(gfy / "bin" / "graphify"), "extract", str(corpus), "--backend", "ollama", "--model", model,
+            "--out", str(out), "--max-concurrency", "1", "--token-budget", str(TOKEN_BUDGET)]
+
+
+def requests_for(data: bytes) -> int:
+    return max(1, -(-len(data.decode("utf-8", "replace")) // SLICE_CHARS))
+
+
+def _tokens(cost_path: Path, runs_before: int) -> tuple[int | None, int | None]:
+    cost = _read_json(cost_path)
+    if not isinstance(cost, dict) or not isinstance(cost.get("runs"), list) or len(cost["runs"]) <= runs_before:
+        return None, None
+    last = cost["runs"][-1]
+    return (last.get("input_tokens"), last.get("output_tokens")) if isinstance(last, dict) else (None, None)
+
+
+def _remove(p: Path) -> None:
+    if p.is_dir() and not p.is_symlink():
+        shutil.rmtree(p, ignore_errors=True)
+    elif p.exists() or p.is_symlink():
+        with contextlib.suppress(OSError):
+            p.unlink()
+
+
+def _empty_own(out: Path) -> None:
+    """The vault is off or gone: nothing of it stays in the job's folder (leftovers of an interrupted write too)."""
+    for name in OWN_FILES:
+        _remove(out / name)
+    for p in out.glob(".tmp-*"):
+        _remove(p)
+
+
+def _open_log(out: Path) -> int:
+    """<out>/graphify.log for Graphify's stdout and stderr: 0640, emptied each run, never a symlink."""
+    path = out / "graphify.log"
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW | os.O_CLOEXEC, 0o640)
+    os.fchmod(fd, 0o640)
+    return fd
+
+
+def _source_files(entry) -> set[str]:
+    out = set()
+    if isinstance(entry, dict):
+        for bucket in ("nodes", "edges", "hyperedges"):
+            items = entry.get(bucket)
+            for item in items if isinstance(items, list) else []:
+                if isinstance(item, dict) and isinstance(item.get("source_file"), str) and item["source_file"]:
+                    out.add(item["source_file"])
+    return out
+
+
+def _tidy(out: Path, corpus: Path) -> None:
+    """After every run (passed or failed): drop the outputs the app does not import, the child's temp files, and the
+    semantic cache entries whose notes are no longer in the copy (an unreadable entry goes too: it costs one
+    re-extraction at most)."""
+    gout = out / "graphify-out"
+    for name in UNUSED_OUTPUTS:
+        _remove(gout / name)
+    tmp = out / "home" / "tmp"
+    if tmp.is_dir() and not tmp.is_symlink():
+        for p in tmp.iterdir():
+            _remove(p)
+    live = set(notes_in(corpus))
+    cache = gout / "cache"
+    if not cache.is_dir() or cache.is_symlink():
+        return
+    for kind in sorted(cache.glob("semantic*")):
+        if not kind.is_dir() or kind.is_symlink():
+            continue
+        for entry in kind.rglob("*"):
+            if not entry.is_file() or entry.is_symlink():
+                continue
+            if entry.suffix != ".json":
+                if entry.suffix == ".tmp":
+                    _remove(entry)
+                continue
+            data = _read_json(entry)  # None: unreadable or over 1 MB
+            files = _source_files(data)
+            if data is None or (files and not files & live):
+                _remove(entry)
+
+
+# --- the pending journal (I3): a run killed between staging and its result is undone at the next start ----------
+
+def _stage(corpus: Path, out: Path, batch: list[str], removed: list[str], want: dict[str, bytes]) -> None:
+    """Unlink the removed notes first (never backed up: a deleted note does not come back, final review I3), then
+    back up every note of the batch (pending/old/<rel>), then write pending.json, then change the copy.
+    pending.json exists only once every backup is on disk, so a rollback always has what it needs."""
+    for rel in removed:
+        (corpus / rel).unlink(missing_ok=True)
+    pend = out / "pending"
+    if pend.exists():
+        shutil.rmtree(pend)
+    had_old = []
+    for rel in batch:
+        src = corpus / rel
+        if src.is_file() and not src.is_symlink():
+            _write_bytes(pend / "old" / rel, src.read_bytes())
+            had_old.append(rel)
+    _write_json(out / "pending.json", {"rels": list(batch), "had_old": had_old})
+    for rel in batch:
+        _write_bytes(corpus / rel, want[rel])
+
+
+def _rollback(corpus: Path, out: Path) -> int:
+    """Undo a staged batch (pending.json): the batch's notes as they were, its new ones gone. Removed notes are not
+    in the journal and stay removed. Returns how many notes were put back."""
+    pending = _read_json(out / "pending.json")
+    n = 0
+    if isinstance(pending, dict) and isinstance(pending.get("rels"), list):
+        had_old = set(pending.get("had_old") or [])
+        for rel in pending["rels"]:
+            if not isinstance(rel, str) or ".." in Path(rel).parts or Path(rel).is_absolute():
+                continue
+            old = out / "pending" / "old" / rel
+            if rel in had_old and old.is_file():
+                _write_bytes(corpus / rel, old.read_bytes())
+            else:
+                (corpus / rel).unlink(missing_ok=True)
+            n += 1
+    _clear_pending(out)
+    return n
+
+
+def _clear_pending(out: Path) -> None:
+    (out / "pending.json").unlink(missing_ok=True)
+    if (out / "pending").exists():
+        shutil.rmtree(out / "pending", ignore_errors=True)
+
+
+def main(argv: list[str], env: dict | None = None, *, now: datetime | None = None) -> int:
+    env = dict(os.environ if env is None else env)
+    cfg = {k: env.get(k) or v for k, v in DEFAULTS.items()}
+    if len(argv) != 1 or not UUID_RE.match(argv[0]):
+        log("usage: uacc-graph-run <user id>")
+        return 2
+    try:
+        lim = {"per_run": int(cfg["UACC_GRAPH_NOTES_PER_RUN"]), "per_day": int(cfg["UACC_GRAPH_RUNS_PER_DAY"]),
+               "dirty_min": int(cfg["UACC_GRAPH_DIRTY_MIN"]), "nightly": int(cfg["UACC_GRAPH_NIGHTLY_HOUR"]),
+               "timeout": int(cfg["UACC_GRAPH_TIMEOUT_S"])}
+        offset = int(cfg["UACC_UTC_OFFSET_MINUTES"])
+    except ValueError:
+        log("a limit is not a number")
+        return 2
+    if not -720 <= offset <= 840 or not 0 <= lim["nightly"] <= 23:
+        log("UACC_UTC_OFFSET_MINUTES or UACC_GRAPH_NIGHTLY_HOUR is out of range")
+        return 2
+    lim["tz"] = timezone(timedelta(minutes=offset))  # a fixed offset, like the app's instance setting
+    if now is None:
+        now = datetime.fromisoformat(env["UACC_GRAPH_NOW"]) if env.get("UACC_GRAPH_NOW") else datetime.now(UTC)
+    uid = argv[0]
+    vault, out = Path(cfg["UACC_VAULT_DIR"]) / uid, Path(cfg["UACC_GRAPH_DIR"]) / uid
+    marker = _read_json(vault / ".dirty") if vault.is_dir() else None
+    if not isinstance(marker, dict) or marker.get("enabled") is not True:
+        if out.is_dir():
+            _empty_own(out)
+        log("the memory vault is off for this person (or not written yet): nothing to do")
+        return 0
+    out.mkdir(mode=0o750, parents=True, exist_ok=True)  # production: the unit's StateDirectory
+    with open(out / ".run.lock", "a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        return _run(vault, out, cfg, marker, now, lim)
+
+
+def _num(v) -> int:
+    return v if isinstance(v, int) and not isinstance(v, bool) and v >= 0 else 0
+
+
+def _run(vault: Path, out: Path, cfg: dict, marker: dict, now: datetime, lim: dict) -> int:
+    corpus = out / "corpus"
+    corpus.mkdir(mode=0o700, exist_ok=True)
+    if (out / "pending.json").exists() or (out / "pending").exists():
+        n = _rollback(corpus, out)
+        log(f"an earlier run stopped before its result: {n} staged notes put back")
+    local = now.astimezone(lim["tz"])
+    day = local.date().isoformat()
+    graph = out / "graphify-out" / "graph.json"
+    ledger = _read_json(out / "runs.json")
+    if not isinstance(ledger, dict):
+        ledger = {}
+    last_id, last_at = ledger.get("last_run_id"), ledger.get("last_at")
+    if last_id and marker.get("folded_run") != last_id:
+        try:
+            waited = now - datetime.fromisoformat(last_at)
+        except (TypeError, ValueError):
+            waited = FOLD_WAIT
+        if waited < FOLD_WAIT:
+            log("the app has not read the last result yet: waiting")
+            return 0
+    dirty = _num(marker.get("count"))
+    deferred_before = _num(ledger.get("deferred"))
+    fails = _num(ledger.get("fails"))
+    stale = ledger.get("stale") is True  # a failed run removed notes the last graph still has: run again
+    nightly = local.hour == lim["nightly"]
+    if fails >= FAIL_BACKOFF:
+        due = nightly
+        why = f"{fails} failed runs in a row: only the nightly run, {lim['nightly']:02d}:30 local, until one passes"
+    else:
+        due = not graph.exists() or nightly or dirty >= lim["dirty_min"] or deferred_before > 0 or stale
+        why = f"{dirty} changed notes, fewer than {lim['dirty_min']}; nightly at {lim['nightly']:02d}:30 local"
+    if not due:
+        log(f"not due ({why})")
+        return 0
+    if ledger.get("day") != day:  # the counters roll over at local midnight
+        ledger.update(day=day, runs=0, notes=0)
+    app_runs = _num(marker.get("runs")) if marker.get("day") == day else 0
+    runs_today = max(_num(ledger.get("runs")), app_runs)
+    run_id = str(uuid.uuid4())
+    result = {"run_id": run_id, "at": now.astimezone(UTC).isoformat(), "day": day, "ok": False, "exit_code": None,
+              "duration_s": 0, "notes": 0, "deleted": 0, "deferred": deferred_before, "requests": 0,
+              "requests_estimate": True, "input_tokens": None, "output_tokens": None, "graphify_version": None,
+              "model": cfg["UACC_GRAPH_MODEL"], "refused_reason": None, "dirty_seen": 0,
+              "day_runs": runs_today, "day_notes": _num(ledger.get("notes"))}
+
+    def finish(code: int) -> int:
+        ledger.update(last_run_id=run_id, last_at=result["at"])
+        _write_json(out / "result.json", result)
+        _write_json(out / "runs.json", ledger)
+        return code
+
+    gfy = Path(cfg["UACC_GRAPHIFY"]) if cfg["UACC_GRAPHIFY"] else None
+    if gfy is None or not (gfy / "bin" / "graphify").is_file():
+        result["refused_reason"] = "graphify_missing"
+        log(f"Graphify is not installed at {gfy}")
+        return finish(0)
+    result["graphify_version"] = graphify_version(gfy)
+    if runs_today >= lim["per_day"]:
+        result["refused_reason"] = "daily_run_limit"
+        log(f"daily run limit reached ({runs_today} of {lim['per_day']} today, local time); not started")
+        return finish(0)
+
+    want, have = notes_in(vault), notes_in(corpus)
+    changed = sorted(rel for rel, data in want.items() if have.get(rel) != data)
+    removed = sorted(rel for rel in have if rel not in want)
+    if (not changed and not removed and graph.exists() and not stale) or (not want and not have):
+        result.update(ok=True, refused_reason="no_changes", dirty_seen=dirty, deferred=0)
+        ledger["deferred"] = 0
+        log("no changed notes: nothing to do")
+        return finish(0)
+    batch = changed[:lim["per_run"]]
+    result.update(notes=len(batch), deleted=len(removed), deferred=len(changed) - len(batch),
+                  requests=sum(requests_for(want[rel]) for rel in batch), dirty_seen=dirty)
+    ledger.update(runs=_num(ledger.get("runs")) + 1, notes=_num(ledger.get("notes")) + len(batch),
+                  deferred=result["deferred"])
+    runs_today = max(ledger["runs"], app_runs + 1)
+    result["day_runs"], result["day_notes"] = runs_today, ledger["notes"]
+    _write_json(out / "runs.json", ledger)  # counted before it starts: a killed run still used Ollama
+    _stage(corpus, out, batch, removed, want)
+
+    cost_path = out / "graphify-out" / "cost.json"
+    cost = _read_json(cost_path)
+    runs_before = len(cost["runs"]) if isinstance(cost, dict) and isinstance(cost.get("runs"), list) else 0
+    started = time.monotonic()
+    try:
+        logfd = _open_log(out)
+    except OSError as exc:
+        log(f"could not open graphify.log ({type(exc).__name__}); Graphify not started")
+        logfd, code = None, 126
+    if logfd is not None:
+        try:  # Graphify's own output only to graphify.log, never to the journal (it can echo note text)
+            proc = subprocess.run(argv_for(gfy, corpus, out, cfg["UACC_GRAPH_MODEL"]), env=child_env(out, cfg),
+                                  cwd=out, stdin=subprocess.DEVNULL, stdout=logfd, stderr=logfd,
+                                  timeout=lim["timeout"], check=False)
+            code = proc.returncode
+        except subprocess.TimeoutExpired:
+            code = 124
+        except OSError as exc:
+            log(f"could not start Graphify ({type(exc).__name__})")
+            code = 126
+        finally:
+            os.close(logfd)
+    result["duration_s"] = round(time.monotonic() - started, 1)
+    result["exit_code"] = code
+    result["input_tokens"], result["output_tokens"] = _tokens(cost_path, runs_before)
+    result["ok"] = code == 0 and graph.exists()
+    if result["ok"]:
+        _clear_pending(out)
+        ledger.update(fails=0, stale=False)
+    else:
+        _rollback(corpus, out)
+        ledger["deferred"] = len(changed)  # the next run sends them again
+        ledger.update(fails=fails + 1, stale=stale or bool(removed))
+        log(f"Graphify failed (exit {code}); the batch is back as it was, removed notes stay removed; "
+            "Graphify's output is in graphify.log")
+    try:
+        _tidy(out, corpus)
+    except OSError as exc:
+        log(f"could not tidy the job's folder ({type(exc).__name__}); the next run tries again")
+    log(f"done: ok={result['ok']} notes={len(batch)} deleted={len(removed)} deferred={result['deferred']} "
+        f"in {result['duration_s']}s")
+    return finish(0 if result["ok"] else 1)
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

@@ -1,0 +1,83 @@
+# Release 3.2a (spec 19.2): Graphify over one person's memory vault. Instance = the person's user id
+# (uacc-graph@<user id>.service, started by uacc-graph@<user id>.timer). Never started by the app.
+# Install: /etc/systemd/system/ (root-owned), with uacc-graph@.timer, uacc-graph-ollama@.socket and
+# uacc-graph-ollama@.service; the scripts at /usr/local/libexec/uacc/ (root-owned, 0755). Runs as its own system
+# user uacc-graph, never as the app's uacc (a same-uid process could reach the app's files through
+# /proc/<app pid>/root and signal the app): see the README, "Memory vault and link graph".
+[Unit]
+Description=Pond memory graph: Graphify over the vault of %i (local Ollama only)
+Documentation=file:///opt/uacc/current/README.md
+# The only reachable address: the Ollama proxy socket, bound inside this unit's private network namespace.
+Requires=uacc-graph-ollama@%i.socket
+After=uacc-graph-ollama@%i.socket uacc-backup.service
+JoinsNamespaceOf=uacc-graph-ollama@%i.socket
+
+[Service]
+Type=oneshot
+User=uacc-graph
+Group=uacc-graph
+# Its own folder /var/lib/uacc-graph/<user id> (0750, group uacc-graph: the app reads graph.json and result.json
+# through the group), created before the namespace and bound back below. The only writable path.
+StateDirectory=uacc-graph/%i
+StateDirectoryMode=0750
+# No EnvironmentFile and no credential: only these settings. The script builds Graphify's environment from
+# nothing (env -i) out of them.
+Environment=LANG=C.UTF-8 PATH=/usr/bin:/bin
+Environment=OLLAMA_BASE_URL=http://127.0.0.1:11434
+Environment=UACC_GRAPHIFY=/opt/uacc/graphify/0.9.106 UACC_GRAPH_MODEL=qwen3:4b
+Environment=UACC_GRAPH_NOTES_PER_RUN=200 UACC_GRAPH_RUNS_PER_DAY=3
+Environment=UACC_VAULT_DIR=/var/lib/uacc/vault UACC_GRAPH_DIR=/var/lib/uacc-graph
+# The nightly run's local hour, and local time itself: set UACC_UTC_OFFSET_MINUTES to the instance's
+# utc_offset_minutes and UACC_GRAPH_NIGHTLY_HOUR to the app's UACC_GRAPH_NIGHTLY_HOUR (both default as here).
+Environment=UACC_UTC_OFFSET_MINUTES=0 UACC_GRAPH_NIGHTLY_HOUR=3
+ExecStart=/usr/bin/python3 -I /usr/local/libexec/uacc/uacc-graph-run %i
+# Load: Ollama's own memory for the model is outside this cap (it is Ollama's process).
+CPUQuota=200%
+MemoryMax=3G
+Nice=15
+IOWeight=20
+# Two-hour limit. RuntimeMaxSec= has no effect on Type=oneshot (systemd 255 ignores it), so the limit is the
+# start timeout; the script itself stops Graphify at 7000 s.
+TimeoutStartSec=7200
+# Files: /var/lib/uacc is an empty read-only tmpfs except this person's vault (read-only; readable through the
+# group uacc-graph). The deploy tree, the creds, the Codex homes, the app's env file and Postgres are hidden.
+# /dev/shm is a private tmpfs (the host's is shared).
+TemporaryFileSystem=/var/lib/uacc:ro
+TemporaryFileSystem=/dev/shm
+BindReadOnlyPaths=-/var/lib/uacc/vault/%i
+# Every person's job runs as uacc-graph: /var/lib/uacc-graph is hidden too and only this instance's own folder is
+# bound back, so one person's job never sees another's copy of their vault (fix round 2, RM3).
+TemporaryFileSystem=/var/lib/uacc-graph:ro
+BindPaths=/var/lib/uacc-graph/%i
+InaccessiblePaths=-/opt/uacc/current -/opt/uacc/releases -/opt/uacc/codex -/var/lib/uacc/creds -/var/lib/uacc/codex
+InaccessiblePaths=-/etc/uacc -/run/postgresql -/var/run/postgresql -/var/lib/postgresql
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+UMask=0027
+NoNewPrivileges=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectProc=invisible
+# A user namespace of its own: even a process of the same uid elsewhere is out of reach through /proc.
+PrivateUsers=yes
+RestrictSUIDSGID=yes
+RestrictRealtime=yes
+RestrictNamespaces=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=no
+CapabilityBoundingSet=
+AmbientCapabilities=
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+# Network: a private namespace (loopback only) where the Ollama proxy socket is the one listener; on top of it,
+# IPv4 only and 127.0.0.1 only.
+PrivateNetwork=yes
+RestrictAddressFamilies=AF_INET
+IPAddressAllow=127.0.0.1
+IPAddressDeny=any

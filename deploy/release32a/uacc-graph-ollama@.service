@@ -1,0 +1,40 @@
+# Release 3.2a: the graph sandbox's only way out. An allowlisting HTTP proxy (uacc-graph-ollama-proxy, stdlib
+# Python) on the socket inside the graph unit's network namespace, forwarding to the host's Ollama on
+# 127.0.0.1:11434 only: POST /api/chat, /api/generate, /api/show and GET /api/tags, /api/version, with the request's
+# model checked against qwen3:4b; everything else (pull, push, create, delete, copy, other models) is 403.
+[Unit]
+Description=Allowlisting Ollama proxy for the memory graph sandbox of %i
+Requires=uacc-graph-ollama@%i.socket
+BindsTo=uacc-graph-ollama@%i.socket
+After=uacc-graph-ollama@%i.socket
+
+[Service]
+ExecStart=/usr/bin/python3 -I /usr/local/libexec/uacc/uacc-graph-ollama-proxy --model qwen3:4b --upstream 127.0.0.1:11434
+# A user of its own (not uacc-graph, not uacc): nothing in the graph sandbox can change or signal it.
+DynamicUser=yes
+CPUQuota=50%
+MemoryMax=256M
+UMask=0077
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectProc=invisible
+NoNewPrivileges=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictSUIDSGID=yes
+RestrictRealtime=yes
+RestrictNamespaces=yes
+LockPersonality=yes
+CapabilityBoundingSet=
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+InaccessiblePaths=-/var/lib/uacc -/var/lib/uacc-graph -/opt/uacc/current -/opt/uacc/releases -/etc/uacc
+RestrictAddressFamilies=AF_INET
+IPAddressAllow=127.0.0.1
+IPAddressDeny=any

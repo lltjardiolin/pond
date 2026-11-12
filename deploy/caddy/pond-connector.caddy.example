@@ -1,0 +1,31 @@
+# Pond connector for Claude and ChatGPT (optional). Public HTTPS on 443.
+# Set UACC_PUBLIC_URL=https://pond.example.com and UACC_CONNECTOR_ENABLED=true in your .env (see README.md).
+# Only the MCP endpoint, its OAuth endpoints, the waiting page and the four metadata documents reach the
+# command center. Everything else (the app, login, API, the /connect consent page) stays tailnet-only and is 404 here.
+# The backend checks the same list again by Host header (backend/uacc/connector.py PUBLIC_PATHS), so keep the two
+# lists identical. Caddy path matching ignores case (/MCP passes here); the backend matches exactly and 404s it.
+# Do not add `header_up Host` (the backend needs the original Host) and do not add
+# `trusted_proxies` (Caddy must replace any X-Forwarded-For the client sends; the per-IP limits rely on it).
+# Append to /etc/caddy/Caddyfile, then: sudo caddy validate --config /etc/caddy/Caddyfile && sudo systemctl reload caddy
+pond.example.com {
+    # bind 203.0.113.10   # optional: your server's public address
+    header {
+        Strict-Transport-Security "max-age=31536000"
+        X-Content-Type-Options nosniff
+        Referrer-Policy no-referrer
+        -Server
+    }
+
+    @mcp path /mcp /mcp/register /mcp/authorize /mcp/token /mcp/revoke /mcp/waiting /.well-known/oauth-authorization-server /.well-known/oauth-authorization-server/mcp /.well-known/oauth-protected-resource /.well-known/oauth-protected-resource/mcp
+
+    handle @mcp {
+        # Same cap as the backend's PUBLIC_MAX_BODY (512 * 1024 bytes).
+        request_body {
+            max_size 512KiB
+        }
+        reverse_proxy 127.0.0.1:9140
+    }
+    handle {
+        respond 404
+    }
+}

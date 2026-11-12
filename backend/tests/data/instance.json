@@ -1,0 +1,22 @@
+{
+  "integrations": [],
+  "instance": {
+    "owner_name": "Owner",
+    "utc_offset_minutes": 480,
+    "timezone_label": "UTC+8",
+    "bridge_name": "pond",
+    "connector_scope": "pond",
+    "internal_names": ["Atlas", "Nova", "Juno", "Remy", "ORBIT", "NORTHWIND", "Contoso", "Globex", "Initech",
+                       "Initech Labs", "Brand Watch", "Umbrella"],
+    "channels": [
+      {"slug": "orbit", "title": "ORBIT", "integration": "hermes-orbit-linux"},
+      {"slug": "northwind", "title": "NORTHWIND", "integration": "openclaw-northwind-linux"},
+      {"slug": "contoso", "title": "Contoso", "integration": "hermes-contoso-mac"},
+      {"slug": "globex", "title": "Globex"},
+      {"slug": "initech", "title": "Initech"},
+      {"slug": "brand-watch", "title": "Brand Watch"},
+      {"slug": "umbrella", "title": "Umbrella"},
+      {"slug": "general", "title": "General"}
+    ]
+  }
+}

@@ -1,0 +1,17 @@
+# Reach a Hermes gateway that runs on another machine (say a laptop on your tailnet) through an SSH tunnel:
+# local 127.0.0.1:8650 -> that machine's 127.0.0.1:8650. Point the integration's base_url at http://127.0.0.1:8650.
+# On the agent machine, restrict the key (deploy/ssh/authorized_keys_line.example). Replace user@agent-host.
+[Unit]
+Description=Pond tunnel to a remote Hermes gateway (127.0.0.1:8650 -> agent-host 127.0.0.1:8650)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+ExecStart=/usr/bin/ssh -N -o ExitOnForwardFailure=yes -o ServerAliveInterval=30 -o ServerAliveCountMax=3 \
+  -o BatchMode=yes -o IdentitiesOnly=yes -i %h/.ssh/id_ed25519_pond_tunnel \
+  -L 127.0.0.1:8650:127.0.0.1:8650 user@agent-host
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=default.target

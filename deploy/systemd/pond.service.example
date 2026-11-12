@@ -1,0 +1,22 @@
+# Pond as a systemd --user service (single user, simplest setup). Copy to ~/.config/systemd/user/pond.service,
+# adjust the paths, then: systemctl --user daemon-reload && systemctl --user enable --now pond
+# Pond listens on 127.0.0.1 only; put it on your tailnet with `tailscale serve` (see README.md, Access).
+[Unit]
+Description=Pond command center (127.0.0.1:9140)
+After=network-online.target
+
+[Service]
+WorkingDirectory=%h/pond/backend
+Environment=UACC_ENV_FILE=%h/pond/.env
+ExecStart=%h/.local/bin/uv run --frozen uvicorn --factory uacc.main:create_app --host 127.0.0.1 --port 9140 --proxy-headers --forwarded-allow-ips 127.0.0.1
+Restart=on-failure
+RestartSec=5
+CPUQuota=100%
+MemoryHigh=1536M
+MemoryMax=2G
+NoNewPrivileges=yes
+PrivateTmp=yes
+UMask=0077
+
+[Install]
+WantedBy=default.target
