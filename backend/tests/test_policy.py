@@ -37,7 +37,7 @@ def test_hard_rules():
     assert hard_rule_violations("ref 4111 1111 1111 1112", []) == []          # fails Luhn
     assert "bank_details" in hard_rule_violations("BPI account no. 1234567890", [])
     assert "bank_details" in hard_rule_violations("IBAN DE89370400440532013000", [])
-    assert hard_rule_violations("call me on 0917-123-4567", ["09171234567"]) == ["personal_info"]
+    assert hard_rule_violations("call me on 0900-000-0001", ["09000000001"]) == ["personal_info"]
     assert hard_rule_violations("meet at 12 Maple St", ["12 maple st"]) == ["personal_info"]
     assert hard_rule_violations("status please", ["12 maple st"]) == []
 
@@ -130,7 +130,7 @@ def test_a5_personal_terms_match_whole_words():
     assert hard_rule_violations("Summarise the banana report", ["Ana"]) == []
     assert hard_rule_violations("Review the analysis", ["Ana"]) == []
     assert hard_rule_violations("meet at 12 MAPLE ST.", ["12 maple st"]) == ["personal_info"]
-    assert hard_rule_violations("call 0917 123 4567", ["0917-123-4567"]) == ["personal_info"]
+    assert hard_rule_violations("call 0900 000 0001", ["0900-000-0001"]) == ["personal_info"]
     assert hard_rule_violations("go to the QZ office", ["qz"]) == []  # under 3 characters: ignored
 
 
@@ -284,7 +284,7 @@ _R4_REVIEW_GROUPS = {
                   "Reply J. Reyes", "Text A. Santos the quote", "Text Kuya Mark", "Text kuya Mark", "Message ate Liza",
                   "Message Ate Liza", "Text Doc Santos"],
     # phone numbers / handles as objects
-    "phone": ["Text 09171234567 that we accept", "Text +63 917 123 4567 the address", "Message +639171234567",
+    "phone": ["Text 09000000001 that we accept", "Text +63 900 000 0001 the address", "Message +639000000001",
               "Text @markreyes", "Message @markreyes", "Reply @markreyes", "Tell @markreyes", "Text the number on the invoice"],
     # Taglish
     "taglish": ["Pakisabi kay Mark", "I-message mo si client", "I-text mo si Mark", "Mag-reply ka kay Mark",
@@ -317,7 +317,7 @@ _R4_LISTED = [
     "Let me know, the client too", "Let me know by Friday, Mark too", "Tell me what changed, Mark too",
     "Tell me the status, the vendor as well", "Let me know when done, Mark as well", "Ask Mark whether he is free",
     "Ask Mark about the deadline", "Ask Mark if the quote is final", "Ask the vendor to resend",
-    "Text 09171234567 that we accept", "Text +63 917 123 4567 the address", "Message +639171234567",
+    "Text 09000000001 that we accept", "Text +63 900 000 0001 the address", "Message +639000000001",
     "TEXT MARK THE ADDRESS", "REPLY MARK TODAY", "ANSWER MARK", "Text sir Mark", "Text ma'am Liza", "Text kuya Mark",
     "I-text mo si Mark", "Text mo si Mark", "Reply ka kay Mark", "Mag-reply ka kay Mark", "Confirm the date with the vendor",
     "Messaging Mark", "Proceed with messaging the client", "text mark the address", "reply mark with a yes",

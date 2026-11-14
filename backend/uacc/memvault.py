@@ -131,7 +131,7 @@ _APP_PW = re.compile(
     rf"|{_PW_GROUPS}\s*(?:<-+|-+>|[(:=\u2014-])\s*(?:{_MAIL_LABEL}|{_APP_LABEL})")
 _MOBILE = re.compile(r"(?<![\d+.])(?:\+?63[\s.-]?|0)9\d{2}[\s.-]?\d{3}[\s.-]?\d{4}(?![\d.]\d)")  # PH mobile numbers
 # ...which next to an e-wallet word are a payment account (fix round 2b): refused like bank details
-# "Maya" is also a name ("Maya 0917 123 4567 is the new intern"): it counts only after send/pay/transfer/my/via/to
+# "Maya" is also a name ("Maya 0900 000 0001 is the new intern"): it counts only after send/pay/transfer/my/via/to
 _EWALLET = (r"(?i:\b(?:g-?cash|paymaya|coins\.ph|grab ?pay|shopee ?pay|e-?wallet)\b"
             r"|\b(?:send|pay|paid|transfer(?:red)?|my|via|thru|through|to|sa)\s+(?:\S+\s+){0,2}?maya\b"
             r"|\bmaya\s+(?:no\.?|number|account|acct|wallet)\b)")
@@ -212,8 +212,8 @@ def filter_body(text: str, personal_terms: list[str]) -> tuple[str | None, str |
     if _SECRET_CS.search(check) or _SECRET_KV.search(check) or _SECRET_CI.search(check) or _has_app_password(check):
         return None, "secret"
     # Cards, e-wallet numbers and the vault's bank rule see phone numbers as they are (fix round 3, M-a: "BDO
-    # 0917-123-4567 savings" is an account); only policy's looser bank rule runs with them masked (R5: "account
-    # manager 0917 123 4567" is a phone).
+    # 0900-000-0001 savings" is an account); only policy's looser bank rule runs with them masked (R5: "account
+    # manager 0900 000 0001" is a phone).
     if "card_number" in policy.hard_rule_violations(check, []) or _luhn_card(check):
         return None, "card_number"
     if _EWALLET_NUMBER.search(check) or _BANK_VAULT.search(check):

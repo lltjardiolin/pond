@@ -126,7 +126,7 @@ async def _set_terms(app, uid, terms):
     ("card 4111  1111  1111  1111", "card_number"),
     ("BPI acct# 1234-5678-90", "bank_details"),
     ("BDO savings 001234567890", "bank_details"),
-    ("GCash 09171234567890", "bank_details"),
+    ("GCash 09000000001890", "bank_details"),
 ])
 def test_filter_refuses_secrets_cards_and_bank_details(text, reason):
     out, why = memvault.filter_body(text, [])
@@ -135,10 +135,10 @@ def test_filter_refuses_secrets_cards_and_bank_details(text, reason):
 
 def test_filter_redacts_amounts_addresses_and_personal_terms():
     text = ("Quote is ₱125,000 or USD 3,000 (about 2,100 dollars). Mail mark@example.com. "
-            "Alex Doe lives at 12 Mango Street; her number 0917 555 1234. Banana stays.")
-    out, why = memvault.filter_body(text, ["Alex Doe", "12 Mango Street", "09175551234", "Ana"])
+            "Alex Doe lives at 12 Mango Street; her number 0900 000 0002. Banana stays.")
+    out, why = memvault.filter_body(text, ["Alex Doe", "12 Mango Street", "09000000002", "Ana"])
     assert why is None
-    for gone in ("125,000", "3,000", "2,100", "mark@example.com", "Alex Doe", "Mango", "0917 555 1234"):
+    for gone in ("125,000", "3,000", "2,100", "mark@example.com", "Alex Doe", "Mango", "0900 000 0002"):
         assert gone not in out, gone
     assert out.count("[amount]") == 3 and "[email]" in out and "[personal]" in out and "Banana stays." in out
     assert memvault.filter_body("Plain words only.", ["Ana"]) == ("Plain words only.", None)
@@ -155,9 +155,9 @@ def test_filter_redacts_amounts_addresses_and_personal_terms():
     "app responsibilities",
     "Open the app and then this will send more",
     "Design token: brand blue",
-    "account manager 0917 123 4567",
-    "Call the account manager at +63 917 123 4567 tomorrow",
-    "call me 0917 123 4567",
+    "account manager 0900 000 0001",
+    "Call the account manager at +63 900 000 0001 tomorrow",
+    "call me 0900 000 0001",
     "Maya will call tomorrow about the plan",
 ])
 def test_filter_passes_ordinary_text(text):
@@ -175,15 +175,15 @@ def test_filter_passes_ordinary_text(text):
     ("?token=abc", "secret"),
     ("card 4111/1111/1111/1111", "card_number"),
     # fix round 2b: a mobile number next to an e-wallet word is a payment account
-    ("GCash 0917 123 4567", "bank_details"),
-    ("send to my Maya +63 917 1234567", "bank_details"),
-    ("G-Cash: 09171234567", "bank_details"),
-    ("PayMaya 0917-123-4567", "bank_details"),
-    ("Coins.ph 09171234567", "bank_details"),
-    ("GrabPay 0917 123 4567", "bank_details"),
-    ("ShopeePay 0917 123 4567", "bank_details"),
-    ("my e-wallet is 0917 123 4567", "bank_details"),
-    ("0917 123 4567 (GCash)", "bank_details"),
+    ("GCash 0900 000 0001", "bank_details"),
+    ("send to my Maya +63 900 0000001", "bank_details"),
+    ("G-Cash: 09000000001", "bank_details"),
+    ("PayMaya 0900-000-0001", "bank_details"),
+    ("Coins.ph 09000000001", "bank_details"),
+    ("GrabPay 0900 000 0001", "bank_details"),
+    ("ShopeePay 0900 000 0001", "bank_details"),
+    ("my e-wallet is 0900 000 0001", "bank_details"),
+    ("0900 000 0001 (GCash)", "bank_details"),
 ])
 def test_filter_refuses_round_2_forms(text, reason):
     assert memvault.filter_body(text, []) == (None, reason)
@@ -819,19 +819,19 @@ PROBE3_PASS = [
     "Atlas applied the fix, and then will ship soon", "WhatsApp group: they said that this week works",
     "Gmail sync done this week", "Google Meet with team next week", "Gmail: they said that this week works",
     "password reset done; Owner will test soon", "Google accountabilities review", "IMAP sync okay, will test more",
-    "Design token: brand blue", "account manager 0917 123 4567", "call me 0917 123 4567", "Maya will call tomorrow",
-    "Maya 0917 123 4567 is the new intern", "token: n/a", "Our SMTP host uses port 465 now", "rate 1,500/hr",
+    "Design token: brand blue", "account manager 0900 000 0001", "call me 0900 000 0001", "Maya will call tomorrow",
+    "Maya 0900 000 0001 is the new intern", "token: n/a", "Our SMTP host uses port 465 now", "rate 1,500/hr",
 ]
 PROBE3_REFUSE = [
     "Gmail app password: abcd efgh ijkl mnop", "App password ABCD EFGH IJKL MNOP", "gmail abcd-efgh-ijkl-mnop",
     "gmail: abcdefghijklmnop", "SMTP pass = 'abcd efgh ijkl mnop'", "google app password is abcd efgh ijkl mnop",
     "Gmail for owner: abcd efgh ijkl mnop", "app pw: abcd efgh ijkl mnop", "app pass abcd efgh ijkl mnop",
     "abcd efgh ijkl mnop  <- gmail", "abcd efgh ijkl mnop (gmail)", "Gmail\n\nabcd efgh ijkl mnop",
-    "GCash 0917 123 4567", "send to my Maya +63 917 1234567", "0917-123-4567 (GCash)", "GrabPay: 09171234567",
+    "GCash 0900 000 0001", "send to my Maya +63 900 0000001", "0900-000-0001 (GCash)", "GrabPay: 09000000001",
     "Cookie: session=abcdef123456", "card 4111/1111/1111/1111",
-    "card " + " ".join(_luhnify("411109171234567")[i:i + 4] for i in range(0, 16, 4)),
-    "card " + _luhnify("411109171234567"),
-    "BDO 0917-123-4567 savings", "BPI acct 0912 345 6789", "token: abc123def", "X-Auth-Token: abc", "?token=abc",
+    "card " + " ".join(_luhnify("411109000000001")[i:i + 4] for i in range(0, 16, 4)),
+    "card " + _luhnify("411109000000001"),
+    "BDO 0900-000-0001 savings", "BPI acct 0900 000 0003", "token: abc123def", "X-Auth-Token: abc", "?token=abc",
 ]
 PROBE3_REDACT = ["Budget P50000", "Php fifty thousand", "ten thousand pesos", "₱.50"]
 
@@ -881,13 +881,13 @@ PROBE4_REFUSE = [
     "SG.abcdefghijklmnopqrstuv.wxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456",
     "pplx-abcdefghijklmnopqrstuvwxyz0123456789abcd",
     "postgresql://uacc:hunter2@127.0.0.1:5435/uacc", "https://user:hunter2@host.example/repo.git",
-    "redis://:s3cret@cache:6379/0", "GCash: 0917.123.4567", "PayMaya 0917.123.4567",
+    "redis://:s3cret@cache:6379/0", "GCash: 0900.000.0001", "PayMaya 0900.000.0001",
 ]
 PROBE4_PASS = [
     "pw: reset next week", "Pass the deck to Nova", "Our app pass rate is high this term", "Login with Google today",
     "Password policy: must have more than twelve chars", "Login: done, next is the dash",
     "https://host.example:8443/app/", "see https://example.com/a@b", "Version 4.2.1 shipped on 2026-11-11",
-    "Maya said 0917 123 4567 works", "Call Maya at 0917 123 4567", "boarding pass ready", "passport renewal Monday",
+    "Maya said 0900 000 0001 works", "Call Maya at 0900 000 0001", "boarding pass ready", "passport renewal Monday",
     # Task 2 fix round 1 (I4): the verb "pass" before an alphanumeric word is not a password
     "We need to pass 3rd-party audit next week", "Pass 2026Q4 targets to Nova", "boarding pass PR102A ready",
     "pass covid19 test results to HR", "Did they pass Round2?", "pass ISO27001 audit", "PW: v2 draft due Friday",

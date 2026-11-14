@@ -242,7 +242,7 @@ def test_reason_names(kind):
 LEAKS = [  # the reviewer's three cases (C1): the title alone passes the filters, the whole text is refused
     ("abcd efgh ijkl mnop", "that is the gmail app password", "abcd efgh ijkl mnop", "password"),
     ("0012 3456 7890 12", "BDO savings account", "0012 3456 7890", "bank_details"),
-    ("0917 123 4567", "my gcash", "0917 123 4567", "bank_details"),
+    ("0900 000 0001", "my gcash", "0900 000 0001", "bank_details"),
 ]
 
 

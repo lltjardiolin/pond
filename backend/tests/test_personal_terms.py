@@ -27,9 +27,9 @@ async def _raw(app, user_id):
 async def test_terms_round_trip_encrypted(app, client, signed_in):
     assert (await client.get(URL)).json() == {"terms": [], "masked": False}
     r = await client.put(URL, headers=H, json={"terms": ["  12 Maple St ", "John Doe", "12 maple st",
-                                                         "0917 555 1234"]})
+                                                         "0900 000 0002"]})
     assert r.status_code == 200, r.text
-    assert r.json() == {"terms": ["12 Maple St", "John Doe", "0917 555 1234"],  # trimmed, duplicates removed
+    assert r.json() == {"terms": ["12 Maple St", "John Doe", "0900 000 0002"],  # trimmed, duplicates removed
                         "masked": False}
     assert (await client.get(URL)).json() == r.json()
 
@@ -114,7 +114,7 @@ async def test_terms_block_agent_message(app, client, signed_in):
 
 
 async def test_unverified_get_is_masked(app, client, signed_in):
-    terms = ["12 Maple St", "John Doe", "0917 555 1234", "abc"]
+    terms = ["12 Maple St", "John Doe", "0900 000 0002", "abc"]
     assert (await client.put(URL, headers=H, json={"terms": terms})).status_code == 200
     async with app.state.pool.connection() as conn:
         await conn.execute("update web_sessions set verified_until = null where token_hash = %s",
