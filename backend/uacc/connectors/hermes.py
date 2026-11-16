@@ -48,6 +48,8 @@ class HermesConnector:
     async def _call(self, target: Target, method: str, template: str, *, params: dict[str, str] | None = None,
                     query: dict[str, Any] | None = None, json: Any = None, headers: dict[str, str] | None = None,
                     auth: bool = True) -> httpx.Response:
+        if not isinstance(target, Target):  # a webhook agent (connectors.webhook) has no Hermes API at all
+            raise UnsupportedCapability("not a Hermes agent")
         enabled = ALLOWLIST.get((method, template))
         if not enabled:
             raise UnsupportedCapability(f"{method} {template} is not enabled")

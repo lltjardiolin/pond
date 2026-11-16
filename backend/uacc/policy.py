@@ -4,7 +4,10 @@ Pure functions, regex only, no I/O. When unsure, a message is classified as exte
 costs the owner one approval card.
 """
 import re
+import unicodedata
+from collections.abc import Iterable
 from dataclasses import dataclass
+from datetime import date, datetime
 from enum import StrEnum
 
 from . import instance
@@ -488,7 +491,7 @@ def outside_details(text: str, known_names: set[str]) -> list[str]:
     return kinds
 
 
-# --- inside work allowlist (owner decision 2026-11-09: free only if clearly inside work, fail closed) ---------------------
+# --- inside work allowlist (owner decision: free only if clearly inside work, fail closed) ---------------------
 
 _ABBREV = re.compile(r"\b(?:mr|mrs|ms|dr|atty|engr|sr|jr|st|sta|sto|gen|gov|hon|prof|vs|etc|no|approx|incl|e\.g|i\.e)\.",
                      re.IGNORECASE)
@@ -793,7 +796,7 @@ def inside_work_failure(text: str, known_names: set[str]) -> str | None:
 
 
 def classify_agent_message(text: str, *, tainted: bool, known_names: set[str]) -> Classification:
-    """INTERNAL only if the message is clearly inside work (owner decision 2026-11-09, fail closed). The deny layers run first:
+    """INTERNAL only if the message is clearly inside work (owner decision, fail closed). The deny layers run first:
     outside actions and guards, then outside details after untrusted reads; then every clause must pass the inside
     work allowlist."""
     text = _unwrap(text)
@@ -819,7 +822,7 @@ def classify_agent_message(text: str, *, tainted: bool, known_names: set[str]) -
     return Classification(Effect.INTERNAL, [])
 
 
-# --- email drafts (owner decision 2026-11-09: only lead emails and follow-ups are sent, each on its own card) -----------------
+# --- email drafts (owner decision: only lead emails and follow-ups are sent, each on its own card) -----------------
 
 # Task 14 (round-5 review list): every way of having an agent send a person a written message. A card carrying one
 # of these must carry the exact draft; the agent prepares it first (request_from_agent draft_followup/draft_lead_email).
@@ -952,6 +955,46 @@ def _has_personal_term(text: str, personal_terms: list[str]) -> bool:
     return False
 
 
+# Release 3.4 Task 6 fix round 2 (N-3): Cyrillic and Greek letters that look like Latin ones, folded to Latin before
+# lead names are compared ("Mаrk" with a Cyrillic а names "Mark").
+_LOOKALIKES = str.maketrans({
+    "а": "a", "в": "b", "е": "e", "ё": "e", "к": "k", "м": "m", "н": "h", "о": "o", "р": "p", "с": "c", "т": "t",
+    "у": "y", "х": "x", "і": "i", "ї": "i", "ј": "j", "ѕ": "s", "ԁ": "d", "ӏ": "l", "һ": "h", "ԛ": "q", "ԝ": "w",
+    "А": "A", "В": "B", "Е": "E", "К": "K", "М": "M", "Н": "H", "О": "O", "Р": "P", "С": "C", "Т": "T", "У": "Y",
+    "Х": "X", "І": "I", "Ј": "J", "Ѕ": "S",
+    "α": "a", "β": "b", "ε": "e", "η": "n", "ι": "i", "κ": "k", "ν": "v", "ο": "o", "ρ": "p", "τ": "t", "υ": "u",
+    "χ": "x", "Α": "A", "Β": "B", "Ε": "E", "Ζ": "Z", "Η": "H", "Ι": "I", "Κ": "K", "Μ": "M", "Ν": "N", "Ο": "O",
+    "Ρ": "P", "Τ": "T", "Υ": "Y", "Χ": "X"})
+
+
+def _fold(text: str, invisible: str = "") -> str:
+    """Text as lead names are compared (Release 3.4 fix rounds 1-2, M-1 and N-3): NFKC, every format or invisible
+    character (Unicode category Cf: zero-width spaces and joiners, invisible operators, soft hyphens...) replaced by
+    `invisible` ("" or " "), Cyrillic/Greek look-alikes mapped to Latin, accents stripped (NFKD, combining marks
+    dropped), case folded, and every run of other non-alphanumerics (hyphens, underscores, commas, dots, spaces) one
+    space, with a space at each end so words match whole."""
+    text = unicodedata.normalize("NFKC", str(text))
+    text = "".join(invisible if unicodedata.category(ch) == "Cf" else ch for ch in text).translate(_LOOKALIKES)
+    text = "".join(ch for ch in unicodedata.normalize("NFKD", text) if not unicodedata.combining(ch))
+    return " " + " ".join(re.sub(r"[\W_]+", " ", text.casefold()).split()) + " "
+
+
+def _has_lead_term(text: str, lead_terms) -> bool:
+    """Whether `text` names any lead term as whole words after _fold: "José Carter", "jose-carter", "Jose_Carter",
+    "Jose\u200bCarter", "Jo\u2062se Carter", "Jоse Carter" (Cyrillic о) and "Carter, Jose" all name "Jose Carter", and
+    "van Berg, Jan" names "Jan van Berg" (every comma split: surnames of several words). Terms under
+    MIN_TERM_CHARS are ignored."""
+    texts = {_fold(text), _fold(text, " ")}  # an invisible character hides a gap, or splits a word
+    for term in usable_terms(list(lead_terms)):
+        words = _fold(term).split()
+        if not words:
+            continue
+        variants = {" ".join(words[k:] + words[:k]) for k in range(len(words))}  # "Surname(s), Given"
+        if any(f" {v} " in t for v in variants for t in texts):
+            return True
+    return False
+
+
 def hard_rule_violations(text: str, personal_terms: list[str]) -> list[str]:
     """Codes of hard rules `text` breaks: card_number, bank_details, personal_info."""
     codes = []
@@ -964,7 +1007,38 @@ def hard_rule_violations(text: str, personal_terms: list[str]) -> list[str]:
     return codes
 
 
-# --- fixed requests (owner decision 2026-11-09, task 14) -------------------------------------------------------------------
+def outside_hosted_violations(text: str, personal_terms: list[str], lead_terms: Iterable[str] = ()) -> list[str]:
+    """Release 3.3 (spec 17.0a): what never goes to an agent hosted outside the company (runtime `webhook`),
+    on top of the hard rules: an email address, a phone number, an amount (_MONEY) or a personal term. Codes
+    email_address, phone, money, personal_info; any match refuses the send or the card exactly like a hard rule.
+    Release 3.4 (spec 18.0): code lead_name when the text names any saved lead's name or company (`lead_terms`, from
+    leads.lead_terms), matched by _has_lead_term: any case, accents, zero-width characters, hyphens, underscores and
+    spacing ignored, "Last, First" too, whole words only, terms of at least MIN_TERM_CHARS."""
+    codes = []
+    if _EMAIL.search(text):
+        codes.append("email_address")
+    if _PHONE.search(text):
+        codes.append("phone")
+    if _MONEY.search(text):
+        codes.append("money")
+    if _has_personal_term(text, personal_terms):
+        codes.append("personal_info")
+    if _has_lead_term(text, lead_terms):
+        codes.append("lead_name")
+    return codes
+
+
+def agent_rule_violations(runtime_kind: str | None, text: str, personal_terms: list[str],
+                          lead_terms: Iterable[str] = ()) -> list[str]:
+    """The hard rules, plus outside_hosted_violations (with `lead_terms`: code lead_name) when the agent's runtime is
+    `webhook` (codes deduplicated). Other runtimes ignore `lead_terms`."""
+    codes = hard_rule_violations(text, personal_terms)
+    if runtime_kind == "webhook":
+        codes += [c for c in outside_hosted_violations(text, personal_terms, lead_terms) if c not in codes]
+    return codes
+
+
+# --- fixed requests (owner decision, task 14) -------------------------------------------------------------------
 # The ONLY messages an agent gets without the owner's tap: these app-written templates, with a validated lead name as
 # their one parameter. Everything the orchestrator writes in its own words is a card (agent_tools.message_agent).
 REQUEST_KINDS: dict[str, str] = {
@@ -983,17 +1057,32 @@ REQUEST_KINDS: dict[str, str] = {
     # still-open item numbers of that plan, e.g. "1, 3".
     "plan_status": "Status check from the command center on today's plan, items {items}: for each number, is it "
                    "done, in progress, or blocked, and why? Reply here, one line per number.",
+    # The Friday weekly review only (Release 3.3, spec 17.0), sent to the planner: {week} = day_label(Monday),
+    # {rows} = one line per venture of counts and plan-item stages (weekly_rows). No amount, no mail, no names.
+    "weekly_scorecard": "Weekly scorecard from the command center, week of {week}. Counts only, per venture:\n{rows}\n"
+                        "For each venture, write a short assessment of the week, then next week's proposed plan as a "
+                        "numbered list (at most 7 items) under the venture's name. Do not contact anyone or send "
+                        "anything. Reply here.",
+    # Test connection only (Release 3.3 Task 10, spec 17.0a): the continuity test of a webhook agent, owner-started,
+    # five rounds; {n} = the round, 1-5. The bot's reply must carry the number.
+    "connection_test": "Connection test from Pond {n} of 5. Reply here with the word OK and this number.",
 }
 REQUEST_TITLES: dict[str, str] = {"status": "Status check", "today": "Today's work", "open_items": "Open items",
                                   "draft_followup": "Draft follow-up: {lead}",
                                   "draft_lead_email": "Draft first email: {lead}", "task_status": "Status check",
-                                  "plan_status": "Plan status check"}
+                                  "plan_status": "Plan status check", "weekly_scorecard": "Weekly scorecard",
+                                  "connection_test": "Connection test"}
 LEAD_KINDS = frozenset(k for k, t in REQUEST_KINDS.items() if "{lead}" in t)
 ITEM_KINDS = frozenset(k for k, t in REQUEST_KINDS.items() if "{items}" in t)
-# Sent by the app itself (tracker sweep, evening report), never chosen by the orchestrator's request_from_agent.
-APP_ONLY_KINDS = frozenset({"task_status", "plan_status"})
+WEEKLY_KINDS = frozenset(k for k, t in REQUEST_KINDS.items() if "{rows}" in t)
+ROUND_KINDS = frozenset(k for k, t in REQUEST_KINDS.items() if "{n}" in t)
+CONNECTION_ROUNDS = 5
+# Sent by the app itself (tracker sweep, evening report, weekly review, Test connection), never chosen by the
+# orchestrator's request_from_agent.
+APP_ONLY_KINDS = frozenset({"task_status", "plan_status", "weekly_scorecard", "connection_test"})
 PLAN_ITEMS_MAX = 20
 _ITEMS_SLOT = r"(?P<items>[1-9][0-9]?(?:, [1-9][0-9]?){0,19})"
+_ROUND_SLOT = r"(?P<n>[1-5])"
 _LEAD_WORD = r"[A-Za-z0-9][A-Za-z0-9.'&-]*"
 _LEAD_SLOT = rf"(?P<lead>{_LEAD_WORD}(?: {_LEAD_WORD}){{0,3}})"
 _LEAD_RE = re.compile(_LEAD_SLOT)
@@ -1004,8 +1093,40 @@ _LEAD_NOT_NAME = frozenset("""to for with per via me us him her them it you i we
 this that these those yes no ok okay""".split())
 
 
+# The weekly scorecard's slots (Release 3.3 Task 3): venture titles (venture_title_problem), counts 0-9999 or "n/a",
+# and at most 7 plan items as "<n> <stage>". Nothing else can reach the planner through it.
+WEEKLY_ROWS_MAX = 20
+WEEKLY_ITEMS_MAX = 7
+WEEKLY_COUNT_MAX = 9999
+WEEKLY_COUNTS = (("delivered", "delivered"), ("replied", "replied"), ("confirmed", "confirmed done"),
+                 ("emails_sent", "emails sent"), ("needs_reply", "needs reply"))
+WEEKLY_STAGES = ("planned", "delivered", "not delivered", "reported", "confirmed")
+_MONTHS = "Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec"
+_WEEK_SLOT = rf"(?P<week>Mon [1-9][0-9]? (?:{_MONTHS}) [0-9]{{4}})"
+_COUNT = r"(?:0|[1-9][0-9]{0,3}|n/a)"
+_STAGE = "|".join(re.escape(s) for s in WEEKLY_STAGES)
+_PLAN_ITEM = rf"[1-{WEEKLY_ITEMS_MAX}] (?:{_STAGE})"
+
+
+def _weekly_row(groups: bool) -> str:
+    def g(name: str, rx: str) -> str:
+        return f"(?P<{name}>{rx})" if groups else f"(?:{rx})"
+    counts = ", ".join(f"{label} {g(key, _COUNT)}" for key, label in WEEKLY_COUNTS)
+    plan = rf"none|{_PLAN_ITEM}(?:, {_PLAN_ITEM}){{0,{WEEKLY_ITEMS_MAX - 1}}}"
+    return rf"- {g('venture', rf'{_LEAD_WORD}(?: {_LEAD_WORD}){{0,3}}')}: {counts}; plan items: {g('plan', plan)}"
+
+
+_WEEKLY_ROW_RE = re.compile(_weekly_row(True))
+_ROWS_SLOT = rf"(?P<rows>{_weekly_row(False)}(?:\n{_weekly_row(False)}){{0,{WEEKLY_ROWS_MAX - 1}}})"
+
+
+def day_label(day: date) -> str:
+    return f"{day:%a} {day.day} {day:%b %Y}"  # "Tue 10 Nov 2026"
+
+
 class InvalidRequest(ValueError):
-    """A fixed request that cannot be rendered: unknown kind, or a lead name that is not a plain name."""
+    """A fixed request that cannot be rendered: unknown kind, or a slot (lead, items, week, scorecard rows) that does
+    not pass its check."""
 
 
 def _verb_group(spec: str) -> str | None:
@@ -1042,12 +1163,59 @@ def lead_problem(lead) -> str | None:
     if not isinstance(lead, str) or not 2 <= len(lead) <= 60 or not _LEAD_RE.fullmatch(lead):
         return "a lead is 1-4 words (2-60 characters: letters, digits, spaces and . ' & -), each starting with a " \
                "letter or digit"
-    tokens = [t for t in re.split(r"[^a-z0-9']+", lead.lower()) if t]
+    return _plain_name_problem(lead, "a lead name")
+
+
+def _plain_name_problem(name: str, what: str) -> str | None:
+    """Why `name` (already of the lead-name shape) reads as a request rather than a name, or None."""
+    tokens = [t for t in re.split(r"[^a-z0-9']+", name.lower()) if t]
     words = tokens + [t.replace("'", "") for t in tokens] + [f"{a} {b}" for a, b in zip(tokens, tokens[1:])]
     if bad := sorted({w for w in words if _verb_token(w)}):
-        return f"a lead name must be a plain name, without {', '.join(bad)}"
-    if _actions(lead) or _guards(lead):
-        return "a lead name must not contain an action word"
+        return f"{what} must be a plain name, without {', '.join(bad)}"
+    if _actions(name) or _guards(name):
+        return f"{what} must not contain an action word"
+    return None
+
+
+def venture_title_problem(title) -> str | None:
+    """Why `title` is not a venture title (the lead-name shape, 1-4 words, 2-40 characters, no amount, address, link
+    or phone number, and no verbs of outside action), or None when it is. Venture titles go to agents in the weekly scorecard, so they get the lead rule."""
+    if not isinstance(title, str) or not 2 <= len(title) <= 40 or not _LEAD_RE.fullmatch(title):
+        return "a venture title is 1-4 words (2-40 characters: letters, digits, spaces and . ' & -), each starting " \
+               "with a letter or digit"
+    if _MONEY.search(title):  # 17.0: no amount anywhere, and titles reach the planner in the weekly scorecard
+        return "a venture title must not contain an amount"
+    if _EMAIL.search(title) or _URL.search(title) or _PHONE.search(title):
+        return "a venture title must not contain an address, link or phone number"
+    return _plain_name_problem(title, "a venture title")
+
+
+COMPANY_MAX = 80
+NEXT_STEP_MAX = 200
+_CONTROL = re.compile(r"[\x00-\x1f\x7f]")
+
+
+def company_problem(company) -> str | None:
+    """Why `company` is not a lead's company (0-80 characters on one line; empty allowed; no amount, mail address,
+    phone number or link), or None when it is. Release 3.4: companies join the outside-hosted terms."""
+    if not isinstance(company, str) or len(company) > COMPANY_MAX or _CONTROL.search(company):
+        return f"a company is at most {COMPANY_MAX} characters on one line"
+    if _MONEY.search(company):  # 18.0: no amount anywhere
+        return "a company must not contain an amount"
+    if _EMAIL.search(company) or _URL.search(company) or _PHONE.search(company):
+        return "a company must not contain an address, link or phone number"
+    return None
+
+
+def next_step_problem(text) -> str | None:
+    """Why `text` is not a lead's or an idea's next step (at most 200 characters; no amount, card number or bank
+    details), or None when it is."""
+    if not isinstance(text, str) or len(text) > NEXT_STEP_MAX:
+        return f"a next step is at most {NEXT_STEP_MAX} characters"
+    if _MONEY.search(text):  # 18.0: no amount anywhere
+        return "a next step must not contain an amount"
+    if _has_card_number(text) or _has_iban(text) or _BANK_NEAR.search(text):
+        return "a next step must not contain a card number or bank details"
     return None
 
 
@@ -1059,16 +1227,81 @@ def plan_item_numbers(items) -> str:
     return ", ".join(str(n) for n in sorted(set(items)))
 
 
+def _weekly_count(value) -> str:
+    if value is None:
+        return "n/a"
+    if type(value) is not int or not 0 <= value <= WEEKLY_COUNT_MAX:  # not bool, float or str
+        raise InvalidRequest(f"a scorecard count is a whole number 0-{WEEKLY_COUNT_MAX} or None")
+    return str(value)
+
+
+def _weekly_items(items) -> str:
+    if not isinstance(items, (list, tuple)) or len(items) > WEEKLY_ITEMS_MAX:
+        raise InvalidRequest(f"plan items are a list of at most {WEEKLY_ITEMS_MAX} (number, stage) pairs")
+    pairs = []
+    for item in items:
+        if not isinstance(item, (list, tuple)) or len(item) != 2:
+            raise InvalidRequest("a plan item is a (number, stage) pair")
+        n, stage = item
+        if type(n) is not int or not 1 <= n <= WEEKLY_ITEMS_MAX or stage not in WEEKLY_STAGES:
+            raise InvalidRequest(f"a plan item is a number 1-{WEEKLY_ITEMS_MAX} and one of: "
+                                 f"{', '.join(WEEKLY_STAGES)}")
+        pairs.append((n, stage))
+    if len({n for n, _ in pairs}) != len(pairs):
+        raise InvalidRequest("plan item numbers must be distinct")
+    return ", ".join(f"{n} {stage}" for n, stage in sorted(pairs)) or "none"
+
+
+def weekly_rows(rows) -> str:
+    """The {rows} slot of weekly_scorecard: 1-20 ventures, each {"venture", "delivered", "replied", "confirmed",
+    "emails_sent", "needs_reply", "items"} and nothing else. Raises InvalidRequest otherwise."""
+    keys = {"venture", "items", *(k for k, _ in WEEKLY_COUNTS)}
+    if not isinstance(rows, (list, tuple)) or not 1 <= len(rows) <= WEEKLY_ROWS_MAX:
+        raise InvalidRequest(f"a scorecard has 1-{WEEKLY_ROWS_MAX} ventures")
+    lines, seen = [], set()
+    for row in rows:
+        if not isinstance(row, dict) or set(row) != keys:
+            raise InvalidRequest(f"a scorecard row has exactly: {', '.join(sorted(keys))}")
+        if problem := venture_title_problem(row["venture"]):
+            raise InvalidRequest(problem)
+        if row["venture"].lower() in seen:
+            raise InvalidRequest("a venture appears once in a scorecard")
+        seen.add(row["venture"].lower())
+        counts = ", ".join(f"{label} {_weekly_count(row[key])}" for key, label in WEEKLY_COUNTS)
+        lines.append(f"- {row['venture']}: {counts}; plan items: {_weekly_items(row['items'])}")
+    return "\n".join(lines)
+
+
 def render_request(kind: str, params: dict | None = None) -> str:
     """The exact text of a fixed request (without TASK_FOOTER, which send_internal_instruction appends). Raises
-    InvalidRequest for an unknown kind, a missing or invalid lead or item list, or any other parameter."""
+    InvalidRequest for an unknown kind, a missing or invalid lead, item list, week or scorecard rows, or any other
+    parameter."""
     params = dict(params or {})
     if kind not in REQUEST_KINDS:
         raise InvalidRequest(f"unknown request kind {kind!r}; known: {', '.join(REQUEST_KINDS)}")
     lead = params.pop("lead", None)
     items = params.pop("items", None)
+    week = params.pop("week", None)
+    rows = params.pop("rows", None)
+    n = params.pop("n", None)
     if params:
         raise InvalidRequest(f"unexpected parameter(s): {', '.join(sorted(params))}")
+    if kind in ROUND_KINDS:
+        if lead is not None or items is not None or week is not None or rows is not None:
+            raise InvalidRequest(f"{kind} takes only a round number")
+        if type(n) is not int or not 1 <= n <= CONNECTION_ROUNDS:  # not bool or str
+            raise InvalidRequest(f"{kind} needs a round number 1-{CONNECTION_ROUNDS}")
+        return REQUEST_KINDS[kind].replace("{n}", str(n))
+    if n is not None:
+        raise InvalidRequest(f"{kind} takes no round number")
+    if kind in WEEKLY_KINDS:
+        if lead is not None or items is not None:
+            raise InvalidRequest(f"{kind} takes only a week and rows")
+        if not isinstance(week, date) or isinstance(week, datetime) or week.weekday() != 0:
+            raise InvalidRequest(f"{kind} needs the week's Monday as a date")
+        return REQUEST_KINDS[kind].replace("{week}", day_label(week)).replace("{rows}", weekly_rows(rows))
+    if week is not None or rows is not None:
+        raise InvalidRequest(f"{kind} takes no week or rows")
     if kind in ITEM_KINDS:
         if lead is not None:
             raise InvalidRequest(f"{kind} takes no lead")
@@ -1090,12 +1323,32 @@ def request_title(kind: str, lead: str | None = None) -> str:
     return REQUEST_TITLES[kind].replace("{lead}", lead or "")
 
 
+_SLOTS = {"{lead}": _LEAD_SLOT, "{items}": _ITEMS_SLOT, "{week}": _WEEK_SLOT, "{rows}": _ROWS_SLOT,
+          "{n}": _ROUND_SLOT}
+
+
 def _template_re(template: str) -> re.Pattern:
-    for slot, rx in (("{lead}", _LEAD_SLOT), ("{items}", _ITEMS_SLOT)):
-        head, sep, tail = template.partition(slot)
-        if sep:
-            return re.compile(re.escape(head) + rx + re.escape(tail))
-    return re.compile(re.escape(template))
+    parts = re.split(r"(\{(?:lead|items|week|rows|n)\})", template)
+    return re.compile("".join(_SLOTS.get(part) or re.escape(part) for part in parts))
+
+
+def _weekly_params(m: re.Match) -> dict:
+    """The render_request params a matched weekly_scorecard text was made from (InvalidRequest when none could)."""
+    try:
+        week = datetime.strptime(m.group("week"), "%a %d %b %Y").date()
+    except ValueError:
+        raise InvalidRequest("not a week") from None
+    rows = []
+    for line in m.group("rows").split("\n"):
+        r = _WEEKLY_ROW_RE.fullmatch(line)
+        if r is None:
+            raise InvalidRequest("not a scorecard row")
+        plan = r.group("plan")
+        items = [] if plan == "none" else [(int(n), stage) for n, stage in
+                                           (item.split(" ", 1) for item in plan.split(", "))]
+        rows.append({"venture": r.group("venture"), "items": items,
+                     **{key: None if r.group(key) == "n/a" else int(r.group(key)) for key, _ in WEEKLY_COUNTS}})
+    return {"week": week, "rows": rows}
 
 
 _REQUEST_RES = {kind: _template_re(t) for kind, t in REQUEST_KINDS.items()}
@@ -1110,6 +1363,12 @@ def fixed_request_kind(text: str) -> str | None:
         if m := rx.fullmatch(body):
             if "lead" in rx.groupindex and lead_problem(m.group("lead")) is not None:
                 continue
+            if kind in WEEKLY_KINDS:  # exactly what render_request makes of its own slots, titles re-checked
+                try:
+                    if render_request(kind, _weekly_params(m)) != body:
+                        continue
+                except InvalidRequest:
+                    continue
             return kind
     return None
 
@@ -1120,7 +1379,7 @@ def is_fixed_request(text: str) -> bool:
 
 # --- Chat tags (Release 3.1 Task 8, spec 15.6) ----------------------------------------------------------------------
 # A fixed request the owner says plainly after tagging an agent in Chat ("@atlas status"): the app sends the fixed
-# template (render_request), never the owner's words. Anything else he writes is a card. The {lead} slot is the same as the
+# template (render_request), never the owner's words. Anything else they write is a card. The {lead} slot is the same as the
 # templates' (_LEAD_SLOT, then lead_problem); matching ignores case, extra spaces and a closing "?", "." or "!".
 CHAT_PHRASES: dict[str, tuple[str, ...]] = {
     "status": ("status", "status check", "status update", "what's your status", "what is your status"),

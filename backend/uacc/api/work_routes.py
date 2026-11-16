@@ -6,11 +6,11 @@ from uuid import UUID
 from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel, Field
 
-from .. import audit, dispatch_sig, memvault
+from .. import audit, dispatch_sig, memvault, ventures
 from ..openclaw_cli import sendable
 from ..auth import Principal
 from ..worker import enqueue
-from .deps import current_principal, owner
+from .deps import owner, signed_in
 
 router = APIRouter(prefix="/api/v2")
 DAILY_SEND_CAP = 30  # direct messages per day (approved tasks have their own cap)
@@ -93,12 +93,14 @@ async def send(session_id: UUID, body: SendIn, request: Request, principal: Prin
             (cmd["id"], f"uacc-{body.client_command_id}"))
         task_id = None
         if body.track_as_task:
+            # Release 3.7 (spec Part 1): the agent's single venture, else Shared
+            venture_id = await ventures.task_venture_id(conn, f"{s['integration_id']}:{s['profile_key']}")
             task_id = (await (await conn.execute(
                 """insert into tasks (owner_user_id, integration_id, profile_key, session_id, goal, acceptance,
-                                      execution_state, verification_status, message_command_id)
-                   values (%s, %s, %s, %s, %s, %s, 'queued', 'pending_evidence', %s) returning id""",
+                                      execution_state, verification_status, message_command_id, venture_id)
+                   values (%s, %s, %s, %s, %s, %s, 'queued', 'pending_evidence', %s, %s) returning id""",
                 (principal.user_id, s["integration_id"], s["profile_key"], session_id,
-                 body.goal or body.text[:200], json.dumps(body.acceptance), cmd["id"]))).fetchone())["id"]
+                 body.goal or body.text[:200], json.dumps(body.acceptance), cmd["id"], venture_id))).fetchone())["id"]
         sig = dispatch_sig.sign(command_id=cmd["id"], integration_id=s["integration_id"], profile_key=s["profile_key"],
                                 mode="openclaw_cli" if openclaw else "session",
                                 session_id=None if openclaw else session_id,
@@ -115,7 +117,7 @@ async def send(session_id: UUID, body: SendIn, request: Request, principal: Prin
 
 
 @router.get("/commands/{command_id}")
-async def command(command_id: UUID, request: Request, principal: Principal = Depends(current_principal)):
+async def command(command_id: UUID, request: Request, principal: Principal = Depends(owner)):
     async with request.app.state.pool.connection() as conn:
         c = await (await conn.execute("select * from message_commands where id = %s and actor_user_id = %s",
                                       (command_id, principal.user_id))).fetchone()
@@ -125,7 +127,7 @@ async def command(command_id: UUID, request: Request, principal: Principal = Dep
 
 
 @router.get("/tasks")
-async def tasks(request: Request, principal: Principal = Depends(current_principal)):
+async def tasks(request: Request, principal: Principal = Depends(owner)):
     async with request.app.state.pool.connection() as conn:
         rows = await (await conn.execute(
             """select t.*, s.title as session_title, s.native_session_id, p.display_name as profile_name,
@@ -174,7 +176,7 @@ async def tracker(request: Request, state: str | None = None, principal: Princip
     async with request.app.state.pool.connection() as conn:
         rows = await (await conn.execute(
             """select id, title, integration_id, profile_key, tracker_state, result_excerpt, created_at, updated_at,
-                      thread_id, snoozed_until
+                      thread_id, snoozed_until, request_kind, session_round
                from tasks where owner_user_id = %s and origin = 'orchestrator'
                  and (%s::text is null or tracker_state = %s)
                order by created_at desc limit 200""", (principal.user_id, state, state))).fetchall()
@@ -184,23 +186,34 @@ async def tracker(request: Request, state: str | None = None, principal: Princip
                       "integration_id": r["integration_id"],
                       "tracker_state": r["tracker_state"], "result_excerpt": r["result_excerpt"],
                       "created_at": r["created_at"], "updated_at": r["updated_at"], "snoozed_until": r["snoozed_until"],
-                      "thread_id": str(r["thread_id"]) if r["thread_id"] else None} for r in rows]}
+                      "thread_id": str(r["thread_id"]) if r["thread_id"] else None,
+                      # Release 3.7 Task 6: a round 2-3 of an agent session is labelled as such (null otherwise)
+                      "session_round": r["session_round"] if r["request_kind"] == "session_round" else None,
+                      # polish (M-E): an outside agent's session summary is labelled too
+                      "session_summary": r["request_kind"] == "session_summary"}
+                     for r in rows]}
+
+
+# A member only ever gets these kinds; anything else in their table is from days they were an owner (final review M-4:
+# a demoted owner's agent-reply, card and failure notices carry owner text a member session must not read).
+MEMBER_NOTICE_KINDS = ["board_change", "security"]
 
 
 @router.get("/notifications")
-async def notifications(request: Request, principal: Principal = Depends(current_principal)):
+async def notifications(request: Request, principal: Principal = Depends(signed_in)):
+    kinds = None if principal.role == "owner" else MEMBER_NOTICE_KINDS
     async with request.app.state.pool.connection() as conn:
         rows = await (await conn.execute(
-            "select * from notifications where user_id = %s order by created_at desc limit 100",
-            (principal.user_id,))).fetchall()
+            "select * from notifications where user_id = %s and (%s::text[] is null or kind = any(%s::text[])) "
+            "order by created_at desc limit 100", (principal.user_id, kinds, kinds))).fetchall()
         unread = (await (await conn.execute(
-            "select count(*) as n from notifications where user_id = %s and read_at is null",
-            (principal.user_id,))).fetchone())["n"]
+            "select count(*) as n from notifications where user_id = %s and read_at is null "
+            "and (%s::text[] is null or kind = any(%s::text[]))", (principal.user_id, kinds, kinds))).fetchone())["n"]
     return {"data": [{**r, "user_id": None} for r in rows], "unread": unread}
 
 
 @router.post("/notifications/read-all")
-async def read_all(request: Request, principal: Principal = Depends(owner)):
+async def read_all(request: Request, principal: Principal = Depends(signed_in)):
     async with request.app.state.pool.connection() as conn:
         await conn.execute("update notifications set read_at = now() where user_id = %s and read_at is null",
                            (principal.user_id,))

@@ -1,4 +1,4 @@
-"""Release 3 Task 2: catch me up (what changed since Owner last looked, what waits for him, with ages). Built from
+"""Release 3 Task 2: catch me up (what changed since Owner last looked, what waits for them, with ages). Built from
 stored data only: no model call."""
 import hashlib
 import secrets as pysecrets
@@ -100,7 +100,7 @@ async def test_catchup_lists_changed_and_waiting_with_ages(app, client, signed_i
 
 
 async def test_catchup_is_per_person_and_needs_sign_in(app, client, signed_in):
-    other = (await _rows(app, "insert into users (display_name) values ('Other') returning id"))[0]["id"]
+    other = (await _rows(app, "insert into users (display_name, role) values ('Other', 'owner') returning id"))[0]["id"]
     theirs = await _task(app, other, "Their reply", "replied", timedelta(minutes=5))
     their_card = await _card(app, other, "Their card", timedelta(hours=1))
     body = (await client.get("/api/v2/catchup")).json()
@@ -112,7 +112,7 @@ async def test_catchup_is_per_person_and_needs_sign_in(app, client, signed_in):
 
 
 async def test_first_visit_defaults_to_last_24_hours(app, client):
-    uid = (await _rows(app, "insert into users (display_name) values ('New') returning id"))[0]["id"]
+    uid = (await _rows(app, "insert into users (display_name, role) values ('New', 'owner') returning id"))[0]["id"]
     async with app.state.pool.connection() as conn:
         since = await catchup.last_seen(conn, uid, datetime.now(UTC))
     assert timedelta(hours=23, minutes=59) < datetime.now(UTC) - since < timedelta(hours=24, minutes=1)

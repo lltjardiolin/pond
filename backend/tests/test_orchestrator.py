@@ -211,7 +211,7 @@ async def test_change_provider_model(app, client, signed_in, claude):
 async def test_change_provider_model_is_per_owner(app, client, signed_in):
     async with app.state.pool.connection() as conn:
         other = (await (await conn.execute(
-            "insert into users (display_name) values ('Other') returning id")).fetchone())["id"]
+            "insert into users (display_name, role) values ('Other', 'owner') returning id")).fetchone())["id"]
     foreign = await _subscription(app, other)
     r = await client.patch(f"/api/v2/orchestrator/providers/{foreign}", headers=H, json={"model": "claude-haiku-5-5"})
     assert r.status_code == 404

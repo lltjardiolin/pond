@@ -7,16 +7,21 @@ import logging
 import re
 import uuid
 from datetime import UTC, datetime
+from typing import Literal
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Request
-from pydantic import BaseModel, Field
+from fastapi.encoders import jsonable_encoder
+from fastapi.responses import StreamingResponse
+from pydantic import BaseModel, Field, field_validator
 
-from .. import agent_loop, agent_tools, audit, channels, claude_login, codex_engine, memvault, orchestrator, vault
+from .. import (agent_loop, agent_tools, audit, channels, claude_login, codex_engine, orch_runs, memvault, orchestrator,
+               vault)
 from . import memory_routes
 from .proposal_routes import _out as proposal_out
+from .proposal_routes import with_venture_options
 from ..auth import Principal
-from .deps import current_principal, owner
+from .deps import owner
 from .. import instance
 
 router = APIRouter(prefix="/api/v2/orchestrator")
@@ -95,6 +100,10 @@ class ProviderIn(BaseModel):
     api_key: str | None = Field(default=None, max_length=400)
 
 
+class BackupIn(BaseModel):
+    backup: bool
+
+
 class ModelIn(BaseModel):
     model: str = Field(min_length=1, max_length=120, pattern=r"^[A-Za-z0-9._:/-]+$")  # as ProviderIn.model
 
@@ -106,6 +115,23 @@ class AskIn(BaseModel):
     thread_id: UUID | None = None
     # The channel a NEW conversation starts in (one of the person's active channels); ignored for an existing one.
     channel_id: UUID | None = None
+    # Release 3.4 Task 4 fix round 2: "app" when the client wrote or prefilled the question (tracker Check, retry,
+    # About, card Edit, Ask again, Mail's draft ask, the suggestion chips): it is then not the owner's own words.
+    composed: Literal["app"] | None = None
+
+
+# The shapes of the questions the app writes itself around ids and titles (tracker Check / retry / About, Ask again,
+# card Edit, Mail's draft ask): recognised here too, so a client that sends no marker is not trusted blindly.
+_APP_COMPOSED = re.compile(r"\binstruction T:[0-9a-f-]{36}|\b[Cc]ard [0-9a-f]{8}-[0-9a-f]{4}-|\bE:[0-9a-f]{32}\b")
+
+
+def own_words(body: AskIn, via: str | None) -> str | None:
+    """The owner's own words for this turn (TurnContext.question, read by save_lead's own-words check), or None: a question
+    the app composed or prefilled, one through the connector or an unattended run, or Chat's Send to the orchestrator (a model's
+    reply; ask_from_chat marks it composed)."""
+    if via not in (None, "chat") or body.composed is not None or _APP_COMPOSED.search(body.question):
+        return None
+    return body.question
 
 
 class MemoryIn(BaseModel):
@@ -138,13 +164,13 @@ async def _recall(conn, user_id, question: str, previous: str | None) -> list[di
     """Pinned notes, then the most relevant, then the newest, until the per-question budget is spent."""
     query = _memory_query(question, previous or "")
     rows = await (await conn.execute(
-        """select id, content, pinned, created_at,
+        """select id, content, pinned, created_at, outside_sources,
                   case when %(q)s <> '' then ts_rank_cd(search, to_tsquery('english', %(q)s)) else 0 end as rank
            from orchestrator_memory where user_id = %(u)s and status = 'active'
              and (pinned or (%(q)s <> '' and search @@ to_tsquery('english', %(q)s)))
            order by pinned desc, rank desc, created_at desc limit 100""", {"q": query, "u": user_id})).fetchall()
     rows += await (await conn.execute(
-        """select id, content, pinned, created_at, 0 as rank from orchestrator_memory
+        """select id, content, pinned, created_at, outside_sources, 0 as rank from orchestrator_memory
            where user_id = %s and status = 'active' and not (id = any(%s)) order by created_at desc limit 10""",
         (user_id, [r["id"] for r in rows]))).fetchall()
     chosen, budget = [], MEMORY_PROMPT_CHARS
@@ -165,7 +191,8 @@ CHATGPT = "chatgpt_subscription"
 def _provider_out(p: dict) -> dict:
     """Never the key, the token or their ciphertext."""
     out = {"id": str(p["id"]), "kind": p["kind"], "label": p["label"], "model": p["model"],
-           "key_last4": p["key_last4"], "is_default": p["is_default"], "created_at": p["created_at"]}
+           "key_last4": p["key_last4"], "is_default": p["is_default"], "is_backup": bool(p.get("is_backup")),
+           "created_at": p["created_at"]}
     if p["kind"] == "claude_subscription":
         out["signed_in"] = p.get("oauth_token_ciphertext") is not None
     elif p["kind"] == CHATGPT:
@@ -271,7 +298,7 @@ def provider_secret(provider: dict) -> str | None:
 
 
 @router.get("/providers")
-async def providers(request: Request, principal: Principal = Depends(current_principal)):
+async def providers(request: Request, principal: Principal = Depends(owner)):
     """The owner's providers and the presets to add. ChatGPT is a preset only while it is offered for the orchestrator
     (codex_engine.tools_state("loki")); `chatgpt` describes its card either way, and `loki` names the provider the
     next turn runs on (the Claude fallback while a chosen ChatGPT is unavailable) with its notice."""
@@ -385,12 +412,36 @@ async def make_default(provider_id: UUID, request: Request, principal: Principal
             if not codex_engine.signed_in(principal.user_id):  # as _add_chatgpt (Task 7 re-review N-1)
                 raise HTTPException(409, "Sign in to ChatGPT first (Settings → Chat).")
         await conn.execute("update llm_providers set is_default = false where user_id = %s", (principal.user_id,))
-        row = await (await conn.execute(
-            "update llm_providers set is_default = true where id = %s and user_id = %s and disabled_at is null "
-            "returning id", (provider_id, principal.user_id))).fetchone()
+        row = await (await conn.execute(  # the main model is never also the backup (Release 3.5 Task 5)
+            "update llm_providers set is_default = true, is_backup = false where id = %s and user_id = %s "
+            "and disabled_at is null returning id", (provider_id, principal.user_id))).fetchone()
         if not row:
             raise HTTPException(404, "provider not found")
     return {"ok": True}
+
+
+@router.put("/providers/{provider_id}/backup")
+async def set_backup(provider_id: UUID, body: BackupIn, request: Request, principal: Principal = Depends(owner)):
+    """Release 3.5 Task 5: the one model that answers an orchestrator turn when the main model fails and the failed attempt
+    changed nothing (run_ask). The main model cannot also be the backup; a new backup replaces the old one."""
+    async with request.app.state.pool.connection() as conn, conn.transaction():
+        await conn.execute("select pg_advisory_xact_lock(hashtext('llm_providers:' || %s))", (str(principal.user_id),))
+        current = await (await conn.execute(
+            "select * from llm_providers where id = %s and user_id = %s and disabled_at is null for update",
+            (provider_id, principal.user_id))).fetchone()
+        if not current:
+            raise HTTPException(404, "provider not found")
+        if body.backup and current["is_default"]:
+            raise HTTPException(409, "The main model cannot also be the backup.")
+        if body.backup:
+            await conn.execute("update llm_providers set is_backup = false where user_id = %s and id <> %s",
+                               (principal.user_id, provider_id))
+        row = await (await conn.execute("update llm_providers set is_backup = %s where id = %s returning *",
+                                        (body.backup, provider_id))).fetchone()
+        await audit.record(conn, action="llm_provider.backup", outcome="ok", actor_user_id=principal.user_id,
+                           device_id=principal.device_id, target=str(provider_id),
+                           detail={"backup": body.backup, "kind": current["kind"], "model": current["model"]})
+    return {"provider": _provider_out(row)}
 
 
 @router.delete("/providers/{provider_id}")
@@ -398,8 +449,8 @@ async def remove_provider(provider_id: UUID, request: Request, principal: Princi
     """Removal destroys the stored ciphertext; the row stays for the audit trail of past answers."""
     async with request.app.state.pool.connection() as conn, conn.transaction():
         row = await (await conn.execute(
-            """update llm_providers set disabled_at = now(), is_default = false, api_key_ciphertext = null,
-                   oauth_token_ciphertext = null
+            """update llm_providers set disabled_at = now(), is_default = false, is_backup = false,
+                   api_key_ciphertext = null, oauth_token_ciphertext = null
                where id = %s and user_id = %s and disabled_at is null returning id""",
             (provider_id, principal.user_id))).fetchone()
         if not row:
@@ -440,7 +491,7 @@ async def _call(request: Request, provider: dict, history: list[dict], prompt: s
         return await orchestrator.ask_claude(key, provider["model"], history, prompt,
                                              http_client=getattr(request.app.state, "llm_http_client", None))
     return await orchestrator.ask_openai_compatible(provider["kind"], key, provider["model"], history, prompt,
-                                                    client=request.app.state.hermes._client)
+                                                    client=request.app.state.http)
 
 
 class LoginFinishIn(BaseModel):
@@ -538,11 +589,16 @@ def _instruction_out(registry, t: dict) -> dict:
 _AGENT_TEXT = re.compile(r"<agent_content>(?!</agent_content>)")
 
 
-def initial_taint(ev: orchestrator.Evidence, prior: list[dict], filing: dict | None = None) -> list[str]:
+def initial_taint(ev: orchestrator.Evidence, prior: list[dict], filing: dict | None = None, *,
+                  thread_taint=(), recalled=()) -> list[str]:
     """Untrusted sources already in the prompt before any tool runs (design 6.1: the app decides, not the model):
     "evidence" when the snapshot holds agent-written text, "history" when a replayed earlier turn carried agent
     text or tool results (a turn stored before taint was recorded counts as tainted), "filing" when the
-    conversation's topic was filed during a tainted turn."""
+    conversation's topic was filed during a tainted turn.
+    Release 3.4 Task 6 fix round 1 (I-1): what came from email or Apollo keeps that origin. "history:email" /
+    "history:apollo" when any earlier turn of this conversation (`thread_taint`: every turn's tainted_by, not only the
+    replayed ones) read email or Apollo, directly or derived; "filing:<origin>" for a topic filed in such a turn;
+    "memory:<origin>" for a recalled memory note saved in one (`recalled`: rows with outside_sources)."""
     taint = []
     if any(_AGENT_TEXT.search(line) for line in ev.lines):
         taint.append("evidence")
@@ -550,6 +606,11 @@ def initial_taint(ev: orchestrator.Evidence, prior: list[dict], filing: dict | N
         taint.append("history")
     if filing and filing.get("topic_tainted"):
         taint.append("filing")
+    taint += agent_tools.derived_labels("history", agent_tools.outside_origins(
+        [t for row in thread_taint for t in row or []]))
+    taint += agent_tools.derived_labels("filing", (filing or {}).get("topic_outside") or [])
+    taint += agent_tools.derived_labels("memory", agent_tools.outside_origins(
+        [o for r in recalled for o in r.get("outside_sources") or []]))
     return taint
 
 
@@ -558,12 +619,26 @@ def initial_taint(ev: orchestrator.Evidence, prior: list[dict], filing: dict | N
 # search_documents/read_document and search_memory/memory_links are not here: their steps record whether they read
 # untrusted text (step["untrusted"], see _step_taints).
 NON_TAINTING_TOOLS = frozenset({"file_conversation", "list_channels", "agents_status", "remember", "mark_instruction",
+                                "mark_instructions",  # Release 3.5: app-written results only (ids, errors)
                                 "request_from_agent", "message_agent", "create_reminder",
                                 # Task 5: app-stored, owner-approved playbook text; the orchestrator's own plan/playbook drafts
                                 "read_playbook", "propose_playbook", "propose_morning_plan",
+                                # Release 3.3: the owner-approved weekly plan; the orchestrator's own weekly plan draft
+                                "read_weekly_plan", "propose_weekly_plan",
                                 # their results hold only the orchestrator's own draft fields and a card id; the turn that wrote
                                 # them keeps its own taint (search_email, read_email, draft_reply read mail: not here)
-                                "draft_email", "send_email"})
+                                "draft_email", "send_email",
+                                # Release 3.4: the Leads list holds only rows the owner saved or confirmed (pending ones are
+                                # never listed); save_lead/update_lead return only the fields the orchestrator gave
+                                "list_leads", "save_lead", "update_lead",
+                                # Release 3.4 Task 5: the same for the Ideas list and the orchestrator's idea saves and updates
+                                "list_ideas", "save_idea", "update_idea",
+                                # Release 3.6 Task 6: their results hold only the target or panel kind the orchestrator gave
+                                "show_link", "show_panel"})
+
+
+# Release 3.3 (designer's call 8): the orchestrator standing in for the planner in the Friday weekly review gets no mail tools at all.
+NO_EMAIL_AUTOMATIONS = frozenset({"weekly_review"})
 
 
 def email_allowed(settings, via: str | None) -> bool:
@@ -594,13 +669,100 @@ async def daily_cap_reached(conn, user_id) -> str | None:
     """The refusal message when the person's daily orchestrator limit is reached, else None."""
     spend = await (await conn.execute(
         """select coalesce(sum((usage->>'cost_usd')::numeric), 0) as usd,
-                  count(*) filter (where usage->>'cost_usd' is null) as unpriced
+                  count(*) filter (where usage->>'cost_usd' is null
+                                   or coalesce((usage->>'unpriced')::boolean, false)) as unpriced
            from orchestrator_turns where user_id = %s and created_at > now() - interval '1 day'""",
         (user_id,))).fetchone()
     if spend["usd"] >= DAILY_SPEND_CAP_USD or spend["unpriced"] >= DAILY_UNPRICED_QUESTIONS:
         return (f"daily orchestrator limit reached (${DAILY_SPEND_CAP_USD:.0f} or "
                 f"{DAILY_UNPRICED_QUESTIONS} questions on unpriced models)")
     return None
+
+
+# Release 3.5 Task 5: how much of the main model's error the backup notice quotes.
+BACKUP_ERROR_CHARS = 120
+
+
+# The sentence agent_loop adds to a ChatGPT error after any tool step; inside the notice's parentheses it misleads.
+_KEPT_NOTE = " Anything it already did is shown above."
+
+
+def _quoted(error: str) -> str:
+    return error.replace(_KEPT_NOTE, "")[:BACKUP_ERROR_CHARS]
+
+
+def backup_notice(error: str, model: str) -> str:
+    return f"{instance.orchestrator()}'s main model failed ({_quoted(error)}), so {instance.orchestrator()} used the backup ({model})."
+
+
+def backup_failed_notice(error: str, model: str) -> str:
+    """The notice of a turn whose backup failed too (fix 1, M1): the row then carries the backup's error."""
+    return f"{instance.orchestrator()}'s main model failed ({_quoted(error)}), and the backup ({model}) failed too."
+
+
+def changed_nothing(ctx, pre_count: int, taint_before: list[str] = ()) -> bool:
+    """Whether a failed attempt left nothing a second attempt could repeat:
+    - no card and no instruction;
+    - every step it recorded after the turn's `pre_count` preloaded steps is a read (agent_tools.READ_ONLY_TOOLS);
+      any other step, even a failed or refused one, counts as a write;
+    - every tool call it STARTED is a read (fix 1, C1: a call cut off by the engine's timeout, or one that raised
+      inside a bridge, records no step but is in ctx.started, recorded before it ran);
+    - no call is still in flight (fix 1, I2: a bridge that did not close in time may still be running one);
+    - it did not newly read Apollo (the "apollo" taint appears before any Apollo result: a quota was spent)."""
+    if ctx.cards or ctx.instructions or getattr(ctx, "running", 0):
+        return False
+    if any(name not in agent_tools.READ_ONLY_TOOLS for name in getattr(ctx, "started", ())):
+        return False
+    if agent_tools.APOLLO_TAINT in ctx.tainted_by and agent_tools.APOLLO_TAINT not in taint_before:
+        return False
+    return all(st.get("tool") in agent_tools.READ_ONLY_TOOLS for st in ctx.steps[pre_count:])
+
+
+async def _backup_for(pool, user_id, failed: dict) -> dict | None:
+    """The owner's backup provider for a turn whose model `failed` (after _engine_for): None when there is none, it
+    is not offered (a ChatGPT backup with no Claude to fall back on), or it resolves to the provider that failed."""
+    async with pool.connection() as conn:
+        row = await (await conn.execute(
+            "select * from llm_providers where user_id = %s and is_backup and not is_default and disabled_at is null",
+            (user_id,))).fetchone()
+        if not row:
+            return None
+        try:
+            engine = await _engine_for(conn, row)
+        except HTTPException:
+            return None
+    return None if engine["id"] == failed["id"] else engine
+
+
+def _used(usage: dict | None) -> bool:
+    return bool(usage) and any(isinstance(v, (int, float)) and not isinstance(v, bool) and v
+                               for k, v in usage.items() if k != "cost_usd")
+
+
+def added_usage(first: dict | None, second: dict | None) -> dict | None:
+    """Two attempts' usage as one turn's (Release 3.5 Task 5): token counts added up, `served_by` the later one's,
+    and `cost_usd` the sum of the priced attempts (None when none was priced). When one attempt that used tokens
+    was priced and the other was not, the turn also carries `"unpriced": true` (fix 1, I1), so daily_cap_reached
+    counts both its dollars and an unpriced question. An attempt that used nothing adds nothing."""
+    if not _used(first):
+        return second
+    if not _used(second):
+        # the later attempt names the model that answered (the answer's footer: served_by, billing)
+        return {**second, **first, **{k: second[k] for k in ("served_by", "billing") if k in second}} \
+            if second else first
+    out = dict(second)
+    for key, value in first.items():
+        if key not in ("cost_usd", "served_by", "unpriced") and isinstance(value, (int, float)) \
+                and not isinstance(value, bool):
+            out[key] = (out.get(key) or 0) + value
+    costs = [u.get("cost_usd") for u in (first, second)]
+    known = [c for c in costs if c is not None]
+    out["cost_usd"] = round(sum(known), 5) if known else None
+    if known and (None in costs or first.get("unpriced") or second.get("unpriced")):
+        out["unpriced"] = True
+    else:
+        out.pop("unpriced", None)
+    return out
 
 
 @router.post("/ask")
@@ -612,35 +774,168 @@ async def ask(body: AskIn, request: Request, principal: Principal = Depends(owne
         return await run_ask(request.app.state, principal, body)
 
 
+# Release 3.6 Task 1: how long POST /runs waits for the turn row (RUN_STARTED) before it gives up with a 500 (fix
+# round 1: past build_evidence's slowest case, one hanging agent at the 20 s connector timeout).
+RUN_START_S = 60
+
+
+@router.post("/runs", status_code=202)
+async def start_run(body: AskIn, request: Request, principal: Principal = Depends(owner)):
+    """Start an orchestrator turn that runs on its own (a viewer leaving never stops it): 202 {turn_id, thread_id} as soon as
+    the turn row exists; follow it with GET /runs/{turn_id}/events. Refuses exactly as POST /ask does, before any task
+    or row exists: 429 while another question runs, then turn_refusals' 409 / 404 / 429."""
+    state = request.app.state
+    gate = question_gate(principal.user_id)
+    if not gate.try_enter():  # never waits, as /ask
+        raise busy(gate, "one question at a time")
+    try:
+        async with state.pool.connection() as conn:
+            await turn_refusals(conn, state, principal, body)
+    except BaseException:
+        gate.leave()
+        raise
+    run = orch_runs.Run(principal.user_id)
+    run.task = start_run_task(state, principal, body, gate, run)
+    state.orch_runs.register(run)
+    started = asyncio.create_task(run.started.wait())
+    try:
+        await asyncio.wait({started, run.task}, timeout=RUN_START_S, return_when=asyncio.FIRST_COMPLETED)
+    finally:
+        started.cancel()
+    if run.turn_id is None:
+        if run.task.done() and not run.task.cancelled():
+            raise run.task.exception() or HTTPException(500, f"{instance.orchestrator()} could not start.")  # e.g. a refusal raced in
+        raise HTTPException(500, f"{instance.orchestrator()} could not start.")
+    return {"turn_id": str(run.turn_id), "thread_id": str(run.thread_id)}
+
+
+def start_run_task(state, principal: Principal, body: AskIn, gate: QuestionGate, run: orch_runs.Run) -> asyncio.Task:
+    """The detached job of a run whose gate the caller entered (try_enter): it holds the gate for the turn. A task
+    cancelled before it first runs never reaches hold(), so its done callback gives the gate back instead."""
+    held = [False]
+
+    async def job() -> dict:
+        held[0] = True  # from here hold()'s finally gives the gate back (no await before its try)
+        async with gate.hold():
+            return await run_ask(state, principal, body, sink=run)
+
+    task = asyncio.create_task(job())
+    task.add_done_callback(lambda _: None if held[0] else gate.leave())
+    return task
+
+
+@router.get("/runs/current")
+async def current_run(request: Request, principal: Principal = Depends(owner)):
+    """The person's orchestrator run: running, or finished less than orch_runs.KEEP_S seconds ago; else {"run": null}."""
+    run = request.app.state.orch_runs.current(principal.user_id)
+    if run is None:
+        return {"run": None}
+    return {"turn_id": str(run.turn_id), "thread_id": str(run.thread_id), "done": run.done}
+
+
+@router.post("/runs/{turn_id}/stop")
+async def stop_run(turn_id: UUID, request: Request, principal: Principal = Depends(owner)):
+    """Stop the person's running orchestrator turn: what it already did stays, nothing new starts, and the turn is stored
+    stopped (orch_runs.Run.stop). {"stopped": false} when the run already finished or is not theirs or not live."""
+    run = request.app.state.orch_runs.get(principal.user_id, turn_id)
+    return {"stopped": bool(run is not None and await run.stop())}
+
+
+@router.get("/runs/{turn_id}/events")
+async def run_events(turn_id: UUID, request: Request, after: int | None = None,
+                     principal: Principal = Depends(owner)):
+    """The run's events as text/event-stream: those after `after` (or the Last-Event-ID header), then live ones; the
+    stream ends after RUN_FINISHED or RUN_ERROR. 404 once the run is no longer kept (the saved turn remains)."""
+    run = request.app.state.orch_runs.get(principal.user_id, turn_id)
+    if run is None:
+        raise HTTPException(404, {"message": "This answer is no longer live."})
+    if after is None:
+        try:
+            after = int(request.headers.get("last-event-id", "0"))
+        except ValueError:
+            after = 0
+    return StreamingResponse(orch_runs.sse(run, after), media_type="text/event-stream",
+                             headers={"X-Accel-Buffering": "no"})
+
+
+async def turn_refusals(conn, state, principal: Principal, body: AskIn) -> tuple[dict, UUID | None, dict | None]:
+    """The refusals an orchestrator turn meets before anything is created (run_ask's first read, and POST /runs before it
+    starts a run, so the two cannot drift): 409 with no model connected, 404 for a conversation or channel that is
+    not the person's, 429 at the daily limit. Returns (provider, the existing thread's id or None, the channel row a
+    new conversation starts in or None)."""
+    provider = await _provider(conn, principal, body.provider_id)
+    await channels.ensure_defaults(conn, principal.user_id, state.registry)
+    thread_id, start_channel = None, None
+    if body.thread_id:
+        thread = await (await conn.execute(
+            "select id from orchestrator_threads where id = %s and user_id = %s and archived_at is null",
+            (body.thread_id, principal.user_id))).fetchone()
+        if not thread:
+            raise HTTPException(404, "conversation not found")
+        thread_id = thread["id"]
+    elif body.channel_id:
+        start_channel = await (await conn.execute(
+            """select id, slug, title, integration_id, profile_key from channels
+               where id = %s and user_id = %s and archived_at is null""",
+            (body.channel_id, principal.user_id))).fetchone()
+        if not start_channel:
+            raise HTTPException(404, "channel not found")
+    if capped := await daily_cap_reached(conn, principal.user_id):
+        raise HTTPException(429, capped)
+    return provider, thread_id, start_channel
+
+
 async def run_ask(state, principal: Principal, body: AskIn, *, extra_taint: tuple[str, ...] = (),
-                  via: str | None = None, on_turn=None, automation: str | None = None) -> dict:
+                  via: str | None = None, on_turn=None, automation: str | None = None, now=None,
+                  pre_steps: tuple[dict, ...] = (), context: str | None = None,
+                  sink: orch_runs.Run | None = None, readonly: bool = False) -> dict:
     """One orchestrator turn (the body of POST /ask). The caller holds question_gate(principal.user_id). `extra_taint` names
     untrusted sources the question itself comes from (the connector passes "connector"); they lead the turn's taint.
     `on_turn(conn, turn_id)`, if given, runs in the transaction that creates the turn row (the connector records
     its job's turn there). `via` ("chat", "connector", "automation") picks the turn's tool set
-    (agent_tools.toolset_for); `automation` names the unattended run ("morning_plan" | "evening_report"). Raises
-    HTTPException as the route does."""
+    (agent_tools.toolset_for); `automation` names the unattended run ("morning_plan" | "evening_report" |
+    "weekly_review", which gets no email tools). `pre_steps`: tool steps the app already ran for this turn before
+    the model (the 07:00 run's reads, Release 3.4 Task 14): they lead the turn's stored steps, so replaying the turn
+    taints a later one exactly as when the model made those calls; they do not count toward the model's budget.
+    `context`: data the app read for this turn (the 07:00 run's playbooks, tracker, report...), given to the model as
+    an <app_context> block after the evidence; it is never stored with the turn, replayed as history or used for
+    recall (Task 14 fix round 1), and its taint comes in through extra_taint. Raises HTTPException as the route
+    does.
+    `sink` (Release 3.6 Task 1, POST /runs only): the live run this turn reports to. run_ask then sets its turn and
+    thread ids, sends the tools' step events there (ctx.on_event) and emits RUN_STARTED once the turn row exists,
+    then RUN_FINISHED with {"turn": <this function's return value>} or RUN_ERROR (code "failed" with the 502's
+    message and thread id, or "internal"). Every other caller passes none, and its turn emits nothing.
+    `readonly` (Release 3.7 Task 7 fix round 1): the turn's tool set is agent_tools' read-only "chat_wrapup"."""
+    if sink is None:
+        return await _run_ask(state, principal, body, extra_taint=extra_taint, via=via, on_turn=on_turn,
+                              automation=automation, now=now, pre_steps=pre_steps, context=context,
+                              readonly=readonly)
+    try:
+        result = await _run_ask(state, principal, body, extra_taint=extra_taint, via=via, on_turn=on_turn,
+                                automation=automation, now=now, pre_steps=pre_steps, context=context, sink=sink,
+                                readonly=readonly)
+    except Exception as exc:
+        if sink.events:  # a refusal before the turn row existed has no run to end: POST /runs re-raises it
+            if isinstance(exc, HTTPException) and exc.status_code == 502:
+                detail = exc.detail if isinstance(exc.detail, dict) else {"message": str(exc.detail)}
+                sink.emit("RUN_ERROR", message=str(detail.get("message") or f"{instance.orchestrator()} could not answer."),
+                          code="failed", threadId=detail.get("thread_id"))
+            else:  # /ask's 500 names no conversation; /ask's `shown` rule picks whether this one does
+                ctx = sink.ctx
+                shown = body.thread_id is not None or (ctx is not None and (ctx.cards or ctx.instructions))
+                sink.emit("RUN_ERROR", message="The orchestrator hit an internal error.", code="internal",
+                          threadId=str(sink.thread_id) if shown else None)
+        raise
+    sink.emit("RUN_FINISHED", threadId=result["turn"]["thread_id"], runId=result["turn"]["id"],
+              result=jsonable_encoder(result))
+    return result
+
+
+async def _run_ask(state, principal: Principal, body: AskIn, *, extra_taint: tuple[str, ...], via: str | None,
+                   on_turn, automation: str | None, now, pre_steps: tuple[dict, ...], context: str | None,
+                   sink: orch_runs.Run | None = None, readonly: bool = False) -> dict:
     async with state.pool.connection() as conn:
-        provider = await _provider(conn, principal, body.provider_id)
-        await channels.ensure_defaults(conn, principal.user_id, state.registry)
-        if body.thread_id:
-            thread = await (await conn.execute(
-                "select id from orchestrator_threads where id = %s and user_id = %s and archived_at is null",
-                (body.thread_id, principal.user_id))).fetchone()
-            if not thread:
-                raise HTTPException(404, "conversation not found")
-            thread_id = thread["id"]
-            start_channel = None
-        else:
-            thread_id = None
-            start_channel = None
-            if body.channel_id:
-                start_channel = await (await conn.execute(
-                    """select id, slug, title, integration_id, profile_key from channels
-                       where id = %s and user_id = %s and archived_at is null""",
-                    (body.channel_id, principal.user_id))).fetchone()
-                if not start_channel:
-                    raise HTTPException(404, "channel not found")
+        provider, thread_id, start_channel = await turn_refusals(conn, state, principal, body)
         # 1: only real answers become history; empty or failed turns would break the provider request.
         prior = list(reversed(await (await conn.execute(
             """select question, answer, steps, tainted_by from orchestrator_turns
@@ -649,19 +944,20 @@ async def run_ask(state, principal: Principal, body: AskIn, *, extra_taint: tupl
             (thread_id, HISTORY_TURNS))).fetchall())) if thread_id else []
         filing = ({**start_channel, "topic": None, "topic_tainted": False} if start_channel
                   else await _filing(conn, principal.user_id, thread_id))
+        thread_taint = [r["tainted_by"] for r in await (await conn.execute(
+            "select tainted_by from orchestrator_turns where thread_id = %s", (thread_id,))).fetchall()] \
+            if thread_id else []
         recalled = await _recall(conn, principal.user_id, body.question,
                                  prior[-1]["question"] if prior else None)
-        capped = await daily_cap_reached(conn, principal.user_id)
-    if capped:
-        raise HTTPException(429, capped)
     history = [m for t in prior for m in ({"role": "user", "content": t["question"]},
                                           {"role": "assistant", "content": t["answer"]})]
 
     observed_at = datetime.now(UTC)
     ev = await orchestrator.build_evidence(state.pool, state.registry, state.hermes, principal.user_id,
                                            focus_session_id=str(body.focus_session_id) if body.focus_session_id else None)
+    app_context = f"<app_context>\n{context}\n</app_context>\n\n" if context else ""
     prompt = (f"{orchestrator.memory_block([r["content"] for r in recalled])}{orchestrator.now_line(observed_at)}"
-              f"{ev.text(observed_at)}\n\n"
+              f"{ev.text(observed_at)}\n\n{app_context}"
               f"{_conversation_block(filing, state.registry)}\n<question>{body.question}</question>")
     api_key = provider_secret(provider)
 
@@ -685,60 +981,203 @@ async def run_ask(state, principal: Principal, body: AskIn, *, extra_taint: tupl
     ctx = agent_tools.TurnContext(
         pool=state.pool, registry=state.registry, hermes=state.hermes, user_id=principal.user_id,
         device_id=principal.device_id, thread_id=thread_id, turn_id=turn["id"], evidence=ev,
-        tainted_by=list(dict.fromkeys([*extra_taint, *initial_taint(ev, prior, filing)])), batch_id=uuid.uuid4(),
-        email=email_allowed(getattr(state, "settings", None), via), via=via, automation=automation)
+        tainted_by=list(dict.fromkeys([*extra_taint, *initial_taint(ev, prior, filing, thread_taint=thread_taint,
+                                                                    recalled=recalled)])), batch_id=uuid.uuid4(),
+        steps=[dict(st) for st in pre_steps],
+        email=email_allowed(getattr(state, "settings", None), via) and automation not in NO_EMAIL_AUTOMATIONS,
+        via=via, automation=automation, now=now, readonly=readonly,
+        question=own_words(body, via))
+    text_shown = {"any": False, "open": None}  # Release 3.6 Task 3: live answer text since the last reset
 
-    result, error = None, None
+    def on_event(type_, fields):
+        if type_ == "TEXT_MESSAGE_START":
+            text_shown["open"] = fields.get("messageId")
+        elif type_ == "TEXT_MESSAGE_CONTENT":
+            text_shown["any"] = True
+        elif type_ == "TEXT_MESSAGE_END":
+            text_shown["open"] = None
+        sink.emit(type_, **fields)
+
+    def reset_text(reason: str, *, always: bool = False) -> None:
+        """The streamed text is discarded (a backup switch, a breach, a failure): a message the failed engine left
+        open is ended first, then CUSTOM text_reset. Nothing for a turn with no viewer."""
+        if sink is None or not (always or text_shown["any"] or text_shown["open"]):
+            return
+        if text_shown["open"] is not None:
+            sink.emit("TEXT_MESSAGE_END", messageId=text_shown["open"])
+        text_shown.update(any=False, open=None)
+        sink.emit("CUSTOM", name="text_reset", value={"reason": reason})
+
+    if sink is not None:  # a viewer can watch this turn: its steps and text go live from here
+        sink.turn_id, sink.thread_id, sink.ctx = turn["id"], thread_id, ctx
+        ctx.on_event = on_event
+        sink.emit("RUN_STARTED", threadId=str(thread_id), runId=str(turn["id"]))
+
+    async def attempt(engine: dict, key: str | None, earlier_usage: dict | None = None):
+        """One run of the model loop: (result, None, None) or, on a ProviderError, (None, error, usage so far).
+        Any other exception stores the failed turn and propagates (it never falls back)."""
+        try:
+            done = await agent_loop.run_turn(engine, key, ctx, history, prompt, http_client=state.http,
+                                             llm_http_client=getattr(state, "llm_http_client", None))
+        except orchestrator.ProviderError as exc:
+            no_backup[0] = bool(getattr(exc, "no_backup", False))
+            return None, str(exc), added_usage(earlier_usage, getattr(exc, "partial_usage", None))
+        except Exception as exc:
+            reset_text("error")
+            await _finish_failed(state.pool, principal, engine, turn["id"], thread_id, ctx, ev,
+                                 "The orchestrator hit an internal error.",
+                                 added_usage(earlier_usage, getattr(exc, "partial_usage", None)))
+            raise
+        done.usage = added_usage(earlier_usage, done.usage)
+        return done, None, None
+
+    partial_usage = None  # the usage known so far: a failed main attempt's, while the backup runs
+    answered = False
     try:
-        result = await agent_loop.run_turn(provider, api_key, ctx, history, prompt,
-                                           http_client=state.hermes._client,
-                                           llm_http_client=getattr(state, "llm_http_client", None))
-    except orchestrator.ProviderError as exc:
-        error, partial_usage = str(exc), getattr(exc, "partial_usage", None)
-    except Exception as exc:
-        await _finish_failed(state.pool, principal, provider, turn["id"], thread_id, ctx, ev,
-                             "The orchestrator hit an internal error.", getattr(exc, "partial_usage", None))
-        raise
+        no_backup = [False]  # the engine said its failure may hide a side effect (a lock-down breach): never fall back
+        taint_before = list(ctx.tainted_by)
+        result, error, partial_usage = await attempt(provider, api_key)
+        main, main_error = provider, error
+        # never after Stop (Release 3.6 Task 2): a stopped turn ends, it does not move to another model
+        if error and not no_backup[0] and not ctx.stopping and changed_nothing(ctx, len(pre_steps), taint_before):
+            # Release 3.5 Task 5: the owner's backup model answers instead, once, in the same turn row, with the same
+            # history, prompt and context (the reads already done stay in ctx.steps, the taint as accumulated). The
+            # evidence `ev` is shared too, so the backup may cite what the main attempt's reads added (fix 1, M3): those
+            # reads stay in the turn's steps and taint, so that is never looser.
+            try:
+                backup = await _backup_for(state.pool, principal.user_id, provider)
+                if backup is not None:
+                    engine = {**backup, "engine_notice": backup_notice(error, backup["model"])}
+                    async with state.pool.connection() as conn:
+                        await conn.execute(
+                            "update orchestrator_turns set provider_id = %s, model = %s, engine_notice = %s "
+                            "where id = %s",
+                            (engine["id"], engine["model"], engine["engine_notice"], turn["id"]))
+            except Exception:  # fix 1, M4: the turn keeps the main model's error and usage
+                await _finish_failed(state.pool, principal, provider, turn["id"], thread_id, ctx, ev, error,
+                                     partial_usage)
+                raise
+            if backup is not None:
+                provider = engine
 
-    if error:
-        await _finish_failed(state.pool, principal, provider, turn["id"], thread_id, ctx, ev, error, partial_usage)
-        # A brand-new conversation that did nothing stays hidden; one the turn acted in is worth opening.
-        shown = not new_thread or ctx.cards or ctx.instructions
-        raise HTTPException(502, {"message": error, "thread_id": str(thread_id) if shown else None})
+                # fix 1, M1: the failed row says both failed, not that the backup answered
+                async def say_backup_failed():
+                    nonlocal provider
+                    provider = {**provider, "engine_notice": backup_failed_notice(main_error, provider["model"])}
+                    async with state.pool.connection() as conn:
+                        await conn.execute("update orchestrator_turns set engine_notice = %s where id = %s",
+                                           (provider["engine_notice"], turn["id"]))
+                # Release 3.6 Task 3: the main model's streamed text goes, and the viewer is told who answers now
+                reset_text("backup", always=True)
+                if sink is not None:
+                    sink.emit("CUSTOM", name="backup_switch", value={"notice": engine["engine_notice"]})
+                try:
+                    result, error, partial_usage = await attempt(provider, provider_secret(provider), partial_usage)
+                except Exception:  # final review Minor 3: an internal error in the backup is a failed backup too
+                    await say_backup_failed()
+                    raise
+                if error:
+                    await say_backup_failed()
 
-    text, memory_notes = result.text, []
-    if provider["kind"] not in SUBSCRIPTIONS:  # fallback alongside the remember tool
-        text, memory_notes = orchestrator.extract_memory_suggestions(text)
-    if automation == "evening_report":  # spec 15.3: a "done" line with no T: citation is "Reported, not cited"
-        from .. import board  # board imports agent_tools, as this module does; lazy keeps the import order simple
+        if error:
+            # a lock-down breach always resets (the viewer must not keep what the session wrote); a plain failure
+            # only when text was shown
+            if no_backup[0]:
+                reset_text("lockdown", always=True)
+            else:
+                reset_text("error")
+            await _finish_failed(state.pool, principal, provider, turn["id"], thread_id, ctx, ev, error, partial_usage)
+            # A brand-new conversation that did nothing stays hidden; one the turn acted in is worth opening.
+            shown = not new_thread or ctx.cards or ctx.instructions
+            raise HTTPException(502, {"message": error, "thread_id": str(thread_id) if shown else None})
 
-        text = board.post_check(text)
-    citations, invalid = orchestrator.check_citations(text, ev)
+        # final fix M6: an internal error in the finalising tail (the transaction, the buttons, the audit row, the
+        # filing) stores the turn failed before it propagates, so it never stays running until the next restart
+        try:
+            text, memory_notes = result.text, []
+            if provider["kind"] not in SUBSCRIPTIONS:  # fallback alongside the remember tool
+                text, memory_notes = orchestrator.extract_memory_suggestions(text)
+            if automation == "evening_report":  # spec 15.3: a "done" line with no T: citation: "Reported, not cited"
+                from .. import board  # board imports agent_tools, as this module does; lazy keeps the import simple
 
-    async with state.pool.connection() as conn, conn.transaction():
-        for note in memory_notes:
-            await agent_tools.suggest_memory(conn, principal.user_id, note, turn["id"])  # 8: skips duplicates
-        suggested = [{**m, "id": str(m["id"])} for m in await (await conn.execute(
-            """select id, content, status from orchestrator_memory where turn_id = %s and status = 'pending'
-               order by created_at""", (turn["id"],))).fetchall()]
-        cards = [card_out(p) for p in await (await conn.execute(
-            "select * from proposals where turn_id = %s order by created_at", (turn["id"],))).fetchall()]
-        if not text.strip():
-            text = "(See the suggestion below.)" if (cards or suggested) else "(No answer text.)"
-        await conn.execute(
-            """update orchestrator_turns set answer = %s, stop_reason = %s, citations = %s, invalid_citations = %s,
-                   evidence_count = %s, usage = %s, steps = %s, tainted_by = %s where id = %s""",
-            (text, result.stop_reason, json.dumps(citations), json.dumps(invalid), len(ev.links),
-             json.dumps(result.usage), json.dumps(result.steps), ctx.tainted_by, turn["id"]))
-        await conn.execute("update orchestrator_threads set updated_at = now() where id = %s", (thread_id,))
-        filed = await _filing(conn, principal.user_id, thread_id)
-        await audit.record(conn, action="orchestrator.ask", outcome="ok",
-                           actor_user_id=principal.user_id, device_id=principal.device_id,
-                           target=str(turn["id"]),
-                           detail={"provider": provider["kind"], "model": provider["model"],
-                                   "evidence": len(ev.links), "steps": len(result.steps),
-                                   "cards": len(ctx.cards), "instructions": len(ctx.instructions),
-                                   **({"via": via} if via else {})})
+                text = board.post_check(text)
+            if automation == "weekly_review":  # the stand-in assessment is stored masked from the start (parked T7 M1)
+                from .. import weekly  # weekly imports this package's modules; lazy keeps the import order simple
+
+                text = weekly.mask_untrusted(text)
+            citations, invalid = orchestrator.check_citations(text, ev)
+
+            async with state.pool.connection() as conn, conn.transaction():
+                for note in memory_notes:
+                    await agent_tools.suggest_memory(conn, principal.user_id, note, turn["id"],  # 8: skips duplicates
+                                                     tainted_by=ctx.tainted_by)
+                suggested = [{**m, "id": str(m["id"])} for m in await (await conn.execute(
+                    """select id, content, status from orchestrator_memory where turn_id = %s and status = 'pending'
+                       order by created_at""", (turn["id"],))).fetchall()]
+                cards = [card_out(p) for p in await with_venture_options(conn, await (await conn.execute(
+                    "select * from proposals where turn_id = %s order by created_at", (turn["id"],))).fetchall())]
+                if not text.strip():
+                    text = "(See the suggestion below.)" if (cards or suggested) else "(No answer text.)"
+                await conn.execute(
+                    """update orchestrator_turns set answer = %s, stop_reason = %s, citations = %s,
+                           invalid_citations = %s, evidence_count = %s, usage = %s, steps = %s, tainted_by = %s
+                       where id = %s""",
+                    (text, result.stop_reason, json.dumps(citations), json.dumps(invalid), len(ev.links),
+                     json.dumps(result.usage), json.dumps(result.steps), ctx.tainted_by, turn["id"]))
+                await conn.execute("update orchestrator_threads set updated_at = now() where id = %s", (thread_id,))
+                filed = await _filing(conn, principal.user_id, thread_id)
+                # Release 3.6 Task 6: the buttons and panels, made from the stored steps as every read makes them
+                ((links, panels),) = await agent_tools.views_for(conn, principal.user_id, [result.steps])
+                await audit.record(conn, action="orchestrator.ask", outcome="ok",
+                                   actor_user_id=principal.user_id, device_id=principal.device_id,
+                                   target=str(turn["id"]),
+                                   detail={"provider": provider["kind"], "model": provider["model"],
+                                           "evidence": len(ev.links),
+                                           "steps": sum(1 for st in result.steps if not st.get("preloaded")),
+                                           "cards": len(ctx.cards), "instructions": len(ctx.instructions),
+                                           **({"via": via} if via else {}),
+                                           **({"backup_for": {"provider": main["kind"], "model": main["model"]}}
+                                              if provider is not main else {})})
+                answered = True  # the answer's transaction body is complete (final fix M2)
+        except Exception:
+            answered = False  # nothing of the answer was saved (a failed commit included)
+            reset_text("error")
+            try:
+                await _finish_failed(state.pool, principal, provider, turn["id"], thread_id, ctx, ev,
+                                     "The orchestrator hit an internal error.", result.usage)
+            except Exception:
+                log.exception("orchestrator turn %s: could not store its failed state", turn["id"])
+            raise
+    except asyncio.CancelledError:
+        # Release 3.6 Task 2: Stop (orch_runs.Run.stop) or shutdown cancelled the turn. It is stored stopped (the owner's
+        # Stop) or interrupted (the app is closing), keeping what the turn did; never the backup model. A cancel
+        # with no sink outside shutdown (the connector's revocation) is left to the caller's own handling.
+        registry = getattr(state, "orch_runs", None)
+        closing = bool(getattr(registry, "closing", False))
+        if closing or sink is not None:
+            wrote = True  # unknown (the write failed or was cut short): reported stopped, as before
+            try:  # shielded: a second cancel (Stop twice, shutdown) cannot cut the write short
+                wrote = await orch_runs.settle(_finish_cancelled(state.pool, principal, provider, turn["id"],
+                                                                 thread_id, ctx, ev, stopped=not closing,
+                                                                 usage=partial_usage))
+            except Exception:
+                log.exception("orchestrator turn %s: could not store its stopped state", turn["id"])
+            finally:  # after the write, so a viewer that reloads the thread finds the turn as stored
+                if sink is not None and (wrote or not answered):
+                    sink.emit("RUN_ERROR", code="interrupted" if closing else "stopped",
+                              message=orch_runs.INTERRUPTED_TEXT if closing else orch_runs.STOPPED_TEXT,
+                              threadId=str(thread_id))
+            if answered and not wrote:
+                # final fix M2: the cancel landed after the answer committed: the turn finished, and ends as such
+                # (RUN_FINISHED with the saved turn through run_ask; Run.stop then reports it did not stop)
+                task = asyncio.current_task()
+                if task is not None:
+                    task.uncancel()
+            else:
+                raise
+        else:
+            raise
+
     # spec 19.4: an answer that could not find what the vault holds is counted in the background (never waits)
     memory_routes.schedule_post_check(state.pool, principal.user_id, turn["id"], text, result.steps)
     return {"turn": {"id": str(turn["id"]), "question": body.question, "answer": text,
@@ -746,7 +1185,9 @@ async def run_ask(state, principal: Principal, body: AskIn, *, extra_taint: tupl
                      "evidence_count": len(ev.links), "observed_at": observed_at, "usage": result.usage,
                      "provider": _provider_out(provider), "created_at": turn["created_at"],
                      "engine_notice": provider.get("engine_notice"),
-                     "steps": result.steps, "cards": cards, "proposals": cards,
+                     "steps": result.steps, "cards": cards, "proposals": cards, "stopped": False,
+                     "links": links, "panels": panels,
+                     "feedback": None,
                      "instructions": [str(i) for i in ctx.instructions],
                      "thread_id": str(thread_id), "memory_suggestions": suggested,
                      "channel": {"id": str(filed["id"]), "slug": filed["slug"], "title": filed["title"]},
@@ -778,16 +1219,20 @@ def cut_question(head: str, body: str, limit: int = QUESTION_CHARS) -> str:
 
 
 async def ask_from_chat(state, principal: Principal, question: str, title: str, track, *,
-                        thread_id: UUID | None = None, taint: tuple[str, ...] = (CHAT_TAINT,), on_done=None) -> UUID:
+                        thread_id: UUID | None = None, taint: tuple[str, ...] = (CHAT_TAINT,), on_done=None,
+                        typed: bool = False, context: str | None = None, readonly: bool = False) -> UUID:
     """An orchestrator question from the Chat tab, answered in the background. Send to the orchestrator (the owner's tap on a reply): a new
     conversation whose question is the reply, tainted "chat" (the default `taint`). @orchestrator in the owner's own message
-    (Release 3.1 Task 8): his words, tainted only when he quoted or copied untrusted text (`taint` then "chat", else
-    empty), in the conversation's the orchestrator thread `thread_id` when it still exists (else a new one titled `title`).
-    Returns the thread's id at once; `track(task)` registers the background task (cancelled on shutdown);
+    (Release 3.1 Task 8): their words, tainted only when they quoted or copied untrusted text (`taint` then "chat", else
+    empty), in the conversation's orchestrator thread `thread_id` when it still exists (else a new one titled `title`).
+    `typed`: the question is the owner's own @orchestrator text with nothing the app prefilled (Chat's composer); only then, and
+    only untainted, does the turn get it as their own words (TurnContext.question). Returns the thread's id at once; `track(task)` registers the background task (cancelled on shutdown);
     `on_done(thread_id, result=<run_ask's result> | error=<text>, turn_id=)` runs when it is answered or failed.
     Refuses like POST /ask before anything is created: 409 with no model connected, 429 at the daily limit or while
     another question runs (one orchestrator turn at a time per person). A failure after that leaves a failed turn in the
-    thread, so the conversation says what went wrong."""
+    thread, so the conversation says what went wrong.
+    `context` (Release 3.7 Task 7, an agent session's wrap-up): data the app read for the turn, run_ask's <app_context>
+    (never stored with the turn); its taint comes in through `taint`; `readonly`: the read-only tool set (run_ask)."""
     question = question.strip()[:QUESTION_CHARS]
     async with state.pool.connection() as conn:
         provider = await _provider(conn, principal, None)
@@ -846,8 +1291,12 @@ async def ask_from_chat(state, principal: Principal, question: str, title: str, 
     async def job() -> None:
         async with gate.hold():
             try:
-                result = await run_ask(state, principal, AskIn(question=question, thread_id=thread_id),
-                                       extra_taint=tuple(taint), via="chat", on_turn=on_turn)
+                # Send to the orchestrator (a model's reply) or a tainted or prefilled @orchestrator: never the owner's own words
+                composed = "app" if taint or not typed else None
+                result = await run_ask(state, principal, AskIn(question=question, thread_id=thread_id,
+                                                               composed=composed),
+                                       extra_taint=tuple(taint), via="chat", on_turn=on_turn, context=context,
+                                       readonly=readonly)
             except HTTPException as exc:
                 detail = exc.detail.get("message") if isinstance(exc.detail, dict) else exc.detail
                 log.warning(f"{instance.orchestrator()} question from Chat failed: %s", detail)
@@ -871,7 +1320,7 @@ async def _filing(conn, user_id, thread_id) -> dict:
     """The conversation's channel (#general when it has none, its channel is archived, or for a conversation not
     created yet) and topic."""
     row = await (await conn.execute(
-        """select c.id, c.slug, c.title, c.integration_id, c.profile_key, t.topic, t.topic_tainted
+        """select c.id, c.slug, c.title, c.integration_id, c.profile_key, t.topic, t.topic_tainted, t.topic_outside
            from orchestrator_threads t join channels c on c.id = t.channel_id and c.user_id = t.user_id
                                          and c.archived_at is null
            where t.id = %s and t.user_id = %s""", (thread_id, user_id))).fetchone() if thread_id else None
@@ -882,9 +1331,10 @@ async def _filing(conn, user_id, thread_id) -> dict:
         (await channels.general_id(conn, user_id),))).fetchone()
     # A conversation in an archived channel keeps its topic; only the channel falls back to #general.
     thread = (await (await conn.execute(
-        "select topic, topic_tainted from orchestrator_threads where id = %s and user_id = %s",
+        "select topic, topic_tainted, topic_outside from orchestrator_threads where id = %s and user_id = %s",
         (thread_id, user_id))).fetchone() or {}) if thread_id else {}
-    return {**general, "topic": thread.get("topic"), "topic_tainted": bool(thread.get("topic_tainted"))}
+    return {**general, "topic": thread.get("topic"), "topic_tainted": bool(thread.get("topic_tainted")),
+            "topic_outside": list(thread.get("topic_outside") or [])}
 
 
 def _conversation_block(filing: dict, registry) -> str:
@@ -911,16 +1361,59 @@ async def _finish_failed(pool, principal: Principal, provider: dict, turn_id, th
     included) of the model rounds that did run, so they count toward the daily caps."""
     async with pool.connection() as conn, conn.transaction():
         await conn.execute(
-            "update orchestrator_turns set error = %s, steps = %s, evidence_count = %s, tainted_by = %s, usage = %s "
-            "where id = %s", (error, json.dumps(ctx.steps), len(ev.links), ctx.tainted_by,
-                              json.dumps(usage) if usage is not None else None, turn_id))
+            # usage is not null: an error with no partial usage (the subscription engines) keeps the row's own
+            "update orchestrator_turns set error = %s, steps = %s, evidence_count = %s, tainted_by = %s, "
+            "usage = coalesce(%s::jsonb, usage) where id = %s",
+            (error, json.dumps(ctx.steps), len(ev.links), ctx.tainted_by,
+             json.dumps(usage) if usage is not None else None, turn_id))
         if ctx.cards or ctx.instructions:
             await conn.execute("update orchestrator_threads set updated_at = now() where id = %s", (thread_id,))
         await audit.record(conn, action="orchestrator.ask", outcome="error", actor_user_id=principal.user_id,
                            device_id=principal.device_id, target=str(turn_id),
                            detail={"provider": provider["kind"], "model": provider["model"],
-                                   "evidence": len(ev.links), "steps": len(ctx.steps),
+                                   "evidence": len(ev.links),
+                                   "steps": sum(1 for st in ctx.steps if not st.get("preloaded")),
                                    "cards": len(ctx.cards), "instructions": len(ctx.instructions)})
+
+
+async def _finish_cancelled(pool, principal: Principal, provider: dict, turn_id, thread_id, ctx, ev, *,
+                            stopped: bool, usage: dict | None = None) -> bool:
+    """Release 3.6 Task 2: a turn whose task was cancelled, as _finish_failed stores a failed one (the steps that
+    ran, the taint, the usage known; the thread bumped if it acted): stopped by the owner (error STOPPED_TEXT,
+    stopped_at now) or interrupted by a shutdown (error INTERRUPTED_TEXT, stopped_at null). Only a turn still
+    running changes, so a late cancel never overwrites a stored answer or error. Returns whether it wrote."""
+    async with pool.connection() as conn, conn.transaction():
+        row = await (await conn.execute(
+            "update orchestrator_turns set error = %s, stopped_at = case when %s then now() end, steps = %s, "
+            "evidence_count = %s, tainted_by = %s, usage = coalesce(%s::jsonb, usage) "
+            "where id = %s and answer is null and error is null returning id",
+            (orch_runs.STOPPED_TEXT if stopped else orch_runs.INTERRUPTED_TEXT, stopped, json.dumps(ctx.steps),
+             len(ev.links), ctx.tainted_by, json.dumps(usage) if usage is not None else None, turn_id))).fetchone()
+        if row is None:
+            return False
+        if ctx.cards or ctx.instructions:
+            await conn.execute("update orchestrator_threads set updated_at = now() where id = %s", (thread_id,))
+        await audit.record(conn, action="orchestrator.ask", outcome="stopped" if stopped else "interrupted",
+                           actor_user_id=principal.user_id, device_id=principal.device_id, target=str(turn_id),
+                           detail={"provider": provider["kind"], "model": provider["model"],
+                                   "evidence": len(ev.links),
+                                   "steps": sum(1 for st in ctx.steps if not st.get("preloaded")),
+                                   "cards": len(ctx.cards), "instructions": len(ctx.instructions)})
+    return True
+
+
+async def sweep_interrupted_turns(pool, before: datetime) -> int:
+    """At startup (Release 3.6 Task 2): an orchestrator turn created before this process started that has neither an answer
+    nor an error was cut off by a restart (the turn ran in the old process): it is stored interrupted, so it never
+    shows as running forever. Returns how many."""
+    async with pool.connection() as conn:
+        rows = await (await conn.execute(
+            """update orchestrator_turns set error = %s
+               where answer is null and error is null and created_at < %s returning id""",
+            (orch_runs.INTERRUPTED_TEXT, before))).fetchall()
+    if rows:
+        log.warning("%d orchestrator turn(s) a restart interrupted were marked interrupted", len(rows))
+    return len(rows)
 
 
 # A conversation shows in the lists once a turn answered or acted (a card or an instruction).
@@ -953,7 +1446,7 @@ def _channel_ref(row: dict, general: dict) -> dict:
 
 @router.get("/threads")
 async def threads(request: Request, channel_id: UUID | None = None,
-                  principal: Principal = Depends(current_principal)):
+                  principal: Principal = Depends(owner)):
     """Conversations with at least one answered turn, or in which a turn acted (a card or an instruction): a
     question that failed without doing anything leaves no empty conversation in the list. With `channel_id`, only
     that channel's conversations (up to 200; for #general also those with no channel or an archived one)."""
@@ -974,7 +1467,7 @@ async def threads(request: Request, channel_id: UUID | None = None,
 
 
 @router.get("/threads/{thread_id}")
-async def thread(thread_id: UUID, request: Request, principal: Principal = Depends(current_principal)):
+async def thread(thread_id: UUID, request: Request, principal: Principal = Depends(owner)):
     """The conversation in time order: turns (with their tool steps), the cards its turns made, and the
     instructions sent to agents with each agent's reply so far."""
     registry = request.app.state.registry
@@ -991,12 +1484,18 @@ async def thread(thread_id: UUID, request: Request, principal: Principal = Depen
             if t["channel_id"] else None
         turns = await (await conn.execute(
             """select id, question, answer, stop_reason, citations, invalid_citations, evidence_count, usage, error,
-                      created_at, model, memory_ids, steps, engine_notice from orchestrator_turns where thread_id = %s
-               order by created_at""", (thread_id,))).fetchall()
+                      created_at, model, memory_ids, steps, engine_notice, apollo_purged_at,
+                      stopped_at is not null as stopped,
+                      (select json_build_object('rating', f.rating, 'note', f.note) from orchestrator_feedback f
+                        where f.turn_id = orchestrator_turns.id and f.user_id = %s) as feedback
+               from orchestrator_turns
+               where thread_id = %s
+               order by created_at""", (principal.user_id, thread_id))).fetchall()
         ids = [x["id"] for x in turns]
         props = await (await conn.execute(
             "select * from proposals where (turn_id = any(%s) or thread_id = %s) and user_id = %s order by created_at",
             (ids, thread_id, principal.user_id))).fetchall()
+        props = await with_venture_options(conn, props)
         tasks = await (await conn.execute(
             """select * from tasks where thread_id = %s and owner_user_id = %s and origin = 'orchestrator'
                order by created_at""", (thread_id, principal.user_id))).fetchall()
@@ -1007,11 +1506,16 @@ async def thread(thread_id: UUID, request: Request, principal: Principal = Depen
         used = {m["id"]: m["content"] for m in await (await conn.execute(
             "select id, content from orchestrator_memory where id = any(%s) and status = 'active'",
             (used_ids,))).fetchall()} if used_ids else {}
+        # Release 3.6 Task 6: an answered turn's buttons and panels, labelled from the app's rows as they are now
+        views = await agent_tools.views_for(conn, principal.user_id, [
+            x["steps"] if x["answer"] is not None and x["error"] is None and not x["apollo_purged_at"] else []
+            for x in turns])
     out = []
-    for x in turns:
+    for x, (links, panels) in zip(turns, views):
         memory_ids = x.pop("memory_ids")
         out.append({**x, "id": str(x["id"]),
                     "memory_used": [{"id": str(i), "content": used[i]} for i in memory_ids if i in used], "answer": x["answer"] or (f"(error: {x['error']})" if x["error"] else ""),
+                    "links": links, "panels": panels,
                     "proposals": [proposal_out(p) for p in props if p["turn_id"] == x["id"]],
                     "memory_suggestions": [{"id": str(m["id"]), "content": m["content"], "status": m["status"]}
                                            for m in mems if m["turn_id"] == x["id"]]})
@@ -1200,8 +1704,8 @@ async def move_thread(thread_id: UUID, body: MoveIn, request: Request, principal
             raise HTTPException(409, f"#{c['slug']} is archived: restore it first")
         topic = topic if topic is not None else t["topic"]
         # The owner filing it themselves vouches for the topic: it no longer counts as agent-influenced.
-        await conn.execute("update orchestrator_threads set channel_id = %s, topic = %s, topic_tainted = false "
-                           "where id = %s", (c["id"], topic, thread_id))
+        await conn.execute("update orchestrator_threads set channel_id = %s, topic = %s, topic_tainted = false, "
+                           "topic_outside = '{}' where id = %s", (c["id"], topic, thread_id))
         await audit.record(conn, action="orchestrator.move", outcome="ok", actor_user_id=principal.user_id,
                            device_id=principal.device_id, target=str(thread_id),
                            detail={"channel": c["slug"], "topic_changed": body.topic is not None})
@@ -1209,7 +1713,7 @@ async def move_thread(thread_id: UUID, body: MoveIn, request: Request, principal
 
 
 @router.get("/memory")
-async def memory(request: Request, principal: Principal = Depends(current_principal)):
+async def memory(request: Request, principal: Principal = Depends(owner)):
     async with request.app.state.pool.connection() as conn:
         rows = await (await conn.execute(
             """select id, content, origin, status, pinned, created_at from orchestrator_memory
@@ -1281,7 +1785,7 @@ async def delete_memory(memory_id: UUID, request: Request, principal: Principal 
 
 
 @router.get("/turns")
-async def turns(request: Request, principal: Principal = Depends(current_principal)):
+async def turns(request: Request, principal: Principal = Depends(owner)):
     async with request.app.state.pool.connection() as conn:
         rows = await (await conn.execute(
             """select t.id, t.question, t.answer, t.stop_reason, t.citations, t.invalid_citations, t.evidence_count,
@@ -1289,6 +1793,74 @@ async def turns(request: Request, principal: Principal = Depends(current_princip
                from orchestrator_turns t where t.user_id = %s order by t.created_at desc limit 30""",
             (principal.user_id,))).fetchall()
     return {"data": [{**r, "id": str(r["id"])} for r in rows]}
+
+
+# Release 3.6 Task 5: the owner rates the orchestrator's answers for their own review (Settings → orchestrator feedback). Nothing that builds a
+# prompt, the history, memory or evidence reads orchestrator_feedback; only these routes, the thread GET above and the
+# Apollo purge (which nulls a purged turn's note) touch it.
+FEEDBACK_NOTE_CHARS = 500
+FEEDBACK_LIST = 100
+FEEDBACK_QUESTION_CHARS = 200
+ONLY_ANSWERS = "Only answers can be rated."
+
+
+class FeedbackIn(BaseModel):
+    rating: Literal[-1, 0, 1]
+    note: str | None = None
+
+    @field_validator("note")
+    @classmethod
+    def _trimmed(cls, v: str | None) -> str | None:
+        v = (v or "").strip() or None
+        if v is not None and len(v) > FEEDBACK_NOTE_CHARS:
+            raise ValueError(f"a note is at most {FEEDBACK_NOTE_CHARS} characters")
+        return v
+
+
+@router.put("/turns/{turn_id}/feedback")
+async def rate_turn(turn_id: UUID, body: FeedbackIn, request: Request, principal: Principal = Depends(owner)):
+    """Thumbs up (1) or down (-1) on one of the owner's answered turns, with an optional note (trimmed; empty is none).
+    0 clears the rating and its note. Another person's turn reads as not found; a turn without an answer (still
+    running, failed, stopped or interrupted) cannot be rated. A turn already purged of Apollo results keeps no note
+    (the purge runs once per turn, so nothing would clear a note written after it)."""
+    note = body.note
+    async with request.app.state.pool.connection() as conn, conn.transaction():
+        turn = await (await conn.execute(
+            """select answer, error, stopped_at, apollo_purged_at from orchestrator_turns
+               where id = %s and user_id = %s for update""", (turn_id, principal.user_id))).fetchone()
+        if not turn:
+            raise HTTPException(404, "turn not found")
+        if not turn["answer"] or turn["error"] is not None or turn["stopped_at"] is not None:
+            raise HTTPException(404, ONLY_ANSWERS)
+        if body.rating == 0:
+            await conn.execute("delete from orchestrator_feedback where turn_id = %s and user_id = %s",
+                               (turn_id, principal.user_id))
+            return {"feedback": None}
+        if turn["apollo_purged_at"] is not None:
+            note = None
+        row = await (await conn.execute(
+            """insert into orchestrator_feedback (turn_id, user_id, rating, note) values (%s, %s, %s, %s)
+               on conflict (turn_id) do update set rating = excluded.rating, note = excluded.note, updated_at = now()
+               where orchestrator_feedback.user_id = excluded.user_id
+               returning rating, note""", (turn_id, principal.user_id, body.rating, note))).fetchone()
+    return {"feedback": {"rating": row["rating"], "note": row["note"]}}
+
+
+@router.get("/feedback")
+async def feedback_list(request: Request, rating: int | None = None, principal: Principal = Depends(owner)):
+    """The owner's rated answers, newest first (at most 100), optionally only the thumbs down (-1) or up (1)."""
+    if rating not in (None, -1, 1):
+        raise HTTPException(422, "rating must be -1 or 1")
+    async with request.app.state.pool.connection() as conn:
+        rows = await (await conn.execute(
+            """select f.turn_id, t.thread_id, f.rating, f.note, left(t.question, %s) as question, f.created_at
+               from orchestrator_feedback f join orchestrator_turns t on t.id = f.turn_id
+               where f.user_id = %s and t.user_id = %s and (%s::smallint is null or f.rating = %s::smallint)
+               order by f.created_at desc, f.turn_id limit %s""",
+            (FEEDBACK_QUESTION_CHARS, principal.user_id, principal.user_id, rating, rating,
+             FEEDBACK_LIST))).fetchall()
+    return {"data": [{**r, "turn_id": str(r["turn_id"]),
+                      "thread_id": str(r["thread_id"]) if r["thread_id"] else None} for r in rows]}
 
 
 class PinIn(BaseModel):

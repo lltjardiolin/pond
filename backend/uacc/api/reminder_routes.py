@@ -8,7 +8,7 @@ from pydantic import BaseModel, Field
 
 from .. import audit, reminders
 from ..auth import Principal
-from .deps import current_principal, owner
+from .deps import owner
 from .proposal_routes import SnoozeIn
 
 router = APIRouter(prefix="/api/v2")
@@ -34,7 +34,7 @@ def _not_open() -> HTTPException:
 
 @router.get("/reminders")
 async def list_reminders(request: Request, status: Literal["open", "done", "all"] = "open",
-                         principal: Principal = Depends(current_principal)):
+                         principal: Principal = Depends(owner)):
     now = reminders.now()
     async with request.app.state.pool.connection() as conn:
         rows = await reminders.list_for(conn, principal.user_id, status)
@@ -42,7 +42,7 @@ async def list_reminders(request: Request, status: Literal["open", "done", "all"
 
 
 @router.post("/reminders")
-async def add_reminder(body: ReminderIn, request: Request, principal: Principal = Depends(current_principal)):
+async def add_reminder(body: ReminderIn, request: Request, principal: Principal = Depends(owner)):
     now = reminders.now()
     try:
         due = reminders.parse_due(body.due_at, now)
@@ -58,7 +58,7 @@ async def add_reminder(body: ReminderIn, request: Request, principal: Principal 
 
 @router.patch("/reminders/{reminder_id}")
 async def edit_reminder(reminder_id: UUID, body: ReminderPatch, request: Request,
-                        principal: Principal = Depends(current_principal)):
+                        principal: Principal = Depends(owner)):
     now = reminders.now()
     try:
         due = reminders.parse_due(body.due_at, now) if body.due_at is not None else None
@@ -77,7 +77,7 @@ async def edit_reminder(reminder_id: UUID, body: ReminderPatch, request: Request
 
 
 @router.delete("/reminders/{reminder_id}")
-async def delete_reminder(reminder_id: UUID, request: Request, principal: Principal = Depends(current_principal)):
+async def delete_reminder(reminder_id: UUID, request: Request, principal: Principal = Depends(owner)):
     async with request.app.state.pool.connection() as conn, conn.transaction():
         try:
             await reminders.delete(conn, principal.user_id, reminder_id)
@@ -89,7 +89,7 @@ async def delete_reminder(reminder_id: UUID, request: Request, principal: Princi
 
 
 @router.post("/reminders/{reminder_id}/done")
-async def reminder_done(reminder_id: UUID, request: Request, principal: Principal = Depends(current_principal)):
+async def reminder_done(reminder_id: UUID, request: Request, principal: Principal = Depends(owner)):
     now = reminders.now()
     async with request.app.state.pool.connection() as conn, conn.transaction():
         try:
@@ -103,7 +103,7 @@ async def reminder_done(reminder_id: UUID, request: Request, principal: Principa
 
 @router.post("/reminders/{reminder_id}/snooze")
 async def reminder_snooze(reminder_id: UUID, body: SnoozeIn, request: Request,
-                          principal: Principal = Depends(current_principal)):
+                          principal: Principal = Depends(owner)):
     now = reminders.now()
     try:
         until = reminders.snooze_until(body.until, now)

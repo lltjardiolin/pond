@@ -65,6 +65,50 @@
       "profiles": [
         {"key": "main", "display_name": "Agent D", "role": "Main agent", "secret_ref": null}
       ]
+    },
+    {
+      "_comment": "Optional: the one weekly planner (role planner). It gets the Friday scorecard request and answers with next week's plan per venture; without one, the orchestrator drafts the plan.",
+      "id": "hermes-planner",
+      "runtime_kind": "hermes",
+      "display_name": "Planner",
+      "host": "Planning box (on the tailnet)",
+      "operator": "Sam",
+      "base_url": "http://127.0.0.1:8660",
+      "pinned_version": "0.23.0",
+      "use_profile_prefix": false,
+      "role": "planner",
+      "send_verified": false,
+      "main_profile": "default",
+      "profiles": [
+        {"key": "default", "display_name": "Agent E", "role": "Weekly plan and Friday scorecard", "secret_ref": "vault:/absolute/path/.secrets/hermes-planner.vault"}
+      ]
+    },
+    {
+      "_comment": "Optional: an agent hosted outside the company (runtime webhook). Pond POSTs the body below to webhook.url with Authorization: Bearer <the secret in secret_ref> (auth bearer; auth hmac signs the body instead) and the agent POSTs its answer back to reply_url with the reply token. List the URL's host in UACC_WEBHOOK_HOSTS, set UACC_PUBLIC_URL when reply_public is true, and keep send_verified false until its Test connection passes. It never gets email addresses, phone numbers, amounts, personal terms or lead names.",
+      "id": "webhook-bot",
+      "runtime_kind": "webhook",
+      "display_name": "Outside bot",
+      "host": "An outside automation service",
+      "operator": "Sam",
+      "send_verified": false,
+      "main_profile": "bot",
+      "profiles": [
+        {"key": "bot", "display_name": "Agent F", "role": "Outside automation", "secret_ref": "vault:/absolute/path/.secrets/webhook-bot-bearer.vault"}
+      ],
+      "webhook": {
+        "url": "https://hooks.example.com/automations/webhook/your-webhook-id",
+        "auth": "bearer",
+        "body": {
+          "task_id": "{task_id}",
+          "text": "{text}",
+          "reply_url": "{reply_url}",
+          "reply_token": "{reply_token}",
+          "how_to_reply": "When you have finished, send your answer as an HTTP POST to reply_url with the header \"Authorization: Bearer <reply_token>\" and a JSON body with \"task_id\" and \"text\" set to your answer. Send it once."
+        },
+        "health_url": null,
+        "reply_public": true,
+        "reply_field": null
+      }
     }
   ]
 }

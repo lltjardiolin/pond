@@ -155,7 +155,7 @@ async def test_new_device_cannot_approve(app, client, thread, online):
 async def test_read_only_cannot_approve(app, client, thread, online):
     c = await _card(app, thread)
     async with app.state.pool.connection() as conn:
-        await conn.execute("update users set role = 'read_only' where id = %s", (thread["user_id"],))
+        await conn.execute("update users set role = 'member' where id = %s", (thread["user_id"],))
     try:
         r = await client.post(f"/api/v2/proposals/{c['id']}/approve", headers=H, json={"nonce": c["nonce"]})
         assert r.status_code == 403

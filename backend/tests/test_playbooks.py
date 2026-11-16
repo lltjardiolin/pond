@@ -192,7 +192,7 @@ async def test_playbooks_route(app, client, turn):
     assert [x["card_id"] for x in wren["pending"]] == [v2["card_id"]]
     assert wren["integration_id"] == "hermes-test" and wren["profile_key"] == "wren"
     # another person never sees them
-    (other,) = await _rows(app, "insert into users (display_name) values ('Other') returning id")
+    (other,) = await _rows(app, "insert into users (display_name, role) values ('Other', 'owner') returning id")
     async with app.state.pool.connection() as conn:
         assert (await playbooks.active_all(conn, other["id"])) == {}
     # no write route exists

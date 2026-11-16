@@ -15,7 +15,7 @@ import re
 from datetime import UTC, datetime, timedelta
 from uuid import UUID
 
-from . import agent_tools, audit, policy, worker
+from . import agent_tools, audit, policy, scope, worker
 from .agent_tools import delivery, status_by
 from .timeutil import local_date
 
@@ -25,7 +25,7 @@ EXCERPT_CHARS = 200
 WORKING_ROWS = 20
 LABELS = ("VERIFIED", "OWNER-CONFIRMED", "AGENT-REPORTED", "UNKNOWN")
 # Each stage carries its own label (Task 6 fix round 2): delivered is the app's record, reported is the agent's word,
-# confirmed is the owner's tap. Planned is the owner's word (OWNER-CONFIRMED) only for a card, a plan or a Chat tag he made;
+# confirmed is the owner's tap. Planned is the owner's word (OWNER-CONFIRMED) only for a card, a plan or a Chat tag they made;
 # the orchestrator's own card-less fixed request is the app's record of it (VERIFIED).
 STAGE_LABELS = {"delivered": "VERIFIED", "reported": "AGENT-REPORTED", "confirmed": "OWNER-CONFIRMED"}
 
@@ -207,20 +207,48 @@ def _plan(t: dict, agent: str, can_send: dict) -> dict:
     return plan
 
 
+# A member's board (Release 3.4, spec 18.4): read only. Every owner's instructions to the member's agents, each with
+# who asked; none of the fields the owner's taps or the orchestrator links use.
+ACTION_FIELDS = ("thread_id", "session_id", "snoozed_until")
+# The tasks a member's card is built from (the parameter is the owner's user id, null for a member): never the
+# planner's weekly_scorecard request or a status check of it (its reply assesses every venture), and only instructions
+# of someone who is an owner now.
+_MEMBER_TASKS = """%s::uuid is not null or (
+        t.request_kind is distinct from 'weekly_scorecard'
+        and not exists (select 1 from tasks o where o.id = t.nudge_of and o.request_kind = 'weekly_scorecard')
+        and exists (select 1 from users ow where ow.id = t.owner_user_id and ow.role = 'owner'))"""
+# What a member reads instead of the worker's own reconciliation note (it can name an internal host or URL).
+MEMBER_NOT_SENT = "not sent"
+MEMBER_LINES = {"You confirmed done": "Confirmed done", "You marked not done": "Marked not done"}
+MEMBER_AUTHORIZED = {"free_requests": [], "acts_by_card": False, "plan_today": "none", "plan_at": None,
+                     "paused": False, "text": "Read only"}
+TEXT_HIDDEN = "Item (text hidden)"
+
+
 async def agent_card(conn, registry, user_id, iid: str, pkey: str, integ: dict | None, profile_conn: str | None,
-                     now: datetime) -> dict:
+                     now: datetime, *, viewer: scope.Viewer | None = None) -> dict:
+    """One agent's card. `user_id` is the owner whose instructions it shows; for a member `viewer` (and user_id None)
+    it shows every owner's, read only, with `asked_by`, and an outside-hosted member gets no text an agent or an
+    owner wrote (shown_title)."""
     name = registry.display_name(iid, pkey)
+    member = viewer is not None and not viewer.is_owner
     ind = await agent_tools.agent_indicators(conn, registry, user_id, iid, pkey, integ, profile_conn, now)
+    if member:
+        ind["authorized"] = dict(MEMBER_AUTHORIZED)
     can = ind["can_send"]
     rows = await (await conn.execute(
-        """select t.*, c.state as command_state, c.delivered_at, c.native_run_id as command_run_id, c.reconciliation,
-                  c.updated_at as command_updated_at
+        f"""select t.*, c.state as command_state, c.delivered_at, c.native_run_id as command_run_id, c.reconciliation,
+                  c.updated_at as command_updated_at, u.display_name as asked_by
            from tasks t left join message_commands c on c.id = t.message_command_id
-           where t.owner_user_id = %s and t.origin = 'orchestrator' and t.integration_id = %s and t.profile_key = %s
+               left join users u on u.id = t.owner_user_id
+           where (%s::uuid is null or t.owner_user_id = %s) and t.origin = 'orchestrator' and t.integration_id = %s
+             and t.profile_key = %s
+             and coalesce(t.request_kind, '') not in ('connection_test', 'session_round', 'session_summary')
              and (coalesce(t.tracker_state, 'queued') in ('queued', 'sent', 'replied', 'stuck')
                   or t.updated_at > %s or t.plan_date >= %s)
+             and ({_MEMBER_TASKS})
            order by t.created_at desc limit 300""",
-        (user_id, iid, pkey, now - WEEK, local_date(now) - timedelta(days=6)))).fetchall()
+        (user_id, user_id, iid, pkey, now - WEEK, local_date(now) - timedelta(days=6), user_id))).fetchall()
     today = local_date(now)
     working, stuck, done_week, plan, plans_open = [], [], [], None, []
     for t in rows:
@@ -258,14 +286,18 @@ async def agent_card(conn, registry, user_id, iid: str, pkey: str, integ: dict |
         elif state in ("queued", "sent", "replied") or (state == "failed" and t["updated_at"] > now - FAILED_SHOWN):
             working.append(item)
     last = await (await conn.execute(
-        """select t.id, t.result_excerpt, t.nudge_of, coalesce(c.updated_at, t.updated_at) as at from tasks t
+        f"""select t.id, t.result_excerpt, t.nudge_of, coalesce(c.updated_at, t.updated_at) as at from tasks t
                left join message_commands c on c.id = t.message_command_id
-           where t.owner_user_id = %s and t.origin = 'orchestrator' and t.integration_id = %s and t.profile_key = %s
-             and coalesce(t.result_excerpt, '') <> '' order by 4 desc limit 1""", (user_id, iid, pkey))).fetchone()
+           where (%s::uuid is null or t.owner_user_id = %s) and t.origin = 'orchestrator' and t.integration_id = %s
+             and t.profile_key = %s and coalesce(t.result_excerpt, '') <> '' and ({_MEMBER_TASKS})
+           order by 4 desc limit 1""",
+        (user_id, user_id, iid, pkey, user_id))).fetchone()
     waiting = (await (await conn.execute(
-        """select max(c.delivered_at) as at from tasks t join message_commands c on c.id = t.message_command_id
-           where t.owner_user_id = %s and t.origin = 'orchestrator' and t.integration_id = %s
-             and t.profile_key = %s""", (user_id, iid, pkey))).fetchone())["at"]
+        f"""select max(c.delivered_at) as at from tasks t join message_commands c on c.id = t.message_command_id
+           where (%s::uuid is null or t.owner_user_id = %s) and t.origin = 'orchestrator' and t.integration_id = %s
+             and t.profile_key = %s
+             and coalesce(t.request_kind, '') not in ('connection_test', 'session_round', 'session_summary')
+             and ({_MEMBER_TASKS})""", (user_id, user_id, iid, pkey, user_id))).fetchone())["at"]
     last_update = {"at": _at(last["at"]), "excerpt_untrusted": last["result_excerpt"][:EXCERPT_CHARS],
                    "task_id": str(last["id"]), "label": "AGENT-REPORTED",
                    "status_check": last["nudge_of"] is not None} if last else \
@@ -273,26 +305,105 @@ async def agent_card(conn, registry, user_id, iid: str, pkey: str, integ: dict |
     if not last or (waiting and last["at"] < waiting):
         last_update["waiting_since"] = _at(waiting)  # "No reply yet since 07:03"
     done_week.sort(key=lambda d: _when(d["at"]) or now - WEEK, reverse=True)
+    if member:
+        _for_member(viewer, rows, working, stuck, done_week, plan, plans_open, last_update)
+    config = registry.integration(iid)
     return {"integration_id": iid, "profile_key": pkey, "name": name,
-            "company": integ["display_name"] if integ else registry.integration(iid)["display_name"],
-            "runtime_kind": registry.integration(iid)["runtime_kind"],
+            "company": integ["display_name"] if integ else config["display_name"],
+            "runtime_kind": config["runtime_kind"], "role": config.get("role"),
+            "webhook": await _webhook_block(conn, registry, iid, integ) if config["runtime_kind"] == "webhook" else None,
             **ind, "working_on": working[:WORKING_ROWS], "plan_today": plan, "plans_open": plans_open,
             "stuck": stuck, "last_update": last_update, "done_week": done_week}
 
 
-async def build(conn, registry, user_id: UUID, now: datetime) -> dict:
-    """GET /api/v2/board: one card per main agent (Registry.main_agents(); Remy joins as one more) and the Overview
-    counts ("3 online · 2 can send · 3 plans approved")."""
-    mains = sorted(registry.main_agents().values(), key=lambda m: registry.display_name(*m).lower())
+def shown_title(viewer: scope.Viewer, task: dict) -> str:
+    """An item's title as this viewer may see it: an outside-hosted member sees it only when it is the app's own title
+    of a fixed request that names no lead (tasks.request_kind); every other title (the orchestrator's or the owner's words, a lead's
+    name) is scope.HIDDEN."""
+    if not viewer.outside_hosted:
+        return task["title"] or ""
+    kind = task.get("request_kind")
+    return task["title"] or "" if kind in policy.REQUEST_KINDS and kind not in policy.LEAD_KINDS else scope.HIDDEN
+
+
+def _member_wording(entry: dict) -> None:
+    """A member reads a neutral line for an owner's tap ("Confirmed done", never "You ...") and "not sent" instead of
+    the worker's own reconciliation note for a message that was never sent."""
+    if entry.get("line") in MEMBER_LINES:
+        entry["line"] = MEMBER_LINES[entry["line"]]
+    if entry.get("delivered") is False:
+        if "delivered_reason" in entry:
+            entry["delivered_reason"] = MEMBER_NOT_SENT
+    stage = (entry.get("stages") or {}).get("delivered")
+    if stage and stage.get("done") is False and stage.get("reason"):
+        stage["reason"] = MEMBER_NOT_SENT
+
+
+def _for_member(viewer: scope.Viewer, rows, working, stuck, done_week, plan, plans_open, last_update) -> None:
+    """Make a card's lists read only for a member, in place: who asked, no action fields, neutral wording
+    (_member_wording), and for an outside-hosted member no owner- or agent-written text (titles by shown_title, no
+    excerpts, plan item text hidden)."""
+    by_id = {str(t["id"]): t for t in rows}
+    outside = viewer.outside_hosted
+    for entry in working + stuck + done_week:
+        t = by_id.get(entry["task_id"], {})
+        entry["asked_by"] = t.get("asked_by")
+        for k in ACTION_FIELDS:
+            entry.pop(k, None)
+        _member_wording(entry)
+        if outside:
+            entry["title"] = shown_title(viewer, t) if entry.get("n") is None else TEXT_HIDDEN
+            if "reply_excerpt_untrusted" in entry:
+                entry["reply_excerpt_untrusted"] = None
+    for p in ([plan] if plan else []) + plans_open:
+        t = by_id.get(p["task_id"], {})
+        p["asked_by"] = t.get("asked_by")
+        for k in ACTION_FIELDS:
+            p.pop(k, None)
+        _member_wording(p)
+        for i in p["items"]:
+            _member_wording(i)
+        if outside:
+            p["title"] = shown_title(viewer, t)
+            for i in p["items"]:
+                i["text"] = TEXT_HIDDEN
+    if outside:
+        last_update["excerpt_untrusted"] = None
+
+
+# Task 11: why a webhook agent's address check was refused (the probe's or a send's address rule), in the server's
+# words. Never the URL, host or secret: the operator fixes the address in config.
+ADDRESS_REFUSED = {"title": "Check refused: address not allowed",
+                   "text": "The webhook address is not on this tailnet and its host is not in the allowed public "
+                           "hosts list. Fix it in the integrations config."}
+
+
+async def _webhook_block(conn, registry, iid: str, integ: dict | None) -> dict:
+    """A webhook agent's extra board fields (spec 17.0a, Task 11): its latest Test connection, whether replies come
+    in on the public host, and why its address was refused, if it was. Never the URL, a header or a secret."""
+    from .api import hook_routes  # the continuity test lives with the reply route (Task 10)
+    return {"continuity": await hook_routes.continuity(conn, registry, iid),
+            "reply_public": bool((registry.integration(iid).get("webhook") or {}).get("reply_public")),
+            "refused": ADDRESS_REFUSED if integ and integ.get("last_error_class") == "base_url_refused" else None}
+
+
+async def build(conn, registry, viewer: scope.Viewer, now: datetime, *, mine: bool = False) -> dict:
+    """GET /api/v2/board: one card per main agent (Registry.main_agents(); the planner agent joins as one more) and the Overview
+    counts ("3 online · 2 can send · 3 plans approved"). An owner sees their own instructions (with mine=1 only the
+    agents of their saved ventures); a member only the agents of their ventures, read only, with every owner's
+    instructions to them (agent_card)."""
+    mains = sorted((m for m in registry.main_agents().values() if scope.agent_shown(viewer, *m, mine=mine)),
+                   key=lambda m: registry.display_name(*m).lower())
+    user_id = viewer.user_id if viewer.is_owner else None
     ids = [iid for iid, _ in mains]
     integs = {r["id"]: r for r in await (await conn.execute(
         "select * from integrations where id = any(%s)", (ids,))).fetchall()}
     profiles = {(r["integration_id"], r["profile_key"]): r["connectivity"] for r in await (await conn.execute(
         "select integration_id, profile_key, connectivity from profiles where integration_id = any(%s)",
         (ids,))).fetchall()}
-    agents = [await agent_card(conn, registry, user_id, iid, pkey, integs.get(iid), profiles.get((iid, pkey)), now)
-              for iid, pkey in mains]
-    return {"now": now.isoformat(), "labels": list(LABELS),
+    agents = [await agent_card(conn, registry, user_id, iid, pkey, integs.get(iid), profiles.get((iid, pkey)), now,
+                               viewer=viewer) for iid, pkey in mains]
+    return {"now": now.isoformat(), "labels": list(LABELS), "mine_hint": scope.mine_hint(viewer, mine),
             "counts": {"agents": len(agents),
                        "online": sum(1 for a in agents if a["online"]["state"] == "online"),
                        "can_send": sum(1 for a in agents if a["can_send"]["ok"]),
@@ -356,6 +467,9 @@ async def confirm(conn, principal, task_id: UUID, done: bool, item: int | None) 
             await conn.execute(
                 """update tasks set tracker_state = 'stuck', done_by = 'owner', confirmed_at = null, stuck_reason = %s,
                        updated_at = now() where id = %s""", (NOT_DONE_REASON, task_id))
+    if item is None:  # a member of the agent's venture hears that its board changed (never what)
+        await worker.notify_members(conn, None, t["integration_id"], t["profile_key"], task_id,
+                                    "done" if done else "stuck")
     await audit.record(conn, action="tracker.confirm", outcome="done" if done else "not_done",
                        actor_user_id=principal.user_id, device_id=principal.device_id,
                        integration_id=t["integration_id"], profile_key=t["profile_key"], target=str(task_id),
@@ -399,8 +513,10 @@ async def ask_status(conn, registry, principal, task_id: UUID) -> dict:
     if err := agent_tools.gate_error(state, name):
         raise BoardError(409, err)
     terms = await agent_tools.load_personal_terms(conn, principal.user_id)  # TermsUnreadable: nothing sent
-    if codes := (policy.hard_rule_violations(f"{title}\n{message}", []) or
-                 policy.hard_rule_violations(f"{title}\n{message}", terms)):
+    kind = registry.runtime_kind(iid)  # a webhook agent also gets the outside_hosted rule (spec 17.0a)
+    lead = await agent_tools.outside_terms(conn, registry, iid)  # Release 3.4: lead names (spec 18.0)
+    if codes := (policy.agent_rule_violations(kind, f"{title}\n{message}", [], lead) or
+                 policy.agent_rule_violations(kind, f"{title}\n{message}", terms, lead)):
         await audit.record(conn, action="orchestrator.blocked", outcome="blocked", actor_user_id=principal.user_id,
                            device_id=principal.device_id, integration_id=iid, profile_key=pkey, target=str(task_id),
                            detail={"codes": codes, "via": "board"})

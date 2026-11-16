@@ -35,7 +35,7 @@ async def _rows(app, sql, *args):
 
 
 async def _other_user(app):
-    return (await _rows(app, "insert into users (display_name) values ('Other') returning id"))[0]["id"]
+    return (await _rows(app, "insert into users (display_name, role) values ('Other', 'owner') returning id"))[0]["id"]
 
 
 @pytest.fixture

@@ -60,6 +60,7 @@ from .claude_code import (BRIDGE, MAX_STEPS, Image, bridge_server, render_prompt
                           stop_tools_server)
 from .config import SECRETS_DIR, get_settings
 from . import instance
+from .orch_runs import TextOut
 
 log = logging.getLogger("uacc.codex_engine")
 HOMES_DIR = SECRETS_DIR / "codex"  # <HOMES_DIR>/<user id>/ is one user's CODEX_HOME
@@ -111,9 +112,12 @@ class CodexError(Exception):
     """kind: 'signed_out' | 'limit' | 'timeout' | 'stopped' | 'failed' | 'unavailable' (the orchestrator's tools are not allowed
     on this server: see tools_state); message is user-facing."""
 
-    def __init__(self, kind: str, message: str):
+    def __init__(self, kind: str, message: str, *, lockdown: bool = False):
         super().__init__(message)
         self.kind, self.message = kind, message
+        # Release 3.5 Task 5 fix 1: the event stream showed something outside the lock-down (it may already have run),
+        # so the orchestrator's backup model never answers in its place.
+        self.lockdown = lockdown
 
 
 def codex_bin() -> Path:
@@ -595,9 +599,11 @@ def _classify(message: str) -> CodexError:
 
 async def _run_cli(argv: list[str], env: dict, cwd: str, stdin: bytes, timeout_s: float,
                    cancel: asyncio.Event | None, stderr_sink: bytearray | None = None,
-                   allowed: frozenset = agent_tools.CHAT_TOOLS) -> tuple[list[dict], int, bytes]:
+                   allowed: frozenset = agent_tools.CHAT_TOOLS, on_message=None) -> tuple[list[dict], int, bytes]:
     """Run Codex and read its event stream line by line. The process group is killed when the call times out, is
-    stopped (cancel set) or cancelled, when an event breaks the lock-down, and after Codex exits (its bridge too)."""
+    stopped (cancel set) or cancelled, when an event breaks the lock-down, and after Codex exits (its bridge too).
+    on_message(text) (Release 3.6 Task 3, an orchestrator turn a viewer watches): each agent message's whole text as soon
+    as it completes (Codex sends no token deltas in --json)."""
     proc = await asyncio.create_subprocess_exec(
         *argv, cwd=cwd, env=env, stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE, start_new_session=True, limit=LINE_LIMIT)
@@ -627,8 +633,13 @@ async def _run_cli(argv: list[str], env: dict, cwd: str, stdin: bytes, timeout_s
                 continue
             if why := forbidden(event, allowed):
                 log.error("%s %s in the event stream; process killed", LOCKDOWN_LOG, why)
-                raise CodexError("failed", "ChatGPT tried to use a tool it is not allowed. The reply was stopped.")
+                raise CodexError("failed", "ChatGPT tried to use a tool it is not allowed. The reply was stopped.",
+                                 lockdown=True)
             events.append(event)
+            item = event.get("item")
+            if on_message is not None and event.get("type") == "item.completed" and isinstance(item, dict) \
+                    and item.get("type") == "agent_message" and isinstance(item.get("text"), str):
+                on_message(item["text"])
         await proc.wait()
 
     stderr_task = asyncio.create_task(drain_stderr())
@@ -746,9 +757,11 @@ async def run(model: str, system_prompt: str, history: list[dict], prompt: str, 
                 paths.append(str(Path(workdir) / f"image-{n}.{IMAGE_EXT[image.mime]}"))
                 _write_private_bytes(Path(paths[-1]), image.data)
             write_config(path, model=model, workdir=workdir, sock_path=sock, toolset=toolset)
+            text_out = TextOut(ctx)
             events, returncode, stderr = await _run_cli(build_argv(model, workdir, paths), _env(path, workdir),
                                                         workdir, render_prompt(history, prompt).encode(), timeout_s,
-                                                        cancel, allowed=allowed)
+                                                        cancel, allowed=allowed,
+                                                        **({"on_message": text_out.message} if text_out.live else {}))
         finally:
             try:
                 if server is not None:

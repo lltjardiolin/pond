@@ -17,7 +17,7 @@ from pydantic import BaseModel
 
 from .. import audit, memvault
 from ..auth import Principal
-from .deps import current_principal, owner
+from .deps import owner
 
 router = APIRouter(prefix="/api/v2/memory")
 
@@ -72,7 +72,7 @@ def schedule_post_check(pool, user_id, turn_id, answer: str | None, steps) -> as
 
 
 @router.get("/vault")
-async def vault_status(request: Request, principal: Principal = Depends(current_principal)):
+async def vault_status(request: Request, principal: Principal = Depends(owner)):
     async with request.app.state.pool.connection() as conn:
         st = await memvault.status(conn, principal.user_id)
         me = await (await conn.execute("select display_name from users where id = %s",
@@ -109,7 +109,7 @@ class NotFoundIn(BaseModel):
 
 
 @router.post("/not-found")
-async def not_found(body: NotFoundIn, request: Request, principal: Principal = Depends(current_principal)):
+async def not_found(body: NotFoundIn, request: Request, principal: Principal = Depends(owner)):
     async with request.app.state.pool.connection() as conn:
         turn = await (await conn.execute(
             "select id, answer, steps from orchestrator_turns where id = %s and user_id = %s",

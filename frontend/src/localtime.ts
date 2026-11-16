@@ -143,5 +143,7 @@ export function lineDiff(before: string, after: string): DiffLine[] {
  * them, not the owner, so the conversation shows the run instead of a bubble from the owner. */
 export const MORNING_HEAD = "This is the unattended 07:00 morning plan run";
 export const EVENING_HEAD = "This is the unattended 18:00 evening report run";
-export const automationOf = (question: string): "morning_plan" | "evening_report" | null =>
-  question.startsWith(MORNING_HEAD) ? "morning_plan" : question.startsWith(EVENING_HEAD) ? "evening_report" : null;
+export const WEEKLY_HEAD = "This is the unattended Friday 17:00 weekly review run";  // uacc.weekly.REVIEW_HEAD
+export const automationOf = (question: string): "morning_plan" | "evening_report" | "weekly_review" | null =>
+  question.startsWith(MORNING_HEAD) ? "morning_plan" : question.startsWith(EVENING_HEAD) ? "evening_report"
+    : question.startsWith(WEEKLY_HEAD) ? "weekly_review" : null;

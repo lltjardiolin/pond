@@ -1,6 +1,8 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { api, mainProfiles, type Integration, type Message, type SessionDetail, type SessionSummary } from "../api";
-import { Empty, ErrorNote, SourceTag, When } from "../components";
+import { Empty, ErrorNote, NotInVentures, SourceTag, When } from "../components";
+import { Icon } from "../icons";
+import { isDenied } from "../mine";
 import { contentText, tokens } from "../format";
 import Composer from "../Composer";
 
@@ -32,7 +34,16 @@ function MessageView({ m }: { m: Message }) {
   );
 }
 
-export default function Sessions({ integrations, scope, setScope, focus, clearFocus, askAbout }: {
+/** A failed read: a member's venture boundary (403) is the warn card, anything else the usual error note. */
+function ReadError({ error }: { error: unknown }) {
+  if (isDenied(error)) return <NotInVentures>That session belongs to an agent outside your ventures. Members only see their own
+    ventures; an owner can add one in Settings → People. The attempt is logged.</NotInVentures>;
+  return <ErrorNote error={error} />;
+}
+
+export default function Sessions({ integrations, scope, setScope, focus, clearFocus, askAbout, isOwner = true }: {
+  /** Release 3.4: a member reads sessions of their ventures' agents only, and never sends (no message box, no the orchestrator). */
+  isOwner?: boolean;
   integrations: Integration[]; scope: Scope | null; setScope: (s: Scope) => void;
   focus: string | null; clearFocus: () => void; askAbout: (s: { id: string; title: string }) => void;
 }) {
@@ -131,7 +142,7 @@ export default function Sessions({ integrations, scope, setScope, focus, clearFo
           </select>
           <button onClick={loadList} disabled={loading}>{loading ? "…" : "Refresh"}</button>
         </div>
-        <ErrorNote error={listError} />
+        <ReadError error={listError} />
         <ul className="session-list">
           {shown.map((s) => (
             <li key={s.id}>
@@ -157,15 +168,15 @@ export default function Sessions({ integrations, scope, setScope, focus, clearFo
             <header className="detail-head">
               <button className="link back" onClick={() => setSelected(null)}>← Sessions</button>
               <h2>{summary?.title || detail?.session.title || "Session"}</h2>
-              <button className="link" onClick={() => askAbout({ id: selected, title: summary?.title || detail?.session.title || "this conversation" })}>
-                ✦ Ask about this conversation</button>
+              {isOwner && <button className="link" onClick={() => askAbout({ id: selected, title: summary?.title || detail?.session.title || "this conversation" })}>
+                ✦ Ask about this conversation</button>}
               <p className="muted small">
                 <SourceTag source={summary?.source ?? detail?.session.source ?? null} /> · {summary?.model ?? ""}
                 {summary?.input_tokens ? <> · {tokens(summary.input_tokens)} used so far</> : null}
                 {" · "}<code>{detail?.session.live_tip_native_session_id ?? summary?.native_session_id}</code>
               </p>
             </header>
-            <ErrorNote error={detailError} />
+            <ReadError error={detailError} />
             {!detail && !detailError && <p className="muted">Loading live from the agent…</p>}
             {detail && (
               <div className="messages-scroll">
@@ -174,13 +185,14 @@ export default function Sessions({ integrations, scope, setScope, focus, clearFo
                 <p className="muted small center">Read live <When iso={detail.observed_at} />. History is not stored by the command center.</p>
               </div>
             )}
-            {openclawSend && !sendReason && (
+            {!isOwner && <p className="read-only-box small"><Icon name="lock" size={16} />Read only. Members can't message agents.</p>}
+            {isOwner && openclawSend && !sendReason && (
               <p className="muted small">Goes into this session only. The agent's reply shows here and is not posted to
                 Telegram or any other channel. No automatic retry.</p>
             )}
-            <Composer key={selected} sessionId={selected} enabled={!sendReason && navigator.onLine}
+            {isOwner && <Composer key={selected} sessionId={selected} enabled={!sendReason && navigator.onLine}
               disabledReason={sendReason || "You're offline."} heavyTokens={summary?.input_tokens ?? null}
-              onReplied={() => { open(selected, true); loadList(); }} />
+              onReplied={() => { open(selected, true); loadList(); }} />}
           </>
         )}
       </div>

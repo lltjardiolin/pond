@@ -12,7 +12,7 @@ import pytest
 import respx
 from fastapi import HTTPException
 
-from uacc import agent_tools, board, catchup, daily_runs, policy, vault, worker
+from uacc import agent_tools, board, catchup, daily_runs, policy, scope, vault, worker
 from uacc.api import proposal_routes
 from uacc.auth import Principal
 from uacc.orchestrator import Evidence
@@ -110,7 +110,7 @@ async def _plan(app, ctx, texts: list[str]):
 
 async def _board_agent(app, user_id) -> dict:
     async with app.state.pool.connection() as conn:
-        out = await board.build(conn, app.state.registry, user_id, datetime.now(UTC))
+        out = await board.build(conn, app.state.registry, scope.owner_viewer(user_id), datetime.now(UTC))
     assert [a["name"] for a in out["agents"]] == ["Wren"]
     return out["agents"][0]
 
@@ -417,7 +417,7 @@ def test_evening_prompt_has_the_reports_done_rule():
 async def _other_owner(app):
     async with app.state.pool.connection() as conn:
         user = (await (await conn.execute(
-            "insert into users (display_name) values ('Other') returning id")).fetchone())["id"]
+            "insert into users (display_name, role) values ('Other', 'owner') returning id")).fetchone())["id"]
         device = (await (await conn.execute(
             "insert into devices (user_id, label, credential_id, public_key) values (%s, 'X', %s, %s) returning id",
             (user, pysecrets.token_bytes(16), b"pk"))).fetchone())["id"]
@@ -463,7 +463,7 @@ async def test_confirm_and_ask_refuse_foreign_and_non_orchestrator_tasks(app, cl
     # CSRF: no custom header, refused
     assert (await client.post(f"/api/v2/tasks/{task}/confirm", json={"done": True})).status_code == 403
     # a read-only person cannot confirm
-    await _exec(app, "update users set role = 'read_only' where id = %s", signed_in["user_id"])
+    await _exec(app, "update users set role = 'member' where id = %s", signed_in["user_id"])
     try:
         assert (await client.post(f"/api/v2/tasks/{task}/confirm", headers=H, json={"done": True})).status_code == 403
     finally:
@@ -590,7 +590,7 @@ async def test_i1_a_finished_run_never_overwrites_owners_confirm(app, client, si
         router.post(RUNS).respond(202, json={"run_id": run, "status": "started"})
         router.get(f"{RUNS}/{run}").respond(json={"run_id": run, "status": "completed", "output": "Done."})
         await worker.handle_send(app.state.pool, app.state.registry, app.state.hermes, job)
-        # Owner saw the brief himself and confirms while the run is still open
+        # Owner saw the brief themselves and confirms while the run is still open
         r = await client.post(f"/api/v2/tasks/{task}/confirm", headers=H, json={"done": True})
         assert r.status_code == 200, r.text
         poll = await _row(app, "select * from jobs where kind = 'poll_run' and payload->>'command_id' = %s",
@@ -694,7 +694,7 @@ async def test_i4_m1_m2_not_done_then_asked_and_answered(app, client, ctx, onlin
     assert (await client.post(f"/api/v2/tasks/{task}/confirm", headers=H, json={"done": False})).status_code == 200
     a = await _board_agent(app, ctx.user_id)
     s = next(x for x in a["stuck"] if x["task_id"] == str(task))
-    assert s["label"] == "OWNER-CONFIRMED"  # M1: Owner's Not done is his word, as in catch me up
+    assert s["label"] == "OWNER-CONFIRMED"  # M1: Owner's Not done is their word, as in catch me up
     async with app.state.pool.connection() as conn:
         cu = await catchup.build(conn, ctx.user_id, datetime.now(UTC), app.state.registry)
     assert {x.get("label") for x in cu["changed"] if x["id"] == str(task)} <= {"OWNER-CONFIRMED"}
@@ -715,3 +715,67 @@ async def test_i4_m1_m2_not_done_then_asked_and_answered(app, client, ctx, onlin
     assert out.get("ok") is True, out  # The orchestrator can record the agent's new answer
     a = await _board_agent(app, ctx.user_id)
     assert a["last_update"]["status_check"] is True and a["last_update"]["task_id"] == nudge  # M8
+
+
+# --- Release 3.3 Task 1: the planner in config without the gates (Review Focus 4) ------------------------------------------
+
+PLANNER_ID, PLANNER_URL = "hermes-planner-board", "https://planner-box.corp-tailnet.example:8642"
+
+
+@pytest.fixture
+async def planner(app, online, monkeypatch):
+    """Remy as a fourth main agent with send_verified false, next to Wren; removed again afterwards."""
+    from uacc.registry import Registry, sync_config
+    base = app.state.registry.integration(IID)
+    secret = next(p["secret_ref"] for p in base["profiles"] if p["key"] == PKEY)
+    entry = {"id": PLANNER_ID, "runtime_kind": "hermes", "display_name": "Remy", "host": "planner-box", "operator": "Remy",
+             "base_url": PLANNER_URL, "pinned_version": "0.23.0", "use_profile_prefix": False, "send_verified": False,
+             "main_profile": "default",
+             "profiles": [{"key": "default", "display_name": "Remy", "role": None, "secret_ref": secret}]}
+    await sync_config(app.state.pool, [entry])
+    monkeypatch.setattr(app.state, "registry", Registry([base, entry]))
+    yield entry
+    async with app.state.pool.connection() as conn, conn.transaction():
+        await conn.execute("delete from proposals where integration_id = %s", (PLANNER_ID,))
+        await conn.execute("delete from profiles where integration_id = %s", (PLANNER_ID,))
+        await conn.execute("delete from integrations where id = %s", (PLANNER_ID,))
+
+
+async def test_board_planner_unverified(app, client, signed_in, planner, ctx, monkeypatch):
+    import asyncio
+    from uacc import registry
+
+    async def tailnet(host, port, *a, **kw):
+        return [(2, 1, 6, "", ("100.101.102.103", port))]
+    monkeypatch.setattr(asyncio.get_running_loop(), "getaddrinfo", tailnet)
+    with respx.mock(assert_all_called=True) as router:
+        router.get(f"{PLANNER_URL}/health").respond(json={"status": "ok", "platform": "hermes-agent", "version": "0.23.0"})
+        router.get(f"{PLANNER_URL}/v1/capabilities").respond(json={"features": {}, "endpoints": {}})
+        assert (await registry.probe(app.state.pool, app.state.registry, app.state.hermes, PLANNER_ID))["connectivity"] \
+            == "online"
+    async with app.state.pool.connection() as conn:
+        out = await board.build(conn, app.state.registry, scope.owner_viewer(signed_in["user_id"]), datetime.now(UTC))
+    assert [a["name"] for a in out["agents"]] == ["Remy", "Wren"]
+    card = out["agents"][0]
+    assert card["online"]["state"] == "online"  # Online can be green
+    assert card["can_send"]["ok"] is False and card["can_send"]["reason"] == "Sending not enabled in config"
+
+    # the orchestrator's message_agent is refused before any card is made
+    ctx.registry = app.state.registry
+    refused = await agent_tools.call_tool(ctx, "message_agent", {"agent": "Remy", "title": "Draft the plan",
+                                                                 "message": "Draft next week's plan"})
+    assert "error" in refused and "not enabled" in refused["error"], refused
+    # a message_agent card for the planner (as one made before the gate closed) cannot be approved
+    nonce = pysecrets.token_urlsafe(24)
+    async with app.state.pool.connection() as conn:
+        card_id = (await (await conn.execute(
+            """insert into proposals (user_id, turn_id, integration_id, profile_key, title, instructions, rationale,
+                   nonce_hash, nonce_ciphertext, status, expires_at, effect, thread_id)
+               values (%s, %s, %s, 'default', 'Draft the plan', 'Draft next week''s plan', '', %s, %s, 'proposed',
+                       now() + interval '1 hour', 'internal', %s) returning id""",
+            (signed_in["user_id"], ctx.turn_id, PLANNER_ID, proposal_routes.nonce_hash(nonce), vault.encrypt(nonce),
+             ctx.thread_id))).fetchone())["id"]
+    r = await client.post(f"/api/v2/proposals/{card_id}/approve", headers=H, json={"nonce": nonce})
+    assert r.status_code == 409, r.text
+    assert "not enabled" in r.text
+    assert not await _row(app, "select 1 from tasks where proposal_id = %s", card_id)

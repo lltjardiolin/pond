@@ -12,8 +12,9 @@ def test_example_file_loads():
     inst = instance.load(EXAMPLE)
     assert inst.owner_name == "Sam" and inst.utc_offset_minutes == 0 and inst.bridge_name == "pond"
     assert [c["slug"] for c in inst.channels] == ["research", "ops", "sales", "general"]
-    reg = Registry(load_config(EXAMPLE))
-    assert set(reg.main_agents()) == {"agent a", "agent c", "agent d"}
+    reg = Registry(load_config(EXAMPLE, tailnet_suffix="", webhook_hosts=["hooks.example.com"]))
+    assert set(reg.main_agents()) == {"agent a", "agent c", "agent d", "agent e", "agent f"}
+    assert reg.planner() == ("hermes-planner", "default")
 
 
 def test_missing_file_and_bad_values_give_defaults(tmp_path):

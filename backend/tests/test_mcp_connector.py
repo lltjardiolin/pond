@@ -430,7 +430,7 @@ async def test_long_document_is_outline_first(mcp_app, public, owner, conn_claud
 async def test_another_persons_document_is_not_found(mcp_app, public, conn_claude):
     async with mcp_app.state.pool.connection() as conn:
         other = (await (await conn.execute(
-            "insert into users (display_name) values ('Other') returning id")).fetchone())["id"]
+            "insert into users (display_name, role) values ('Other', 'owner') returning id")).fetchone())["id"]
         doc = await documents.create(conn, other, title="Theirs", body="x", source="app", untrusted=False)
     assert "not found" in _err(await _call(public, conn_claude["token"], "fetch", {"id": f"D:{doc['id']}"}))
     assert "not found" in _err(await _call(public, conn_claude["token"], "update_document",
@@ -941,7 +941,7 @@ async def test_ask_orchestrator_job_uses_the_current_role(mcp_app, public, owner
     monkeypatch.setattr(connector, "_load_principal", spy)
     _ok(await _call(public, conn_claude["token"], "ask_orchestrator", {"question": "Role?"}))
     assert seen and seen[0].role == "owner"
-    await _exec(mcp_app, "update users set role = 'read_only' where id = %s", owner["user_id"])
+    await _exec(mcp_app, "update users set role = 'member' where id = %s", owner["user_id"])
     try:
         link = connector.Link(conn_claude["connection_id"], owner["user_id"], "claude", owner["device_id"], None)
         assert await real(mcp_app, link) is None
@@ -1430,7 +1430,7 @@ async def test_search_merges_vault_hits_with_the_tools_fields(mcp_app, public, v
     assert "not found" in _err(await _call(public, conn_claude["token"], "fetch", {"id": poison["id"]}))
     out = _ok(await _call(public, conn_claude["token"], "search", {"query": "quagga"}))
     assert poison["id"] not in {r["id"] for r in out["results"]}
-    other = (await _exec(mcp_app, "insert into users (display_name, vault_enabled) values ('Other', true) "
+    other = (await _exec(mcp_app, "insert into users (display_name, vault_enabled, role) values ('Other', true, 'owner') "
                                   "returning id"))[0]["id"]
     async with mcp_app.state.pool.connection() as conn:
         theirs = await documents.create(conn, other, title="Quagga theirs", body="quagga", source="app",

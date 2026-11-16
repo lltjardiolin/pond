@@ -6,6 +6,8 @@
 // one per session, and never left behind for the next person either.
 const PREFIXES = ["uacc-loki-held:", "uacc-loki-restore:", "uacc-chat-voice-restore:", "uacc-loki-last-visible:", "uacc-pending-",
   "uacc-last-thread"];  // The orchestrator's last open conversation (keyed per person; also the older unkeyed name)
+// Not in PREFIXES, so it survives sign-out: "uacc-lead-no:<person>" (Release 3.4), the Mail threads that person answered
+// "Not a lead" on. Opaque thread keys only, and keyed by the person's id, so the next person never sees it.
 let person: string | null = null;
 
 /** Set from /auth/status (user_id); null when signed out. */

@@ -152,7 +152,7 @@ async def test_ask_sends_fixed_request_and_thread_shows_reply(app, client, signe
 async def test_read_only_user_refused(app, client, signed_in, claude):
     await _connect(client)
     async with app.state.pool.connection() as conn:
-        await conn.execute("update users set role = 'read_only' where id = %s", (signed_in["user_id"],))
+        await conn.execute("update users set role = 'member' where id = %s", (signed_in["user_id"],))
     try:
         r = await _ask(client, "Send the quote")
         assert r.status_code == 403

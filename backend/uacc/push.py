@@ -63,8 +63,9 @@ MAX_FAILURES = 5
 MUTE_MAX_MINUTES = 24 * 60
 
 # Every notification kind can be pushed; each can be turned off per person. Order breaks ties in the summary.
-PUSH_KINDS = ("agent_reply", "card", "mail_vip", "reminder", "morning_plan", "evening_report", "review_required",
-              "completion_reported", "failure", "send_uncertain", "connectivity_lost", "security")
+PUSH_KINDS = ("agent_reply", "card", "mail_vip", "reminder", "morning_plan", "evening_report", "weekly_review",
+              "board_change", "review_required", "completion_reported", "failure", "send_uncertain", "connectivity_lost",
+              "security")
 _LABELS = {
     "agent_reply": ("agent reply", "agent replies"),
     "card": ("card", "cards"),
@@ -72,6 +73,8 @@ _LABELS = {
     "reminder": ("reminder", "reminders"),
     "morning_plan": ("morning plan", "morning plans"),
     "evening_report": ("evening report", "evening reports"),
+    "weekly_review": ("weekly review", "weekly reviews"),
+    "board_change": ("board update", "board updates"),  # Release 3.4: a member's agents
     "review_required": ("task to review", "tasks to review"),
     "completion_reported": ("finished task", "finished tasks"),
     "failure": ("failure", "failures"),
@@ -81,7 +84,8 @@ _LABELS = {
 }
 # Tapping the notification opens this screen (hash routes of the app). Mixed kinds open the Inbox.
 _LINKS = {"agent_reply": "/#orchestrator", "card": "/#orchestrator", "reminder": "/#orchestrator",
-          "morning_plan": "/#orchestrator", "evening_report": "/#orchestrator", "mail_vip": "/#mail"}
+          "morning_plan": "/#orchestrator", "evening_report": "/#orchestrator", "mail_vip": "/#mail",
+          "weekly_review": "/#week", "board_change": "/#agents"}
 DEFAULT_LINK = "/#inbox"
 DEFAULT_QUIET = (time(21, 0), time(6, 30))
 _B64U = re.compile(r"^[A-Za-z0-9_-]+={0,2}$")

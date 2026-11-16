@@ -103,7 +103,7 @@ async def _other_person(app, client):
     token = pysecrets.token_urlsafe(32)
     async with app.state.pool.connection() as conn:
         user = (await (await conn.execute(
-            "insert into users (display_name) values ('Other') returning id")).fetchone())["id"]
+            "insert into users (display_name, role) values ('Other', 'owner') returning id")).fetchone())["id"]
         device = (await (await conn.execute(
             "insert into devices (user_id, label, credential_id, public_key) values (%s, 'T', %s, %s) returning id",
             (user, pysecrets.token_bytes(16), b"pk"))).fetchone())["id"]
@@ -874,7 +874,7 @@ async def test_forged_from_me_does_not_silence_a_vip(app, signed_in, email_on, i
 
 async def test_replayed_sent_message_id_does_not_confirm_or_merge(app, client, signed_in, email_on, imap, imap_state):
     """M8b: Mallory (Cc'd on Alice's question) sends From: owner@ with In-Reply-To Alice's id and the Message-ID of
-    Owner's week-old mail to her, with a fresh Date. Not the same message as the Sent copy -> not "from me", and
+    Owner's week-old mail to them, with a fresh Date. Not the same message as the Sent copy -> not "from me", and
     Alice's thread is not merged with the old Owner-Mallory thread."""
     now = datetime.now(UTC)
     old = msg(ME, "mallory@client.example", "Lunch", when=now - timedelta(days=7))

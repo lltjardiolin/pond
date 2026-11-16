@@ -18,7 +18,7 @@ async def test_state_changes_need_custom_header_and_same_origin(client):
     r = await client.post("/api/v2/auth/logout", headers={"x-uacc-request": "1", "origin": "https://evil.example"})
     assert r.status_code == 403
     r = await client.post("/api/v2/auth/logout", headers={"x-uacc-request": "1", "origin": "http://localhost:9140"})
-    assert r.status_code == 200
+    assert r.status_code == 401  # past the origin check; since Release 3.4 logout is a signed-in route
 
 
 async def test_first_passkey_needs_bootstrap_token(client):

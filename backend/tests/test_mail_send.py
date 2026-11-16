@@ -9,6 +9,7 @@ import email.policy
 import hashlib
 import json
 import textwrap
+import uuid
 from datetime import UTC, datetime, timedelta
 
 import pytest
@@ -269,7 +270,7 @@ async def test_search_and_read_email_taint_and_wrap(app, setup):
 async def test_foreign_thread_and_draft_are_not_found(app, setup):
     s = setup
     key = await _inbound(app, s["account"])
-    other = (await _rows(app, "insert into users (display_name) values ('Other') returning id"))[0]["id"]
+    other = (await _rows(app, "insert into users (display_name, role) values ('Other', 'owner') returning id"))[0]["id"]
     foreign = _ctx(app, {**s, "user_id": other})
     assert "error" in await agent_tools.call_tool(foreign, "read_email", {"thread_id": f"E:{key}"})
     assert "error" in await agent_tools.call_tool(foreign, "draft_reply", {"thread_id": f"E:{key}", "body": "x"})
@@ -294,7 +295,7 @@ async def test_reply_threading_headers_and_thread_closed(app, client, setup):
     assert ctx.tainted_by == ["email"]  # the reply was built from mail fields
     all_ = await agent_tools.call_tool(ctx, "draft_reply", {"thread_id": f"E:{key}", "body": "Yes.",
                                                             "reply_all": True})
-    assert all_["to"] == ["alice@client.example"] and all_["cc"] == ["carl@client.example"]  # never Owner himself
+    assert all_["to"] == ["alice@client.example"] and all_["cc"] == ["carl@client.example"]  # never Owner themselves
     out = await agent_tools.call_tool(ctx, "send_email", {"draft_id": d["draft_id"]})
     pl = (await _card(app, out["card_id"]))["payload"]
     assert pl["in_reply_to"] == "<q1@client.example>" and pl["references"] == ["<r0@client.example>", "<q1@client.example>"]
@@ -1082,7 +1083,7 @@ async def test_forward_rule_covers_all_kept_mail_not_just_the_fetch_window(app, 
 
 async def test_r2_an_old_date_header_does_not_cancel_owners_own_text(app, setup):
     """Re-review R-2: Sent and received are ordered by when they were stored. A received mail with an old Date that
-    arrived after Owner's mail still counts Owner's quoted text as his own; one stored before it does not."""
+    arrived after Owner's mail still counts Owner's quoted text as their own; one stored before it does not."""
     s = setup
     await _sent(app, s["account"], MSG290)
     await _inbound(app, s["account"], when=datetime.now(UTC) - timedelta(days=10),
@@ -1145,3 +1146,13 @@ async def test_duplicate_recipients_in_tool_input_are_kept_once(app, setup):
     with pytest.raises(ValueError, match="checked form"):
         mail.check_send({"account_id": s["account"]["id"], "to": ["a@x.example"], "cc": ["a@x.example"], "subject": "S",
                          "body": "B"})
+
+
+async def test_draft_made_in_an_apollo_turn_carries_the_apollo_mark(app, setup):
+    """Final review M-1: a draft Orchestrator writes while Apollo results are shown keeps the turn's marks."""
+    ctx = _ctx(app, setup, tainted=["apollo", "email"])
+    d = await agent_tools.call_tool(ctx, "draft_email", {"account": ME, "to": ["bob@client.example"], "subject": "Hi",
+                                                         "body": "Hello Bob,\n\nShort note.\n\nOwner"})
+    assert d.get("draft") is True, d
+    (row,) = await _rows(app, "select tainted_by from mail_drafts where id = %s", uuid.UUID(d["draft_id"].removeprefix("MD:")))
+    assert agent_tools.outside_origins(row["tainted_by"]) == ["apollo", "email"]

@@ -1,13 +1,16 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { api, isUuid, setUnauthorizedHandler, type AuthStatus, type Integration } from "./api";
 import { setConnectorUrl } from "./connectorText";
 import { setLocalZone } from "./localtime";
 import { setVoiceLang } from "./voice";
 import { setOrchestrator } from "./orchestrator.ts";
+import { createVersionCheck, ownBuild, updateLabel } from "./appVersion";
+import type { CurrentRun } from "./orchStream";
 import { ConfirmDialog } from "./ConfirmDialog";
 import { hasUnsaved, setLeaveGuard } from "./leaveGuard";
 import { localTime } from "./localtime";
 import { clearPersonal, setPerson } from "./personal";
+import { sectionAllowed, tabAllowed } from "./peopleText";
 import Agents, { type BoardFocus } from "./screens/Agents";
 import MissionControl from "./screens/MissionControl";
 import Sessions, { type Scope } from "./screens/Sessions";
@@ -20,13 +23,18 @@ import Documents from "./screens/Documents";
 import Tasks from "./screens/Tasks";
 import Decisions, { type DecisionLink } from "./screens/Decisions";
 import Mail from "./screens/Mail";
+import Leads, { type LeadsFocus } from "./screens/Leads";
+import Ideas from "./screens/Ideas";
+import Week from "./screens/Week";
 import SignIn from "./screens/SignIn";
 import { orchName } from "./orchestrator.ts";
 
-type Tab = "mission" | "agents" | "sessions" | "orchestrator" | "documents" | "chat" | "decisions" | "mail" | "tasks" | "inbox" | "settings";
-/** `wideOnly`: the phone tab bar is full, so that screen is reached from More (Settings) there. */
-const TABS: { id: Tab; label: string; short?: string; icon: string; wideOnly?: boolean }[] = [
+type Tab = "mission" | "week" | "agents" | "sessions" | "orchestrator" | "documents" | "chat" | "decisions" | "mail" | "leads" | "ideas" | "tasks" | "inbox" | "settings";
+/** `wideOnly`: the phone tab bar is full, so that screen is reached from More (Settings) there. `sub`: no nav item of its
+ * own (Ideas is a Documents sub-tab on the desktop and a More row on a phone); the named item shows as current. */
+const TABS: { id: Tab; label: string; short?: string; icon: string; wideOnly?: boolean; sub?: Tab }[] = [
   { id: "mission", label: "Overview", short: "Home", icon: "◎" },
+  { id: "week", label: "Week", icon: "▦", wideOnly: true },
   { id: "agents", label: "Agents", icon: "◇" },
   { id: "sessions", label: "Sessions", short: "Sessions", icon: "☰" },
   { id: "orchestrator", get label() { return orchName(); }, get short() { return orchName(); }, icon: "✦" },
@@ -34,6 +42,8 @@ const TABS: { id: Tab; label: string; short?: string; icon: string; wideOnly?: b
   { id: "chat", label: "Chat", icon: "❝", wideOnly: true },
   { id: "decisions", label: "Decisions", icon: "☑", wideOnly: true },
   { id: "mail", label: "Mail", icon: "@", wideOnly: true },
+  { id: "leads", label: "Leads", icon: "☺", wideOnly: true },
+  { id: "ideas", label: "Ideas", icon: "✦", wideOnly: true, sub: "documents" },
   { id: "tasks", label: "Tasks", icon: "✓" },
   { id: "inbox", label: "Inbox", icon: "✉" },
   { id: "settings", label: "Settings", short: "More", icon: "⚙" },
@@ -56,7 +66,7 @@ const readHash = (): { tab: Tab; params: URLSearchParams } => {
   const h = (name === "ask" ? "orchestrator" : name) as Tab;
   return { tab: TABS.some((t) => t.id === h) ? h : "mission", params: new URLSearchParams(q < 0 ? "" : raw.slice(q + 1)) };
 };
-const SECTIONS: SettingsSection[] = ["account", "devices", "private", "connections", "chat", "notifications", "email", "automations", "memory"];
+const SECTIONS: SettingsSection[] = ["account", "people", "devices", "private", "connections", "chat", "notifications", "email", "automations", "ventures", "memory", "orch-feedback"];
 /** Mail thread keys are 32 hex characters (opaque, from the server). */
 const isThreadKey = (s: string | null | undefined): s is string => typeof s === "string" && /^[0-9a-f]{32}$/.test(s);
 // The consent page Claude or ChatGPT's waiting page points to: /connect?req=<id>.
@@ -65,7 +75,7 @@ const CONNECT_REQ = location.pathname === "/connect"
 
 export default function App() {
   const [auth, setAuth] = useState<AuthStatus | null>(null);
-  const [tab, setTab] = useState<Tab>(() => readHash().tab);
+  const [rawTab, setTab] = useState<Tab>(() => readHash().tab);
   const [integrations, setIntegrations] = useState<Integration[]>([]);
   const [observedAt, setObservedAt] = useState<Date | null>(null);
   const [online, setOnline] = useState(navigator.onLine);
@@ -76,16 +86,24 @@ export default function App() {
   const [unread, setUnread] = useState(0);
   // Open cards waiting for the owner (the Decisions badge; on a phone also on More).
   const [decisions, setDecisions] = useState(0);
+  // A Weekly plan card is waiting (release 3.3: "Card waiting" on Week under More).
+  const [weekWaiting, setWeekWaiting] = useState(false);
   const [invite, setInvite] = useState<string | null>(INVITE);
   const [openDoc, setOpenDoc] = useState<string | null>(null);
   const [openChat, setOpenChat] = useState<string | null>(null);
   const [openMail, setOpenMail] = useState<string | null>(null);
+  // Release 3.4: a link into Leads (the stale filter from Catch me up, one lead from Mail) and the stale count (More).
+  const [leadsFocus, setLeadsFocus] = useState<LeadsFocus | null>(null);
+  const [staleLeads, setStaleLeads] = useState(0);
   const [orchLink, setOrchLink] = useState<OrchLink | null>(null);
   const [boardFocus, setBoardFocus] = useState<BoardFocus | null>(null);
   const [section, setSection] = useState<SettingsSection>("account");
   // A tab switch or a hash navigation waiting on "discard your changes?".
-  const [leaving, setLeaving] = useState<{ tab?: Tab; hash?: string } | null>(null);
+  // Release 3.6.2: `reload` is the update bar's Update (iOS home-screen apps never fire beforeunload, so it asks here).
+  const [leaving, setLeaving] = useState<{ tab?: Tab; hash?: string; reload?: boolean } | null>(null);
 
+  // Release 3.4: whether the signed-in person is an owner, for the polls that only owners may make (Decisions).
+  const owner = useRef(false);
   const refreshAuth = useCallback(async () => {
     try {
       const a = await api.get<AuthStatus>("/api/v2/auth/status");
@@ -95,6 +113,7 @@ export default function App() {
         setLocalZone(a.instance.utc_offset_minutes); setConnectorUrl(a.instance.connector_url); setVoiceLang(a.instance.voice_lang);
         setOrchestrator(a.instance.orchestrator_name, a.instance.orchestrator_tag);
       }
+      owner.current = a.authenticated && a.role === "owner";
       setAuth(a);
     }
     catch { setAuth((a) => a ?? { authenticated: false, has_owner: true, device_id: null }); }
@@ -104,7 +123,9 @@ export default function App() {
     try {
       setIntegrations((await api.get<{ data: Integration[] }>("/api/v2/integrations")).data);
       setUnread((await api.get<{ unread: number }>("/api/v2/notifications")).unread);
-      api.get<{ count: number }>("/api/v2/decisions/count").then((r) => setDecisions(r.count)).catch(() => { /* keeps the last count */ });
+      if (owner.current) api.get<{ count: number }>("/api/v2/decisions/count").then((r) => setDecisions(r.count)).catch(() => { /* keeps the last count */ });
+      api.get<{ weeks: { card: { status: string } | null }[] }>("/api/v2/weeks")
+        .then((r) => setWeekWaiting(r.weeks.some((w) => w.card?.status === "proposed"))).catch(() => { /* keeps the last state */ });
       setObservedAt(new Date());
     } catch { /* 401 is handled globally; offline keeps last data with a banner */ }
   }, []);
@@ -131,6 +152,10 @@ export default function App() {
       if (t === "documents" && p("doc")) setOpenDoc(p("doc")!);
       if (t === "chat" && p("c")) setOpenChat(p("c")!);
       if (t === "mail" && isThreadKey(params.get("thread"))) setOpenMail(params.get("thread"));
+      if (t === "leads" && (params.get("stale") || p("lead"))) {
+        setLeadsFocus({ stale: /^\d{1,3}$/.test(params.get("stale") ?? "") || undefined, fromCatchup: params.get("from") === "catchup" || undefined,
+          lead: p("lead"), n: Date.now() });
+      }
       if (t === "orchestrator" && (p("thread") || p("card") || p("task") || p("memory") || params.get("panel") === "reminders")) {
         setOrchLink({ thread: p("thread"), card: p("card"), task: p("task"), memory: p("memory"),
           reminders: params.get("panel") === "reminders" || undefined, n: Date.now() });
@@ -154,20 +179,73 @@ export default function App() {
     return () => { removeEventListener("hashchange", onHash); removeEventListener("online", net); removeEventListener("offline", net); };
   }, [refreshAuth]);
 
+  // Who is signed in on this tab: the polls and counts below start over when it changes.
+  const person = auth?.authenticated ? (auth.user_id ?? "signed-in") : null;
   useEffect(() => {
-    if (!auth?.authenticated) return;
+    if (!person) return;
     loadIntegrations();
     const t = setInterval(loadIntegrations, 30000);
     return () => clearInterval(t);
-  }, [auth?.authenticated, loadIntegrations]);
+  }, [person, loadIntegrations]);
+
+  // The counts belong to the person signed in: a sign-out or another person signing in on this tab starts them
+  // from zero, so a shared browser never shows the next person this one's counts (Decisions, stale leads).
+  useEffect(() => {
+    setDecisions(0); setStaleLeads(0); setWeekWaiting(false); setUnread(0);
+  }, [person]);
+  // A tab this person does not get (a member on #orchestrator, the webhook agent on #leads): Overview, and the address says so.
+  useEffect(() => {
+    if (auth?.authenticated && !tabAllowed(rawTab, auth)) {
+      history.replaceState(null, "", `${location.pathname}${location.search}#mission`);
+      setTab("mission");
+    }
+  }, [auth, rawTab]);
+
+  // Release 3.6.2: "A new version of Pond is ready." iOS keeps a home-screen app's old page alive after a deploy, so
+  // coming back to the front (visibilitychange → visible, focus; at most once a minute) asks which build the server
+  // serves. Update reloads; nothing reloads by itself (the owner may be typing), and there is no dismiss: the next visit asks.
+  const [updateReady, setUpdateReady] = useState(false);
+  const [orchLive, setOrchLive] = useState(false);
+  useEffect(() => {
+    if (!person) return;
+    const check = createVersionCheck({ own: ownBuild(), now: () => Date.now(),
+      fetchBuild: () => api.get<unknown>("/api/v2/version") });
+    let gone = false;
+    const run = async () => {
+      const ready = await check();
+      if (ready === null || gone) return;  // not asked (throttled), or no answer: the bar stays as it was
+      setUpdateReady(ready);
+      // An orchestrator run survives a reload (Release 3.6): the button says so. Only owners run the orchestrator (runs/current is theirs).
+      if (!ready || !owner.current) { setOrchLive(false); return; }
+      api.get<CurrentRun>("/api/v2/orchestrator/runs/current")
+        .then((c) => { if (!gone) setOrchLive(!!c.turn_id && !c.done); })
+        .catch(() => { /* keeps the last label */ });
+    };
+    const onVisible = () => { if (document.visibilityState === "visible") void run(); };
+    const onFocus = () => { void run(); };
+    document.addEventListener("visibilitychange", onVisible);
+    addEventListener("focus", onFocus);
+    return () => { gone = true; document.removeEventListener("visibilitychange", onVisible); removeEventListener("focus", onFocus); };
+  }, [person]);
+
+  // Owners: the "n no contact 5+" pill on More → Leads (the catch-me-up line is owners-only too).
+  const isOwnerRole = auth?.authenticated && auth.role === "owner";
+  useEffect(() => {
+    if (!isOwnerRole) return;
+    const get = () => api.get<{ leads: unknown[] }>("/api/v2/leads?stale_days=5").then((r) => setStaleLeads(r.leads.length)).catch(() => { /* keeps the last count */ });
+    get();
+    const t = setInterval(get, 60000);
+    return () => clearInterval(t);
+  }, [isOwnerRole, person]);
 
   const go = (t: Tab, force = false) => {
-    if (!force && t !== tab && hasUnsaved()) { setLeaving({ tab: t }); return; }
+    if (!force && t !== rawTab && hasUnsaved()) { setLeaving({ tab: t }); return; }
     location.hash = t; setTab(t);
   };
   const clearOpenDoc = useCallback(() => setOpenDoc(null), []);
   const clearOpenChat = useCallback(() => setOpenChat(null), []);
   const clearOpenMail = useCallback(() => setOpenMail(null), []);
+  const clearLeadsFocus = useCallback(() => setLeadsFocus(null), []);
   const openOrchFrom = (l: DecisionLink) => { setOrchLink({ ...l, n: Date.now() }); go("orchestrator"); };
   const clearBoardFocus = useCallback(() => setBoardFocus(null), []);
   const openSession = (id: string) => { setFocus(id); go("sessions"); };
@@ -179,21 +257,34 @@ export default function App() {
   if (!auth.authenticated) return <SignIn hasOwner={auth.has_owner} invite={invite}
     onSignedIn={() => { setInvite(null); refreshAuth(); }} />;
   if (CONNECT_REQ !== undefined) return <Connect reqId={CONNECT_REQ} />;
+  // Release 3.4: a member never gets an owner's tab (a link to one opens Overview), and an outside-hosted member no
+  // Sessions, Documents, Leads or Ideas. The server refuses them anyway; this keeps the app from offering them.
+  const tab = tabAllowed(rawTab, auth) ? rawTab : "mission";
+  const ownerView = auth.role === "owner";
+  const shownSection = sectionAllowed(section, auth) ? section : "account";
 
   return (
     <div className="shell">
       <nav className="nav" aria-label="Main">
         <div className="brand"><img className="brand-logo" src="/icons/icon-192.png" alt="Pond" width={72} height={72} /></div>
-        {TABS.map((t) => (
-          <button key={t.id} className={`nav-item${tab === t.id ? " active" : ""}${t.wideOnly ? " nav-wide-only" : ""}${t.id === "settings" && (tab === "documents" || tab === "chat" || tab === "decisions" || tab === "mail") ? " active-narrow" : ""}`} aria-current={tab === t.id}
+        {TABS.filter((t) => !t.sub && tabAllowed(t.id, auth)).map((t) => (
+          <button key={t.id} className={`nav-item${tab === t.id || TABS.find((x) => x.id === tab)?.sub === t.id ? " active" : ""}${t.wideOnly ? " nav-wide-only" : ""}${t.id === "settings" && (tab === "documents" || tab === "chat" || tab === "decisions" || tab === "mail" || tab === "leads" || tab === "ideas" || tab === "week") ? " active-narrow" : ""}`} aria-current={tab === t.id}
             onClick={() => go(t.id)}>
             <span className="nav-icon" aria-hidden>{t.icon}{t.id === "inbox" && unread > 0 && <b className="badge">{unread > 99 ? "99+" : unread}</b>}
-              {t.id === "decisions" && decisions > 0 && <b className="badge">{decisions > 99 ? "99+" : decisions}</b>}
-              {t.id === "settings" && decisions > 0 && <b className="badge more-badge" aria-label={`${decisions} decisions waiting`}>{decisions > 99 ? "99+" : decisions}</b>}</span><span className="nav-label">{t.label}</span><span className="nav-short">{t.short ?? t.label}</span>
+              {t.id === "decisions" && ownerView && decisions > 0 && <b className="badge">{decisions > 99 ? "99+" : decisions}</b>}
+              {t.id === "settings" && ownerView && decisions > 0 && <b className="badge more-badge" aria-label={`${decisions} decisions waiting`}>{decisions > 99 ? "99+" : decisions}</b>}</span><span className="nav-label">{t.label}</span><span className="nav-short">{t.short ?? t.label}</span>
           </button>
         ))}
       </nav>
       <main className="content">
+        {/* The status region is always mounted (empty until a new build is found): VoiceOver on iOS announces text put
+            into a live region, not a region that appears already holding it. */}
+        <div role="status" aria-live="polite" className="update-status">
+          {updateReady && (
+            <div className="update-bar"><span>A new version of Pond is ready.</span>
+              <button className="primary" onClick={() => { if (hasUnsaved()) setLeaving({ reload: true }); else location.reload(); }}>{updateLabel(orchLive)}</button></div>
+          )}
+        </div>
         {invite && (
           <div className="banner" role="status">You opened an invite link while signed in as {auth.display_name ?? "an owner"}.
             Invites are for the new person: open the link on their own phone or computer.{" "}
@@ -203,17 +294,23 @@ export default function App() {
           <div className="banner" role="status">Disconnected. Showing the last data from {observedAt ? localTime(observedAt) : "earlier"}.
             Changes are blocked until you're back online.</div>
         )}
-        {tab === "mission" && <MissionControl integrations={integrations} reload={loadIntegrations} openBoard={openBoard} />}
-        {tab === "agents" && <Agents integrations={integrations} reload={loadIntegrations} focus={boardFocus} clearFocus={clearBoardFocus}
+        {tab === "mission" && <MissionControl integrations={integrations} reload={loadIntegrations} openBoard={openBoard} isOwner={ownerView}
+          outsideHosted={!!auth.outside_hosted} />}
+        {tab === "week" && <Week isOwner={auth.role === "owner"} onWaiting={setWeekWaiting}
+          openCard={(id) => { setOrchLink({ card: id, n: Date.now() }); go("orchestrator"); }}
+          openThread={openThread} openDoc={(id) => { location.hash = `documents?doc=${id}`; }} />}
+        {tab === "agents" && <Agents integrations={integrations} reload={loadIntegrations} isOwner={ownerView} outsideHosted={!!auth.outside_hosted} focus={boardFocus} clearFocus={clearBoardFocus}
           openSession={openSession} openThread={openThread}
           openSessions={(p) => { setScope({ integrationId: p.integration_id, profileKey: p.profile_key }); go("sessions"); }} />}
-        {tab === "sessions" && <Sessions integrations={integrations} scope={scope} setScope={setScope}
+        {tab === "sessions" && <Sessions integrations={integrations} scope={scope} setScope={setScope} isOwner={ownerView}
           focus={focus} clearFocus={() => setFocus(null)}
           askAbout={(s) => { setAskFocus(s); go("orchestrator"); }} />}
         {tab === "decisions" && <Decisions integrations={integrations} onCount={setDecisions} openOrch={openOrchFrom}
           openSession={openSession} openBoard={openBoard} />}
         {tab === "mail" && <Mail openOrch={openOrchFrom} focusThread={openMail} clearFocus={clearOpenMail}
           openVips={() => { setSection("email"); go("settings"); }} openMore={() => go("settings")} />}
+        {tab === "leads" && <Leads isOwner={auth.role === "owner"} focus={leadsFocus} clearFocus={clearLeadsFocus}
+          openOrch={openOrchFrom} openMore={() => go("settings")} openCatchup={() => go("orchestrator")} />}
         {tab === "orchestrator" && <Orchestrator integrations={integrations} ownerName={auth.display_name} focusSession={askFocus} clearFocus={() => setAskFocus(null)}
           decisions={decisions} openDecisions={() => go("decisions")} onDecisionsChanged={loadIntegrations}
           activeThread={activeThread} setActiveThread={setActiveThread} link={orchLink} clearLink={() => setOrchLink(null)}
@@ -231,12 +328,19 @@ export default function App() {
             else if (link.task_id) go("tasks");
             else if (link.session_id) { setFocus(link.session_id); go("sessions"); }
           }} />}
-        {tab === "documents" && <Documents openDoc={openDoc} clearOpenDoc={clearOpenDoc} />}
+        {tab === "documents" && <Documents openDoc={openDoc} clearOpenDoc={clearOpenDoc}
+          openIdeas={tabAllowed("ideas", auth) ? () => go("ideas") : undefined} isOwner={ownerView} />}
+        {tab === "ideas" && <Ideas isOwner={auth.role === "owner"} openMore={() => go("settings")} openDocuments={() => go("documents")}
+          openDoc={(id) => { location.hash = `documents?doc=${id}`; }} />}
         {tab === "chat" && <Chat openId={openChat} clearOpen={clearOpenChat} ownerName={auth.display_name} integrations={integrations}
           openSettings={() => { location.hash = "settings?section=chat"; }} />}
-        {tab === "settings" && <Settings onSignedOut={refreshAuth} onRenamed={refreshAuth} section={section} setSection={setSection}
-          openDocuments={() => go("documents")} openChat={() => go("chat")} openDecisions={() => go("decisions")} decisions={decisions}
-          openMail={() => go("mail")} integrations={integrations}
+        {tab === "settings" && <Settings onSignedOut={refreshAuth} onRenamed={refreshAuth} section={shownSection} setSection={setSection}
+          isOwner={ownerView} outsideHosted={!!auth.outside_hosted} displayName={auth.display_name}
+          openDocuments={tabAllowed("documents", auth) ? () => go("documents") : undefined}
+          openChat={ownerView ? () => go("chat") : undefined} openDecisions={ownerView ? () => go("decisions") : undefined} decisions={ownerView ? decisions : 0}
+          openMail={ownerView ? () => go("mail") : undefined} integrations={integrations} openWeek={() => go("week")} weekWaiting={weekWaiting}
+          openLeads={tabAllowed("leads", auth) ? () => go("leads") : undefined} staleLeads={ownerView ? staleLeads : 0}
+          openIdeas={tabAllowed("ideas", auth) ? () => go("ideas") : undefined}
           openCard={(id) => { setOrchLink({ card: id, n: Date.now() }); go("orchestrator"); }} />}
       </main>
       {leaving && (
@@ -246,7 +350,8 @@ export default function App() {
             const l = leaving;
             setLeaving(null);
             setLeaveGuard(null);
-            if (l.tab) go(l.tab, true);
+            if (l.reload) location.reload();  // the document's beforeunload asks hasUnsaved(), now false
+            else if (l.tab) go(l.tab, true);
             else if (l.hash !== undefined) location.hash = l.hash;  // fires hashchange again, now with nothing unsaved
           }} />
       )}

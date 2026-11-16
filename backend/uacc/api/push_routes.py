@@ -10,7 +10,7 @@ from pydantic import BaseModel, Field, StrictBool, StrictInt
 from .. import audit, push
 from ..auth import Principal
 from ..timeutil import parse_hhmm
-from .deps import current_principal
+from .deps import signed_in
 
 router = APIRouter(prefix="/api/v2/push")
 TEST_EVERY_S = 10  # "Send a test" at most once per 10 seconds per person (in memory: one app process)
@@ -55,13 +55,13 @@ def _prefs_out(prefs: dict) -> dict:
 
 
 @router.get("/key")
-async def key(request: Request, principal: Principal = Depends(current_principal)):
+async def key(request: Request, principal: Principal = Depends(signed_in)):
     enabled = request.app.state.settings.push_enabled
     return {"enabled": enabled, "key": push.public_key_b64() if enabled else None}
 
 
 @router.post("/subscription")
-async def subscribe(body: SubscriptionIn, request: Request, principal: Principal = Depends(current_principal)):
+async def subscribe(body: SubscriptionIn, request: Request, principal: Principal = Depends(signed_in)):
     _require_on(request)
     try:
         push.validate_subscription(body.endpoint, body.keys.p256dh, body.keys.auth,
@@ -78,7 +78,7 @@ async def subscribe(body: SubscriptionIn, request: Request, principal: Principal
 
 @router.get("/subscription")
 async def subscription_state(request: Request, endpoint: str = Query(max_length=1024),
-                             principal: Principal = Depends(current_principal)):
+                             principal: Principal = Depends(signed_in)):
     """{"mine": bool}: whether this browser's endpoint is registered for the signed-in person on this device. Only
     ever answers about the caller's own rows, never whose it is otherwise."""
     async with request.app.state.pool.connection() as conn:
@@ -87,7 +87,7 @@ async def subscription_state(request: Request, endpoint: str = Query(max_length=
 
 @router.delete("/subscription")
 async def unsubscribe(request: Request, body: SubscriptionOut | None = None,
-                      principal: Principal = Depends(current_principal)):
+                      principal: Principal = Depends(signed_in)):
     endpoint = body.endpoint if body else None
     async with request.app.state.pool.connection() as conn, conn.transaction():
         removed = await push.remove_subscriptions(conn, principal.user_id, endpoint=endpoint,
@@ -99,7 +99,7 @@ async def unsubscribe(request: Request, body: SubscriptionOut | None = None,
 
 
 @router.post("/test")
-async def send_test(request: Request, principal: Principal = Depends(current_principal)):
+async def send_test(request: Request, principal: Principal = Depends(signed_in)):
     """Send a test: straight away to each of this person's subscriptions (no batching, no quiet hours)."""
     _require_on(request)
     state = request.app.state
@@ -116,13 +116,13 @@ async def send_test(request: Request, principal: Principal = Depends(current_pri
 
 
 @router.get("/prefs")
-async def get_prefs(request: Request, principal: Principal = Depends(current_principal)):
+async def get_prefs(request: Request, principal: Principal = Depends(signed_in)):
     async with request.app.state.pool.connection() as conn:
         return _prefs_out(await push.get_prefs(conn, principal.user_id))
 
 
 @router.put("/prefs")
-async def put_prefs(body: PrefsIn, request: Request, principal: Principal = Depends(current_principal)):
+async def put_prefs(body: PrefsIn, request: Request, principal: Principal = Depends(signed_in)):
     try:
         start = parse_hhmm(body.quiet_start) if body.quiet_start is not None else None
         end = parse_hhmm(body.quiet_end) if body.quiet_end is not None else None
@@ -134,7 +134,7 @@ async def put_prefs(body: PrefsIn, request: Request, principal: Principal = Depe
 
 
 @router.post("/mute")
-async def mute(body: MuteIn, request: Request, principal: Principal = Depends(current_principal)):
+async def mute(body: MuteIn, request: Request, principal: Principal = Depends(signed_in)):
     """The notification's "Mute 1 hour" action (the service worker posts minutes=60); 0 unmutes. Pushes wait like
     quiet hours, then one summary."""
     until = datetime.now(UTC) + timedelta(minutes=body.minutes) if body.minutes else None

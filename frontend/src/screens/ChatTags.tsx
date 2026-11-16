@@ -4,13 +4,17 @@
 // that only fills the owner's composer, and no link inside them is ever followed.
 import { useState } from "react";
 import {
-  api, companyOf, modelName, errorText, type BoardAgent, type ChatMessage, type Dispatched, type InertTag, type Integration,
+  api, ApiError, companyOf, modelName, errorText, type BoardAgent, type ChatMessage, type Dispatched, type InertTag, type Integration,
   type Proposal,
 } from "../api";
 import { agentChips, cantSendLine, dispatchLine, safeHash, waitLine } from "../chatFiles";
 import { clock } from "../format";
+import {
+  DRAFT_FIRST_LINE, draftFirst, markerLine, stepLabel, stepState, type SessionNoteMeta, type SessionStep, type ChatSession,
+} from "../sessionText";
 import { Icon } from "../icons";
 import ProposalCard from "../ProposalCard";
+import { cardVenture } from "../ventureText";
 import { TrustChip } from "../components";
 import { Answer } from "./Orchestrator";
 import { orchName } from "../orchestrator.ts";
@@ -50,7 +54,7 @@ export function MentionMenu({ options, pick, onPick }: { options: TagOption[]; p
   );
 }
 
-/** Tags in a message that is not the owner's: tapping fills his composer; nothing is sent until he sends it. */
+/** Tags in a message that is not the owner's: tapping fills their composer; nothing is sent until they send it. */
 export function InertChips({ tags, onPrefill }: { tags: InertTag[] | undefined; onPrefill: (t: InertTag) => void }) {
   if (!tags?.length) return null;
   return (
@@ -76,7 +80,7 @@ function LineRow({ icon, text, link, label, tone }: {
   );
 }
 
-/** What the owner's tags did, under his message: "Sent to Atlas" lines, the orchestrator asked, refusals, and the cards. */
+/** What the owner's tags did, under their message: "Sent to Atlas" lines, the orchestrator asked, refusals, and the cards. */
 export function Dispatch({ m, convTitle, cards, integrations, onCard, onEdit }: {
   m: ChatMessage; convTitle: string; cards: Record<string, Proposal>; integrations: Integration[];
   onCard: (p: Proposal) => void; onEdit: (text: string, p: Proposal) => void;
@@ -104,15 +108,21 @@ export function Dispatch({ m, convTitle, cards, integrations, onCard, onEdit }: 
   </>;
 }
 
+const without = (m: Record<string, string>, key: string) => Object.fromEntries(Object.entries(m).filter(([k]) => k !== key));
+
 /** The cards one message made: one per agent, under Approve all when there are several (Figma 60:7522). */
-function ChatCards({ entries, cards, integrations, onCard, onEdit }: {
+export function ChatCards({ entries, cards, integrations, onCard, onEdit }: {
   entries: Dispatched[]; cards: Record<string, Proposal>; integrations: Integration[];
-  onCard: (p: Proposal) => void; onEdit: (text: string, p: Proposal) => void;
+  /** Absent: no Edit (a card whose text is not the owner's own, e.g. a session round with other agents' replies). */
+  onCard: (p: Proposal) => void; onEdit?: (text: string, p: Proposal) => void;
 }) {
   const [busy, setBusy] = useState(false);
   const [note, setNote] = useState<string | null>(null);
   const shown = entries.map((d) => ({ d, p: cards[d.card_id!] })).filter((x) => x.p);
-  const open = shown.filter((x) => x.p.status === "proposed" && x.p.nonce);
+  // Fix M3: a card whose venture the agent has left waits for a new pick, so Approve all leaves it out (its own
+  // Approve is disabled too); a card Approve all skipped says why on the card itself.
+  const [skippedWhy, setSkippedWhy] = useState<Record<string, string>>({});
+  const open = shown.filter((x) => x.p.status === "proposed" && x.p.nonce && !cardVenture(x.p)?.stale);
   const batchId = open.find((x) => x.p.batch_id)?.p.batch_id;
   const batch = batchId ? open.filter((x) => x.p.batch_id === batchId) : [];
   const fixed = entries.some((d) => (d.reason ?? "").includes("fixed request waits"));
@@ -129,7 +139,16 @@ function ChatCards({ entries, cards, integrations, onCard, onEdit }: {
         if (r.approved.includes(x.p.id)) onCard({ ...x.p, status: "approved", nonce: null, decided_at: new Date().toISOString(),
           task_id: r.tasks?.[x.p.id] ?? x.p.task_id });
       }
-      if (r.skipped.length) setNote(r.skipped.map((s) => `${shown.find((x) => x.p.id === s.id)?.d.agent ?? "A card"}: ${s.reason}`).join(" · "));
+      // Release 3.7 (Review Focus 2): a skipped card shows the agent's ventures as they are now, to pick again.
+      for (const x of batch) {
+        if (!r.skipped.some((k) => k.id === x.p.id)) continue;
+        api.get<Proposal>(`/api/v2/proposals/${encodeURIComponent(x.p.id)}`).then((c) => onCard({ ...x.p,
+          venture_id: c.venture_id ?? null, venture_title: c.venture_title ?? null, venture_options: c.venture_options ?? [] }))
+          .catch(() => { /* the note still says why */ });
+      }
+      setSkippedWhy(Object.fromEntries(r.skipped.map((k) => [k.id, k.reason])));
+      setNote(r.skipped.length ? `Not sent: ${r.skipped.map((k) => shown.find((x) => x.p.id === k.id)?.d.agent ?? "a card")
+        .join(", ")}. Each card says why.` : null);
     } catch (e) {
       setNote(errorText(e, "Couldn't approve. Nothing was sent."));
     } finally {
@@ -147,10 +166,18 @@ function ChatCards({ entries, cards, integrations, onCard, onEdit }: {
         <button type="button" className="link meta" onClick={() => go("#decisions")}>Also in Decisions</button></p>
       {shown.map(({ d, p }) => {
         const wait = p.status === "proposed" ? waitLine(d) : null;
+        const why = p.status === "proposed" ? skippedWhy[p.id] : undefined;
         return (
-          <ProposalCard key={p.id} p={p} integrations={integrations} onChange={onCard}
-            onTrack={(task) => go(`#agents?item=${task}`)} onEdit={(text) => onEdit(text, p)} snooze={false}
-            note={wait && <p className="card-wait"><Icon name="alertWarn" size={14} /><span>{wait}</span></p>} />
+          <ProposalCard key={p.id} p={p} integrations={integrations}
+            onChange={(c) => { if (why && c.venture_id !== p.venture_id) setSkippedWhy((m) => without(m, p.id)); onCard(c); }}
+            onTrack={(task) => go(`#agents?item=${task}`)} snooze={false}
+            // Fix round 1 (M2): no Edit on a session card either: an edit would be a separate message, and the agent
+            // would quietly leave the session
+            onEdit={onEdit && !p.payload?.session_id ? (text) => onEdit(text, p) : undefined}
+            note={(wait || why) && <>
+              {wait && <p className="card-wait"><Icon name="alertWarn" size={14} /><span>{wait}</span></p>}
+              {why && <p className="note note-error small" role="alert">Not sent with Approve all: {why}</p>}
+            </>} />
         );
       })}
       {note && <p className="note note-warn small" role="alert">{note}</p>}
@@ -182,12 +209,16 @@ export function AgentMessage({ m, integrations, actions, onPrefill }: {
   const name = m.agent?.name ?? m.speaker ?? "Agent";
   const company = m.agent ? companyOf(m.agent.integration_id, integrations) : "";
   const link = safeHash(m.link, "agents");
+  const round = (m.session as { round?: number } | undefined)?.round;  // Release 3.7: a reply to a session round
+  const summary = (m.session as { summary?: boolean } | undefined)?.summary === true;  // final fix: their summary
   return (
     <div className="chat-reply">
       <span className="chat-mark chat-agent" aria-hidden>{name.slice(0, 1).toUpperCase()}</span>
       <div className="chat-bubble chat-agent">
         <div className="chat-meta agent-head">
           <b>{name}{company && ` · ${company}`}</b><time dateTime={m.created_at}>{clock(m.created_at)}</time>
+          {typeof round === "number" && <span className="chat-round-chip">Round {round}</span>}
+          {summary && <span className="chat-round-chip">{name}'s summary</span>}
           <span className="grow" />
           <TrustChip label={m.trust_label ?? "AGENT-REPORTED"} />
         </div>
@@ -205,19 +236,26 @@ export function AgentMessage({ m, integrations, actions, onPrefill }: {
 }
 
 /** The orchestrator's answer to an @orchestrator question (Figma 61:7405): its citation chips, the cards it made and its thread. */
-export function OrchMessage({ m, actions, onPrefill }: { m: ChatMessage; actions: React.ReactNode; onPrefill: (t: InertTag) => void }) {
+export function OrchMessage({ m, actions, onPrefill, steps }: {
+  m: ChatMessage; actions: React.ReactNode; onPrefill: (t: InertTag) => void;
+  /** Release 3.7: a Plan wrap-up's steps, each with Make task (rendered by the screen). */
+  steps?: React.ReactNode;
+}) {
   const l = m.loki;
   const thread = safeHash(l?.link, "orchestrator");
+  const wrapup = (m.session as { kind?: string } | undefined)?.kind === "wrapup";
   return (
     <>
       <div className="chat-reply">
         <span className="chat-mark chat-loki" aria-hidden><Icon name="chief" size={14} /></span>
         <div className="chat-bubble chat-loki">
-          <p className="chat-meta"><b>{orchName()}{l?.model && ` · ${/^gpt-/i.test(l.model) ? "ChatGPT" : /^claude-/i.test(l.model) ? "Claude" : ""} ${modelName(l.model)}`.replace(" ·  ", " · ")}</b><time dateTime={m.created_at}>{clock(m.created_at)}</time></p>
+          <p className="chat-meta"><b>{orchName()}{l?.model && ` · ${/^gpt-/i.test(l.model) ? "ChatGPT" : /^claude-/i.test(l.model) ? "Claude" : ""} ${modelName(l.model)}`.replace(" ·  ", " · ")}</b>
+            {wrapup && <span className="chat-round-chip">Session wrap-up</span>}<time dateTime={m.created_at}>{clock(m.created_at)}</time></p>
           {l?.engine_notice && <p className="small muted">{l.engine_notice}</p>}
           {m.status === "error" ? <p className="note note-error small chat-error">{m.error ?? m.text ?? `${orchName()} could not answer.`}</p>
             : <div className="chat-loki-text"><Answer turn={{ answer: m.text, citations: l?.citations ?? [] }}
               open={() => { if (thread) go(thread); }} /></div>}
+          {steps}
           <InertChips tags={m.inert_tags} onPrefill={onPrefill} />
           {thread && <button type="button" className="link strong chat-thread-link" onClick={() => go(thread)}>Open {orchName()} thread ›</button>}
           {m.status === "done" && actions}
@@ -228,5 +266,99 @@ export function OrchMessage({ m, actions, onPrefill }: { m: ChatMessage; actions
           <button type="button" className="link strong" onClick={() => go("#decisions")}>Decisions ›</button></p>
       ))}
     </>
+  );
+}
+
+/** Release 3.7 (spec Part 2): a round marker or a session note, written by the app (never an agent's words). A round
+ * an outside agent (the webhook agent) takes part in carries their card, with the exact text they would receive. */
+export function SessionNote({ m, session, replied, cards, integrations, onCard }: {
+  m: ChatMessage; session: ChatSession | null | undefined; replied: string[]; cards: Record<string, Proposal>;
+  integrations: Integration[]; onCard: (p: Proposal) => void;
+}) {
+  const meta = m.session as SessionNoteMeta | undefined;
+  if (!meta) return <LineRow icon="alertSm" text={m.text} />;
+  if (meta.kind === "round") {
+    const entries: Dispatched[] = (meta.cards ?? []).map((c) => ({ agent: c.agent, tag: `@${c.agent.toLowerCase()}`, kind: "card", card_id: c.card_id }));
+    return <>
+      <p className="chat-round"><span>{markerLine(meta, session, replied)}</span></p>
+      {/* no Edit: its text quotes the other agents' replies, which must never become the owner's own words (M-6) */}
+      {entries.length > 0 && <ChatCards entries={entries} cards={cards} integrations={integrations} onCard={onCard} />}
+    </>;
+  }
+  if (meta.kind === "summary") {  // final fix: the rounds are over; the outside agent's summary card, approved here
+    const entries: Dispatched[] = (meta.cards ?? []).map((c) => ({ agent: c.agent, tag: `@${c.agent.toLowerCase()}`, kind: "card", card_id: c.card_id }));
+    return <>
+      <p className="chat-round"><span>{m.text}</span></p>
+      {entries.length > 0 && <ChatCards entries={entries} cards={cards} integrations={integrations} onCard={onCard} />}
+    </>;
+  }
+  if (meta.kind === "ended") return <p className="chat-round chat-round-end"><span>{m.text}</span></p>;
+  const bad = meta.kind === "not_sent" || meta.kind === "wrapup_failed";
+  return <LineRow icon={bad ? "alertSm" : "clockSm"} tone={bad ? "bad" : undefined} text={m.text} />;
+}
+
+/** A Plan wrap-up's steps (the orchestrator's, from the agents' replies): Make task makes a normal card to the step's owner; a step
+ * that messages someone is refused (draft first) with Edit in Chat, which quotes it into the owner's composer. */
+export function WrapupSteps({ sessionId, steps, cards, integrations, onCard, onEditInChat, onMade }: {
+  sessionId: string; steps: SessionStep[]; cards: Record<string, Proposal>; integrations: Integration[];
+  onCard: (p: Proposal) => void;
+  onEditInChat: (step: { agent: string; text: string }) => void; onMade: (n: number, cardId: string) => void;
+}) {
+  const [busy, setBusy] = useState<number | null>(null);
+  const [refused, setRefused] = useState<Record<number, { line: string; draft?: { agent: string; text: string } }>>({});
+  if (!steps.length) return null;
+  const now = Date.now();
+  async function make(n: number) {
+    setBusy(n);
+    setRefused((m) => Object.fromEntries(Object.entries(m).filter(([k]) => Number(k) !== n)));
+    try {
+      const r = await api.post<{ card_id: string; card: Proposal }>(`/api/v2/chat/sessions/${encodeURIComponent(sessionId)}/make-task`, { step: n });
+      onCard(r.card);
+      onMade(n, r.card_id);
+    } catch (e) {
+      const draft = e instanceof ApiError ? draftFirst(e.detail) : null;
+      setRefused((m) => ({ ...m, [n]: draft ? { line: DRAFT_FIRST_LINE(), draft } : { line: errorText(e, "Couldn't make the card. Nothing was sent.") } }));
+    } finally {
+      setBusy(null);
+    }
+  }
+  return (
+    <div className="chat-steps">
+      <p className="ch-eyebrow">THE PLAN · {steps.length} STEP{steps.length === 1 ? "" : "S"}</p>
+      <ol>
+        {steps.map((x) => {
+          const card = x.card_id ? cards[x.card_id] : null;
+          const st = stepState(card ?? (x.card_id ? { status: "proposed" } : null), now);
+          const no = refused[x.n];
+          // Fix round 1: after a draft-first refusal the step's action is Edit in Chat (a retry gets the same refusal)
+          const edit = no?.draft;
+          return (
+            <li key={x.n} className="chat-step">
+              <div className="chat-step-row">
+                <span className="chat-step-n">{x.n}</span>
+                <p className="grow"><b>{x.agent}</b> · {x.text}</p>
+                {edit ? (
+                  <button type="button" className="chat-step-make chat-step-edit" aria-label={stepLabel("Edit in Chat", x)}
+                    onClick={() => onEditInChat(edit)}>Edit in Chat</button>
+                ) : (
+                  <button type="button" className="chat-step-make" disabled={!st.can || busy !== null}
+                    aria-label={stepLabel(busy === x.n ? "Making task" : st.label, x)}
+                    onClick={() => make(x.n)}>{busy === x.n ? "Making…" : st.label}</button>
+                )}
+              </div>
+              {no && <div className="chat-step-refused" role="alert">
+                <p className="small">{no.line}</p>
+              </div>}
+              {card && card.status === "proposed" && (
+                // no Edit: the step is the orchestrator's text, and Edit would put it in the composer as the owner's own (M-6)
+                <ProposalCard p={card} integrations={integrations} onChange={onCard} snooze={false}
+                  onTrack={(task) => go(`#agents?item=${task}`)} />
+              )}
+            </li>
+          );
+        })}
+      </ol>
+      <p className="meta">Steps are {orchName()}'s summary of the agents' replies. Each card goes through your usual approval.</p>
+    </div>
   );
 }

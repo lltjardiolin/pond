@@ -42,6 +42,19 @@ def no_loki_probe_record(tmp_path, monkeypatch):
     probe_records._warned.clear()  # warn_once state: each test starts fresh
 
 
+@pytest.fixture(autouse=True)
+def test_hosts_resolve(monkeypatch):
+    """The test agents' `*.test` names (http://hermes.test) resolve to loopback, so the probe's address check, which
+    fails closed on a name that does not resolve (Release 3.3 Task 9), lets their respx-mocked calls go ahead. Every
+    other name goes to the real lookup (which tests may replace on the event loop)."""
+    from uacc import outbound
+    real = outbound.resolve
+
+    async def resolve(host, port):
+        return ["127.0.0.1"] if host.endswith(".test") else await real(host, port)
+    monkeypatch.setattr(outbound, "resolve", resolve)
+
+
 @pytest.fixture(scope="session")
 def settings(tmp_path_factory):
     tmp = tmp_path_factory.mktemp("uacc")
@@ -55,7 +68,20 @@ def settings(tmp_path_factory):
     return Settings(database_url=os.environ.get("UACC_TEST_DATABASE_URL", "postgresql://uacc@127.0.0.1:5435/uacc_test"),
                     database_password_file=ROOT / ".secrets" / "pg_password", integrations_file=cfg,
                     rp_id="localhost", origin="http://localhost:9140", migrate_on_start=True,
-                    vault_dir=tmp / "vault", graph_dir=tmp / "graph")  # no test touches a real vault
+                    vault_dir=tmp / "vault", graph_dir=tmp / "graph",  # no test touches a real vault
+                    secrets_dir=tmp / "secrets",  # nor a real connector key
+                    tailnet_suffix="test",  # the test agents live at http://hermes.test (the base-URL rule)
+                    public_url="https://pond.example.com")  # the connector tests' public host
+
+
+# The suite's ventures (Release 3.3), made once per run: fictional businesses mapping the test config's main agents.
+VENTURE_SEED = [("orbit", "ORBIT", ["hermes-orbit-linux:default"], []),
+                ("northwind", "NORTHWIND", ["openclaw-northwind-linux:main"], []),
+                ("contoso", "Contoso", ["hermes-contoso-mac:juno"], []),
+                ("globex", "Globex", [], ["owner@globex.example"]),
+                ("initech", "Initech", ["hermes-planner:default"], ["owner@initech.example"]),
+                ("brand-watch", "Brand Watch", [], []),
+                ("umbrella", "Umbrella", [], [])]
 
 
 @pytest.fixture(scope="session")
@@ -67,6 +93,10 @@ async def app(settings):
     await pool.close()
     application = create_app(settings, start_background=False)
     async with application.router.lifespan_context(application):
+        async with application.state.pool.connection() as conn:  # a fresh install has no ventures: the suite's own
+            for n, (slug, title, keys, addresses) in enumerate(VENTURE_SEED, 1):
+                await conn.execute("insert into ventures (slug, title, position, agent_keys, mail_addresses) "
+                                   "values (%s, %s, %s, %s, %s)", (slug, title, n, keys, addresses))
         yield application
 
 
@@ -84,7 +114,7 @@ async def signed_in(app, client):
     token = pysecrets.token_urlsafe(32)
     async with app.state.pool.connection() as conn:
         user = (await (await conn.execute(
-            "insert into users (display_name) values ('Owner') returning id")).fetchone())["id"]
+            "insert into users (display_name, role) values ('Owner', 'owner') returning id")).fetchone())["id"]
         device = (await (await conn.execute(
             "insert into devices (user_id, label, credential_id, public_key) values (%s, 'Test', %s, %s) returning id",
             (user, pysecrets.token_bytes(16), b"pk"))).fetchone())["id"]
@@ -107,3 +137,11 @@ async def _forget_private_terms(request):
         async with app.state.pool.connection() as conn:
             await conn.execute("update users set personal_terms_ciphertext = null "
                                "where personal_terms_ciphertext is not null")
+
+
+async def unlink_ventures(conn, keep_ids) -> None:
+    """Release 3.7: tasks, cards and Chat conversations carry a venture (a foreign key). Before a test deletes the
+    ventures it made, the rows pointing at them go back to Shared, so the delete is not refused."""
+    keep = [str(k) for k in keep_ids]
+    for table in ("tasks", "proposals", "chat_conversations"):
+        await conn.execute(f"update {table} set venture_id = null where venture_id <> all(%s::uuid[])", (keep,))

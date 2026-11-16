@@ -1,5 +1,5 @@
 // Settings -> Automations (spec 14.6, Figma 47:6042): the 07:00 morning plan and the 18:00 evening report with Pause /
-// Resume and their last run, and each agent's playbook (read only: a playbook changes only through an approved card).
+// Resume and their last run (Release 3.5: "Try again" for a failed morning plan, once, before 12:00), and each agent's playbook (read only: a playbook changes only through an approved card).
 import { useCallback, useEffect, useState } from "react";
 import { api, companyOf, errorText, type Automation, type Integration, type PlaybookRow } from "../api";
 import { Icon } from "../icons";
@@ -41,6 +41,7 @@ export default function AutomationSettings({ integrations, openCard }: { integra
   const [books, setBooks] = useState<PlaybookRow[] | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
   const [err, setErr] = useState<string | null>(null);
+  const [rerunErr, setRerunErr] = useState<{ name: string; text: string } | null>(null);
   const load = useCallback(() => {
     api.get<{ enabled: boolean; data: Automation[] }>("/api/v2/automations").then(setData)
       .catch((e) => setErr(errorText(e, "Couldn't load the automations.")));
@@ -56,6 +57,17 @@ export default function AutomationSettings({ integrations, openCard }: { integra
     } catch (e) { setErr(errorText(e, "Couldn't change that. Try again.")); } finally { setBusy(null); }
   }
 
+  async function rerun(a: Automation) {
+    setErr(null); setRerunErr(null); setBusy(`rerun:${a.name}`);
+    try {
+      await api.post<{ started: boolean }>("/api/v2/automations/rerun", { name: a.name });
+      load();
+    } catch (e) {
+      setRerunErr({ name: a.name, text: errorText(e, "Couldn't start it. Try again.") });
+      load();
+    } finally { setBusy(null); }
+  }
+
   const now = Date.now();
   return (
     <div className="r3-settings">
@@ -68,7 +80,12 @@ export default function AutomationSettings({ integrations, openCard }: { integra
           <div className="grow auto-text"><b>{a.label}</b>
             <span className="muted small block">{data.enabled ? nextRun(a.at, a.cutoff, a.last_run?.run_date ?? null, a.paused, now) : `Every day ${a.at} · off on this server`}</span>
             <span className={`small block ${a.last_run?.status === "failed" || a.last_run?.status === "missed" || a.last_run?.status === "interrupted" ? "warn" : "muted"}`}>
-              {lastRunLine(a.last_run, now)}</span></div>
+              {lastRunLine(a.last_run, now)}</span>
+            {a.last_run?.can_rerun && (
+              <button className="auto-rerun" disabled={busy !== null} onClick={() => rerun(a)}>
+                {busy === `rerun:${a.name}` ? "Starting…" : "Try again"}</button>
+            )}
+            {rerunErr?.name === a.name && <span className="small block warn" role="alert">{rerunErr.text}</span>}</div>
           <button disabled={busy !== null} aria-pressed={a.paused} onClick={() => toggle(a)}>{a.paused ? "Resume" : "Pause"}</button>
         </div>
       ))}

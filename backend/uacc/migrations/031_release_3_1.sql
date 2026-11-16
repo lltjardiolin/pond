@@ -1,6 +1,6 @@
 -- Release 3.1 (attachments part; later 3.1 tasks add their own numbered migrations).
 -- Chat attachments: a file the owner attaches in Chat. The original is stored in the database, Fernet-encrypted with the
--- vault master key (original_ciphertext), and kept until the conversation is deleted (owner decision 2026-11-10): no
+-- vault master key (original_ciphertext), and kept until the conversation is deleted (owner decision): no
 -- time-based purge. It goes only with Delete conversation (one transaction with the messages), with Remove file on
 -- one chip (original_ciphertext nulled, original_deleted_at set, the extracted text and the chip stay) or with the
 -- owner's account (cascade). Archiving keeps everything.

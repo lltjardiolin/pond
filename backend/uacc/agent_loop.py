@@ -10,10 +10,10 @@ from dataclasses import dataclass
 
 import anthropic
 
-from . import agent_tools
+from . import agent_tools, orch_runs
 from .agent_tools import TurnContext
-from .orchestrator import (AGENT_SYSTEM_PROMPT, ProviderError, anthropic_create, anthropic_usage, claude_cost,
-                           post_chat, refusal_text)
+from .orchestrator import (AGENT_SYSTEM_PROMPT, AGENT_SYSTEM_PROMPT_NO_VIEWS, ProviderError, anthropic_create,
+                           anthropic_stream, anthropic_usage, claude_cost, post_chat, refusal_text)
 
 OPENAI_COMPATIBLE = {"openai", "xai", "minimax", "gemini", "ollama"}
 
@@ -24,6 +24,13 @@ class TurnResult:  # a failed turn's exception carries `partial_usage` instead
     stop_reason: str | None
     usage: dict
     steps: list[dict]
+
+
+def system_prompt(ctx) -> str:
+    """The orchestrator's system prompt for this turn, the same for every engine: the buttons and panels paragraph only when the
+    turn's tool set offers show_link and show_panel (the orchestrator's in-app turns; final fix M4)."""
+    tools = agent_tools.TOOLSETS[agent_tools.toolset_for(ctx)]
+    return AGENT_SYSTEM_PROMPT if agent_tools.VIEW_TOOLS <= tools else AGENT_SYSTEM_PROMPT_NO_VIEWS
 
 
 def _stopped(text: str, max_steps: int) -> str:
@@ -52,14 +59,18 @@ async def run_turn(provider: dict, api_key: str | None, ctx: TurnContext, histor
                    http_client=None, llm_http_client=None, max_steps: int = 8) -> TurnResult:
     kind, model = provider["kind"], provider["model"]
     if kind == "claude_subscription":
-        from .claude_code import ClaudeCodeError, run_agent  # Task 6 engine; imported lazily
+        from .claude_code import ClaudeCodeError, LockdownError, run_agent  # Task 6 engine; imported lazily
 
+        toolset = agent_tools.toolset_for(ctx)
         try:
             # api_key carries the decrypted subscription OAuth token (None = the server's own Claude login).
-            return await run_agent(model, AGENT_SYSTEM_PROMPT, history, prompt, ctx, oauth_token=api_key,
-                                   toolset=agent_tools.toolset_for(ctx))
+            # Release 3.6 Task 3: stream-json, watched event by event; the socket runs only the turn's own set.
+            return await run_agent(model, system_prompt(ctx), history, prompt, ctx, oauth_token=api_key,
+                                   toolset=toolset, allowed=agent_tools.TOOLSETS[toolset], live=True)
         except ClaudeCodeError as exc:
-            raise ProviderError(str(exc)) from None
+            err = ProviderError(str(exc))
+            err.no_backup = isinstance(exc, LockdownError)  # Release 3.5 Task 5 fix 1
+            raise err from None
     if kind == "chatgpt_subscription":
         return await _chatgpt_turn(model, ctx, history, prompt)
     if kind == "anthropic":
@@ -81,13 +92,16 @@ async def _chatgpt_turn(model, ctx: TurnContext, history, prompt) -> TurnResult:
     from . import claude_code, codex_engine  # imported lazily, like the Claude engine
 
     try:
-        out = await codex_engine.run(model, AGENT_SYSTEM_PROMPT, history, prompt, ctx, user_id=ctx.user_id,
+        out = await codex_engine.run(model, system_prompt(ctx), history, prompt, ctx, user_id=ctx.user_id,
                                      tools=True, toolset=agent_tools.toolset_for(ctx),
                                      timeout_s=claude_code.TIMEOUT_S)
     except codex_engine.CodexError as exc:
         # Tools that ran before the stop (a card, an instruction) are kept and shown with the failed turn; say so.
-        kept = " Anything it already did is shown above." if ctx.steps else ""
-        raise ProviderError(exc.message + kept) from None
+        kept = " Anything it already did is shown above." \
+            if any(not s.get("preloaded") for s in ctx.steps) else ""  # the app's own reads are not the model's
+        err = ProviderError(exc.message + kept)
+        err.no_backup = getattr(exc, "lockdown", False)  # Release 3.5 Task 5 fix 1: a lock-down breach never falls back
+        raise err from None
     return TurnResult(out["text"], "max_steps" if out["steps_capped"] else "end_turn", out["usage"], ctx.steps)
 
 
@@ -100,16 +114,21 @@ async def _anthropic_turn(api_key, model, ctx, history, prompt, http_client, max
     usage = {"input_tokens": 0, "output_tokens": 0, "cache_read_input_tokens": 0, "cache_creation_input_tokens": 0,
              "served_by": model}
     rounds, budget = 0, {"calls": 0, "capped": False}
+    live = orch_runs.TextOut(ctx)  # Release 3.6 Task 3: a turn a viewer watches streams its text
     try:
         while True:
             params = dict(
                 model=model, max_tokens=16000,
                 # Tools and the system prompt never change, so the prefix is cached across rounds and questions.
-                system=[{"type": "text", "text": AGENT_SYSTEM_PROMPT, "cache_control": {"type": "ephemeral"}}],
+                system=[{"type": "text", "text": system_prompt(ctx), "cache_control": {"type": "ephemeral"}}],
                 # The orchestrator's set without the email tools when the turn may not use them (connector, email off)
                 tools=agent_tools.schemas(agent_tools.TOOLSETS[agent_tools.toolset_for(ctx)]), messages=messages,
                 output_config={"effort": "medium"})
-            resp = await anthropic_create(client, model, params)
+            if live.live:
+                resp = await anthropic_stream(client, model, params, live.delta)
+                live.end()
+            else:
+                resp = await anthropic_create(client, model, params)
             for key, value in anthropic_usage(resp).items():
                 usage[key] = value if key == "served_by" else usage[key] + value
             if resp.stop_reason == "refusal":
@@ -165,7 +184,7 @@ def _arguments(raw):
 
 
 async def _openai_turn(kind, api_key, model, ctx, history, prompt, client, max_steps) -> TurnResult:
-    messages = [{"role": "system", "content": AGENT_SYSTEM_PROMPT}, *history, {"role": "user", "content": prompt}]
+    messages = [{"role": "system", "content": system_prompt(ctx)}, *history, {"role": "user", "content": prompt}]
     usage = {"input_tokens": 0, "output_tokens": 0, "served_by": model, "cost_usd": None}
     rounds, budget = 0, {"calls": 0, "capped": False}
     while True:

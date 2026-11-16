@@ -20,12 +20,22 @@ from .registry import Registry
 
 log = logging.getLogger("uacc.worker")
 _BACKGROUND: set[asyncio.Task] = set()
+# Release 3.3 Task 9: where webhook agents post their replies (settings.origin / public_url), set by main's lifespan;
+# the POST itself goes through the agents' client (hermes._client: the address-checked outbound transport).
+REPLY_BASE: dict | None = None
+WEBHOOK_POSTING = "webhook: posting"  # the claim before the POST: found again after a crash, it means "may be out"
+REPLY_TOKEN_TTL = timedelta(days=7)
+SEND_DEADLINE_S = 30  # a whole webhook POST (lookup, connect, TLS, write, answer), well inside the 60 s job lease
 
 LEASE = timedelta(seconds=60)
 MAX_SEND_ATTEMPTS = 8
 POLL_FAST, POLL_SLOW, POLL_LIMIT = 3, 15, 360  # ~3 s for the first minute, then 15 s, up to ~90 min
 TERMINAL = {"completed", "failed", "cancelled", "interrupted"}
-QUEUED_AUTHORITIES = ("orchestrator", "card")  # one such message in flight per agent; owner sends are not queued
+# one such message in flight per agent; owner sends are not queued. Release 3.7 Task 6: 'session' is a round 2-3
+# message of an agent session (sessions.send_round), re-rendered by _policy_refusal before it goes.
+QUEUED_AUTHORITIES = ("orchestrator", "card", "session")
+# tasks off the board and without notices of their own (Release 3.7 final fix: an outside agent's session summary too)
+QUIET_KINDS = ("connection_test", "session_round", "session_summary")
 AGENT_BUSY_RETRY_S = 15
 AGENT_BUSY_MAX_AGE = timedelta(hours=2)  # an older 'sent' row is presumed lost and no longer holds the agent
 TRACKER_NO_REPLY = timedelta(hours=2)  # a delivered instruction with no reply this long gets one status check
@@ -78,14 +88,43 @@ async def notify(conn, user_id, kind: str, title: str, body: str, link: dict, de
         await push.enqueue(conn, user_id, kind)
 
 
-CARD_WHAT = {"agent_message": "an agent message", "email_send": "an email", "playbook": "a playbook"}
+BOARD_STATES = frozenset({"replied", "done", "stuck", "failed"})
+
+
+async def notify_members(conn, registry, iid: str, pkey: str, task_id, state: str) -> None:
+    """Release 3.4 (spec 18.4): an instruction to this agent became replied, done, stuck or failed, so each enabled
+    member whose ventures map the agent gets one `board_change` notice per task and state. Only the agent's name and
+    a link to the board: never the instruction's title, the reply or any text from the task (a lead's name stays out
+    of every phone). `registry` None: the name is the profile's stored display name."""
+    if state not in BOARD_STATES:
+        return
+    members = await (await conn.execute(
+        """select distinct u.id from users u join user_ventures uv on uv.user_id = u.id
+               join ventures v on v.id = uv.venture_id
+           where u.role = 'member' and u.disabled_at is null and v.archived_at is null and %s = any(v.agent_keys)
+           order by u.id""", (f"{iid}:{pkey}",))).fetchall()
+    if not members:
+        return
+    if registry is not None:
+        name = registry.display_name(iid, pkey)
+    else:
+        row = await (await conn.execute("select display_name from profiles where integration_id = %s "
+                                        "and profile_key = %s", (iid, pkey))).fetchone()
+        name = row["display_name"] if row else pkey
+    for m in members:
+        await notify(conn, m["id"], "board_change", f"{name} has an update", "", {"tab": "agents"},
+                     f"board:{m['id']}:{task_id}:{state}")
+
+
+CARD_WHAT = {"agent_message": "an agent message", "email_send": "an email", "playbook": "a playbook",
+             "connect": "connecting a service"}
 
 
 async def card_notice(conn, user_id, card_id, thread_id, kind: str, *, chat: tuple | None = None) -> None:
     """One `card` notification per new card (dedupe card:<id>), in the transaction that made the card, wherever it was
     made (the app, the connector's ask tool, an unattended run). Kind only: never the card's title or text (an email
     card's title carries an address, a playbook card's text is the orchestrator-written). `chat` = (agent name, conversation id)
-    for a card the owner made himself by tagging an agent in Chat (Release 3.1 Task 8): it says so and links there."""
+    for a card the owner made themselves by tagging an agent in Chat (Release 3.1 Task 8): it says so and links there."""
     if chat:
         await notify(conn, user_id, "card", "A card is waiting for you",
                      f"You tagged {chat[0]} in Chat: approve or skip the card in the conversation or in Decisions.",
@@ -107,27 +146,50 @@ def _reply_notice(cmd: dict, link: dict, *, default: tuple[str, str]) -> tuple[s
     return default[0], default[1], link
 
 
+async def _announced_by_review(conn, cmd: dict) -> bool:
+    """Release 3.3 Task 6 (fix round 1, M3): the planner's reply to the weekly_scorecard request gets no notice of its
+    own; the Friday weekly review's one push announces the scorecard and the card. A failed run still notifies.
+    Final review M1: only while that review has not planned yet; a reply that arrives after the plan step (the orchestrator
+    drafted in the planner's place) gets the normal notice, so the owner learns the planner answered after all."""
+    if cmd.get("task_request_kind") != "weekly_scorecard" or not cmd.get("task_id"):
+        return False
+    late = await (await conn.execute(
+        "select 1 from weekly_reviews where planner_task_id = %s and planned_at is not null", (cmd["task_id"],)
+    )).fetchone()
+    return late is None
+
+
+# Release 3.4 Task 6 fix round 3 (N2-a): a marked instruction's title as the worker copies it into the new session's
+# row and into its notices (orchestrator.MARKED_PLACEHOLDER; orchestrator imports this module's neighbours)
+MARKED_TITLE = "an item from a mail- or Apollo-reading turn \u2014 open it to see"
+
+
 async def _command(conn, command_id: str) -> dict | None:
     return await (await conn.execute(
-        """select c.*, s.native_session_id, coalesce(s.title, t.title) as session_title,
+        """select c.*, s.native_session_id,
+                  case when t.outside_sources <> '{}' then %s else coalesce(s.title, t.title) end as session_title,
                   a.idempotency_key, a.id as attempt_id, t.id as task_id, t.origin as task_origin,
-                  t.thread_id as task_thread_id
+                  t.thread_id as task_thread_id, t.request_kind as task_request_kind,
+                  t.session_id_ref as task_session
            from message_commands c left join sessions s on s.id = c.session_id
            join run_attempts a on a.message_command_id = c.id
            left join tasks t on t.message_command_id = c.id
-           where c.id = %s""", (command_id,))).fetchone()
+           where c.id = %s""", (MARKED_TITLE, command_id))).fetchone()
 
 
 async def _track(conn, cmd: dict, state: str) -> None:
     """Tracker state on tasks the orchestrator started (sent / replied / failed); other tasks have none."""
     if cmd.get("task_id") and cmd.get("task_origin") == "orchestrator":
-        # Release 3.1: what the owner set himself (Confirm done / Not done) is never moved by the agent's run finishing,
+        # Release 3.1: what the owner set themselves (Confirm done / Not done) is never moved by the agent's run finishing,
         # failing or replying afterwards; the four stages stay apart.
-        await conn.execute("update tasks set tracker_state = %s, updated_at = now() "
-                           "where id = %s and coalesce(done_by, '') <> 'owner'", (state, cmd["task_id"]))
+        moved = await conn.execute("update tasks set tracker_state = %s, updated_at = now() "
+                                   "where id = %s and coalesce(done_by, '') <> 'owner'", (state, cmd["task_id"]))
+        # a test round or an agent session's round 2-3 is not on the board (Release 3.7 Task 6)
+        if moved.rowcount and cmd.get("task_request_kind") not in QUIET_KINDS:
+            await notify_members(conn, None, cmd["integration_id"], cmd["profile_key"], cmd["task_id"], state)
         if state == "replied":  # a reply to a status check also answers the instruction it checked on
-            # (Release 3.1: a status check the owner asked for from the board also answers a stuck one, including one he
-            # marked not done: his mark is spent once he asked and got an answer, so done_by is cleared.)
+            # (Release 3.1: a status check the owner asked for from the board also answers a stuck one, including one they
+            # marked not done: their mark is spent once they asked and got an answer, so done_by is cleared.)
             await conn.execute(
                 """update tasks o set tracker_state = 'replied', stuck_reason = null, updated_at = now(),
                        done_by = case when n.owner_ask then null else o.done_by end
@@ -136,20 +198,31 @@ async def _track(conn, cmd: dict, state: str) -> None:
                             or (n.owner_ask and o.tracker_state = 'stuck'))""",
                 (cmd["task_id"],))
             await post_agent_event(conn, cmd["task_id"], "replied")
+            # Release 3.4 (spec 18.1): an agent's reply to a draft request for a saved lead is that lead's last
+            # contact, AGENT-REPORTED (the agent says it worked on it; mail dates are the VERIFIED kind).
+            await conn.execute("update leads set last_agent_at = now() from tasks t "
+                               "where t.id = %s and leads.id = t.lead_id", (cmd["task_id"],))
 
 
 async def post_agent_event(conn, task_id, event: str, text: str | None = None) -> None:
     """Release 3.1 Task 8 (spec 15.6): an instruction the owner sent by tagging an agent in Chat (tasks.chat_conversation_id,
-    or the instruction a status check is about) gets its reply (`event` 'replied': the agent's result_excerpt) or the
+    or the instruction a status check is about) gets its reply (`event` 'replied': the agent's whole reply, full_reply,
+    or for a task from before Release 3.7 its result_excerpt) or the
     tracker's stuck line ('stuck': `text`) posted into that conversation as a message with role 'agent'. Once per task
     and event (the unique index); the text is the agent's, shown AGENT-REPORTED and given to the engines untrusted.
-    Nothing in it is routed: only the owner's own messages route."""
+    Nothing in it is routed: only the owner's own messages route. Release 3.7 Task 6: a reply to an agent session's round
+    carries meta.session {session_id, round} for the round markers; an outside agent's session summary (final fix)
+    meta.session {session_id, round: null, summary: true}."""
     row = await (await conn.execute(
         """insert into chat_messages (conversation_id, role, text, status, agent_integration_id, agent_profile_key,
-                                      task_id, agent_event)
+                                      task_id, agent_event, session_id_ref, meta)
            select coalesce(t.chat_conversation_id, o.chat_conversation_id), 'agent',
-                  left(coalesce(%s, nullif(t.result_excerpt, ''), '(No reply text.)'), 100000), 'done',
-                  t.integration_id, t.profile_key, t.id, %s
+                  left(coalesce(%s, nullif(t.full_reply, ''), nullif(t.result_excerpt, ''), '(No reply text.)'), 100000), 'done',
+                  t.integration_id, t.profile_key, t.id, %s, t.session_id_ref,
+                  case when t.session_id_ref is not null then jsonb_build_object('session', jsonb_build_object(
+                      'session_id', t.session_id_ref, 'round', t.session_round)
+                      || case when t.request_kind = 'session_summary' then '{"summary": true}'::jsonb
+                              else '{}'::jsonb end) end
            from tasks t left join tasks o on o.id = t.nudge_of
            where t.id = %s and coalesce(t.chat_conversation_id, o.chat_conversation_id) is not null
            on conflict (task_id, agent_event) where role = 'agent' do nothing
@@ -177,7 +250,7 @@ async def record_plan_reply(conn, task_id, text: str) -> dict:
                                      (plan_id,))).fetchone()
     if not plan:
         return {}
-    # Release 3.1: what the reply says is AGENT-REPORTED (by 'agent'); an item the owner set himself (Confirm done / Not
+    # Release 3.1: what the reply says is AGENT-REPORTED (by 'agent'); an item the owner set themselves (Confirm done / Not
     # done, by 'owner') is never moved by an agent's reply.
     found = {n: v for n, v in parse_item_statuses(text, {i.get("n") for i in plan["items"]}).items()
              if not any(i.get("n") == n and i.get("by") == "owner" for i in plan["items"])}
@@ -199,7 +272,7 @@ async def busy_command(conn, integration_id: str, profile_key: str, exclude_id=N
         """select c.id, coalesce(c.delivered_at, c.updated_at) as since, t.id as task_id, t.title
            from message_commands c left join tasks t on t.message_command_id = c.id
            where c.integration_id = %s and c.profile_key = %s and c.id is distinct from %s
-               and c.state = 'sent' and c.authority in ('orchestrator', 'card')
+               and c.state = 'sent' and c.authority in ('orchestrator', 'card', 'session')
                and c.updated_at > now() - %s and coalesce(c.reconciliation, '') not like 'stopped polling%%'
            order by c.updated_at limit 1""",
         (integration_id, profile_key, exclude_id, AGENT_BUSY_MAX_AGE))).fetchone()
@@ -229,7 +302,9 @@ async def _wait_busy(conn, job_id: int) -> None:
 
 
 _CODE_WORDS = {"card_number": "a card number", "bank_details": "bank details",
-               "personal_info": "a detail from a private details list"}
+               "personal_info": "a detail from a private details list", "email_address": "an email address",
+               "phone": "a phone number", "money": "an amount",
+               "lead_name": "a lead's name or company (leads never go to an agent hosted outside the company)"}
 
 
 def _codes_as_words(codes: list[str]) -> str:
@@ -257,21 +332,64 @@ async def _policy_refusal(pool: AsyncConnectionPool, registry: Registry, cmd: di
     """Why a correctly signed orchestrator or card send must still not go out, as (outcome, reason, audit detail,
     notice), or None. The orchestrator may only send internal work, and only a fixed request (re-checked on the
     text, not just the signed label); both authorities get the hard rules again with everyone's private terms as
-    they are now."""
+    they are now. Release 3.7 Task 6: 'session' (a round 2-3 message of an agent session) only to a company agent,
+    only for its own round task, and only exactly as the round re-renders from the database now; every message of a
+    session task (any authority) only while its session runs and is still in that task's round (Stop)."""
+    from . import sessions  # sessions imports agent_tools, which imports this module
+
+    if cmd["authority"] == "session":
+        if cmd["effect"] != policy.Effect.INTERNAL:
+            return ("policy", f"session message may not be {cmd['effect']}", {"effect": cmd["effect"]},
+                    "Not sent: an agent session message may only be internal work.")
+        if registry.runtime_kind(cmd["integration_id"]) not in ("hermes", "openclaw"):
+            return ("policy", "session authority is for company agents only", {"session": "outside_agent"},
+                    "Not sent: an agent hosted outside the company gets agent session rounds only on a card.")
+        if not cmd.get("task_id") or cmd.get("task_request_kind") != sessions.REQUEST_KIND \
+                or not cmd.get("task_session"):
+            return ("policy", "session message without its round task", {"session": "no_task"},
+                    "Not sent: an agent session message must belong to its session round.")
+    if cmd.get("task_session"):
+        async with pool.connection() as conn:
+            why = await sessions.send_gate(conn, cmd["task_id"])
+            expected = await sessions.expected_text(conn, cmd["task_id"]) if cmd["authority"] == "session" else None
+        if why:
+            return ("policy", f"session: {why}", {"session": "closed"}, f"Not sent: {why}.")
+        if cmd["authority"] == "session" and text != expected:
+            return ("policy", "session message does not match its round", {"session": "text_mismatch"},
+                    "Not sent: the agent session message is not the round the app composed.")
     if cmd["authority"] == "orchestrator":
         if cmd["effect"] != policy.Effect.INTERNAL:
             return ("policy", f"orchestrator may not send a {cmd['effect']} message", {"effect": cmd["effect"]},
                     "Not sent: the orchestrator may only send internal work; outside work needs your approval card.")
-        # Task 14 (owner decision 2026-11-09): the orchestrator may only send the app's own fixed requests, exactly as
+        # Task 14 (owner decision): the orchestrator may only send the app's own fixed requests, exactly as
         # rendered (policy.REQUEST_KINDS + TASK_FOOTER). Anything the orchestrator wrote itself goes on a card (authority 'card').
         if not policy.is_fixed_request(text):
             return ("policy", "orchestrator message is not one of the app's fixed requests", {"fixed_request": False},
                     "Not sent: the orchestrator may only send the app's fixed requests; anything else needs your "
                     "approval card. Ask again and approve the card.")
+    if registry.runtime_kind(cmd["integration_id"]) == "webhook" \
+            and policy.fixed_request_kind(policy.hard_rule_text(text)) in policy.LEAD_KINDS:
+        return ("hard_rule", "a lead's name never goes to an agent hosted outside the company",
+                {"codes": ["lead_name"]}, "Not sent: it named a lead, and leads are never sent to an agent hosted "
+                "outside the company.")
+    from .agent_tools import TermsUnreadable, lead_terms_for, load_all_personal_terms  # agent_tools imports this module
+
+    # Release 3.4 (spec 18.0): the final gate on every path to an agent hosted outside the company, whoever authorised
+    # it: no saved lead's name or company, read here as the Leads list is now (fail closed when it cannot be read).
+    kind, lead = registry.runtime_kind(cmd["integration_id"]), []
+    if kind == "webhook":
+        try:
+            async with pool.connection() as conn:
+                lead = await lead_terms_for(conn, kind)
+        except TermsUnreadable:
+            return ("hard_rule", "lead names unreadable", {"codes": ["lead_terms_unreadable"]},
+                    "Not sent: the Leads list could not be read, so a message to an agent hosted outside the company "
+                    "could not be checked. Try again later.")
+    if lead and "lead_name" in policy.outside_hosted_violations(policy.hard_rule_text(text), [], lead):
+        return ("hard_rule", "hard rules: lead_name", {"codes": ["lead_name"]},
+                f"Not sent: it contained {_codes_as_words(['lead_name'])}.")
     if cmd["authority"] not in QUEUED_AUTHORITIES:
         return None
-    from .agent_tools import TermsUnreadable, load_all_personal_terms  # agent_tools imports this module
-
     try:
         async with pool.connection() as conn:
             terms = await load_all_personal_terms(conn)
@@ -279,7 +397,8 @@ async def _policy_refusal(pool: AsyncConnectionPool, registry: Registry, cmd: di
         return ("hard_rule", "personal terms unreadable", {"codes": ["personal_terms_unreadable"]},
                 "Not sent: a private-details list could not be read. An owner should open Settings \u2192 Private details "
                 "and save it again.")
-    if codes := policy.hard_rule_violations(policy.hard_rule_text(text), terms):
+    # Release 3.3: a webhook agent (hosted outside the company) also gets the outside_hosted rule.
+    if codes := policy.agent_rule_violations(kind, policy.hard_rule_text(text), terms, lead):
         return ("hard_rule", f"hard rules: {', '.join(codes)}", {"codes": codes},
                 f"Not sent: it contained {_codes_as_words(codes)}.")
     return None
@@ -289,7 +408,12 @@ async def handle_send(pool: AsyncConnectionPool, registry: Registry, hermes: Her
     payload = job["payload"]
     async with pool.connection() as conn:
         cmd = await _command(conn, payload["command_id"])
-    if not cmd or cmd["state"] not in ("prepared", "uncertain"):
+    webhook = cmd is not None and registry.runtime_kind(cmd["integration_id"]) == "webhook"
+    if webhook and cmd["state"] == "sent" and cmd["delivered_at"] is None and cmd["reconciliation"] == WEBHOOK_POSTING:
+        async with pool.connection() as conn, conn.transaction():  # a worker died mid-POST: it may have arrived
+            await _webhook_uncertain(conn, registry, cmd, job["id"], "interrupted while sending; not retried")
+        return
+    if not cmd or cmd["state"] not in (("prepared",) if webhook else ("prepared", "uncertain")):
         async with pool.connection() as conn:
             await _finish(conn, job["id"])
         return
@@ -336,6 +460,9 @@ async def handle_send(pool: AsyncConnectionPool, registry: Registry, hermes: Her
             if await _agent_busy(conn, cmd):
                 await _wait_busy(conn, job["id"])
                 return
+    if webhook:
+        await send_webhook(pool, registry, hermes, job, cmd, payload["text"])
+        return
     if cmd["mode"] == "openclaw_cli":
         # Claim it (state 'sent') *before* the turn starts: if this job's lease is reclaimed later, the state check
         # above finishes it instead of starting a second Nova turn. The claim is not delivery: delivered_at waits
@@ -348,7 +475,7 @@ async def handle_send(pool: AsyncConnectionPool, registry: Registry, hermes: Her
             if claimed:
                 await _track(conn, cmd, "sent")
         if claimed:
-            task = asyncio.create_task(dispatch_openclaw(pool, job, cmd, payload["text"]))
+            task = asyncio.create_task(dispatch_openclaw(pool, job, cmd, payload["text"], registry))
             _BACKGROUND.add(task)
             task.add_done_callback(_BACKGROUND.discard)
         return
@@ -404,13 +531,264 @@ async def handle_send(pool: AsyncConnectionPool, registry: Registry, hermes: Her
         await _track(conn, cmd, "sent")
         await enqueue(conn, job["queue"], "poll_run", {"command_id": str(cmd["id"]), "polls": 0}, POLL_FAST)
         await _finish(conn, job["id"])
+    # Release 3.4: when the admission already names the new session, link it now rather than at the first poll (a
+    # weekly_scorecard conversation is hidden from members by that link from the start)
+    if not cmd["session_id"] and isinstance(admitted.get("session_id"), str) and admitted["session_id"]:
+        try:  # the job is done already: a failure here must never re-queue it (the first poll links it anyway)
+            await _link_new_session(pool, cmd, admitted["session_id"])
+        except Exception:  # noqa: BLE001
+            log.exception("linking the new session at dispatch failed for command %s", cmd["id"])
 
 
-def _excerpt(status: dict) -> str:
+async def cancel_test_round(conn, task_id) -> bool:
+    """Astra review: a Test connection round that was never posted ends with its test: its command ('prepared')
+    fails, its task is cancelled (tracker failed) and its pending send job is dead, so the worker never posts it
+    and it never holds the agent. A round already out is left to _fail_test. Returns whether one was cancelled."""
+    cmd = await (await conn.execute(
+        """update message_commands set state = 'failed', reconciliation = 'not sent: connection test ended',
+               updated_at = now()
+           where id = (select message_command_id from tasks where id = %s) and state = 'prepared' returning id""",
+        (task_id,))).fetchone()
+    if not cmd:
+        return False
+    await conn.execute("update tasks set execution_state = 'cancelled', tracker_state = 'failed', updated_at = now() "
+                       "where id = %s", (task_id,))
+    await conn.execute(
+        """update jobs set status = 'dead', last_error = 'connection test ended', payload = payload - 'text',
+               updated_at = now()
+           where kind = 'send_message' and status = 'pending' and payload->>'command_id' = %s""", (str(cmd["id"]),))
+    return True
+
+
+def new_reply_token() -> tuple[str, bytes]:
+    """A reply capability: 32 random bytes as base64url (sent once, in the signed POST) and its SHA-256 (stored)."""
+    import base64
+    import secrets as pysecrets
+
+    token = base64.urlsafe_b64encode(pysecrets.token_bytes(32)).rstrip(b"=").decode()
+    return token, hashlib.sha256(token.encode()).digest()
+
+
+async def _webhook_end(conn, cmd: dict, job_id: int, *, state: str, reconciliation: str, dead_error: str) -> bool:
+    """Astra review: end a webhook command only while this send (or the crashed one) still holds it: 'sent' with
+    WEBHOOK_POSTING, in one conditional update. A reply recorded meanwhile (acknowledged, its token spent) is never
+    overwritten; then nothing else moves and the job is let go. Returns whether the command moved."""
+    moved = await (await conn.execute(
+        "update message_commands set state = %s, reconciliation = %s, updated_at = now() "
+        "where id = %s and state = 'sent' and reconciliation = %s returning id",
+        (state, reconciliation, cmd["id"], WEBHOOK_POSTING))).fetchone()
+    if not moved:
+        await _let_go(conn, cmd, job_id, state)
+        return False
+    if cmd.get("task_id"):
+        await conn.execute("update tasks set execution_state = 'failed', updated_at = now() where id = %s",
+                           (cmd["task_id"],))
+    await _track(conn, cmd, "failed")
+    await _dead(conn, job_id, dead_error)
+    return True
+
+
+async def _let_go(conn, cmd: dict, job_id: int, outcome: str) -> None:
+    """The command changed while its POST ran (the reply came first, or another worker took it): left as it is. The
+    job is done when the reply came first; otherwise its lease runs out and handle_send finishes it."""
+    log.warning("webhook command %s changed while its POST ran (%s); left as it is", cmd["id"], outcome)
+    await conn.execute(
+        "update jobs set status = 'done', updated_at = now(), payload = payload - 'text' where id = %s "
+        "and exists (select 1 from message_commands where id = %s and state = 'acknowledged')",
+        (job_id, cmd["id"]))
+
+
+async def _webhook_uncertain(conn, registry: Registry, cmd: dict, job_id: int, why: str) -> None:
+    """A webhook POST that may have arrived (a timeout or a broken connection after the request was written, or a
+    crash mid-POST): 'uncertain', never retried, the task failed, one notice. Only while the command is still held
+    (_webhook_end): a reply that came meanwhile stands."""
+    if not await _webhook_end(conn, cmd, job_id, state="uncertain", reconciliation=f"webhook: {why}",
+                              dead_error="uncertain"):
+        return
+    await notify(conn, cmd["actor_user_id"], "send_uncertain", "Message delivery is uncertain",
+                 f"{registry.display_name(cmd['integration_id'], cmd['profile_key'])} · "
+                 f"{cmd['session_title'] or 'instruction'}: it may have been delivered. It was not sent again; check "
+                 "with the agent before sending it again.", _link(cmd), f"cmd:{cmd['id']}:uncertain")
+
+
+async def send_webhook(pool: AsyncConnectionPool, registry: Registry, hermes: HermesConnector, job: dict, cmd: dict,
+                       text: str) -> None:
+    """Release 3.3 Task 9: one signed POST to a webhook agent (connectors.webhook). The command is claimed first
+    ('sent', WEBHOOK_POSTING) together with the task's reply token, so a reclaimed lease never posts twice. A 2xx is
+    delivery: delivered_at is set and the command stays 'sent' until the reply comes (Task 10). No connection made:
+    back to 'prepared' and retried (bounded); the address rule refusing it, 401/403 or any other status: failed (the
+    status code only, never the response body); a timeout after the request was written: uncertain, not retried."""
+    name = registry.display_name(cmd["integration_id"], cmd["profile_key"])
+    title = cmd["session_title"] or "instruction"
+
+    async def failed(reconciliation: str, why: str, *, held: bool = True) -> None:
+        async with pool.connection() as conn, conn.transaction():
+            if not held:  # refused before the claim: the command is still 'prepared'
+                await _fail_send(conn, cmd, job["id"], reconciliation=reconciliation, dead_error=reconciliation)
+            elif not await _webhook_end(conn, cmd, job["id"], state="failed", reconciliation=reconciliation,
+                                        dead_error=reconciliation):
+                return  # Astra review: a reply recorded meanwhile stands
+            await notify(conn, cmd["actor_user_id"], "failure", "Message was not sent", f"{name} · {title}: {why}",
+                         _link(cmd), f"cmd:{cmd['id']}:failed")
+
+    if REPLY_BASE is None or not cmd.get("task_id"):
+        await failed("webhook: not configured" if REPLY_BASE is None else "webhook: no task",
+                     "webhook sending is not set up here. Nothing was sent.", held=False)
+        return
+    from .connectors.webhook import WebhookConnector
+
+    connector = WebhookConnector(hermes._client, **REPLY_BASE)
+    target = registry.target(cmd["integration_id"], cmd["profile_key"])
+    token, token_hash = new_reply_token()
+    async with pool.connection() as conn, conn.transaction():
+        if cmd.get("task_request_kind") == "connection_test":
+            # Astra review: a round goes out only while its test runs. The share lock waits for a test ending now
+            # (hook_routes._fail_test locks the row first), so an ended test's round is never posted.
+            live = await (await conn.execute(
+                "select 1 from webhook_tests where task_id = %s and state = 'running' for share",
+                (cmd["task_id"],))).fetchone()
+            if not live:
+                await cancel_test_round(conn, cmd["task_id"])
+                await _dead(conn, job["id"], "connection test ended")
+                return
+        claimed = await (await conn.execute(
+            "update message_commands set state = 'sent', reconciliation = %s, updated_at = now() "
+            "where id = %s and state = 'prepared' returning id", (WEBHOOK_POSTING, cmd["id"]))).fetchone()
+        if claimed:
+            await conn.execute(
+                """insert into webhook_replies (task_id, integration_id, token_hash, expires_at)
+                   values (%s, %s, %s, now() + %s)
+                   on conflict (task_id) do update set integration_id = excluded.integration_id,
+                       token_hash = excluded.token_hash, expires_at = excluded.expires_at, used_at = null,
+                       created_at = now()""",
+                (cmd["task_id"], cmd["integration_id"], token_hash, REPLY_TOKEN_TTL))
+    if not claimed:
+        async with pool.connection() as conn:
+            await _finish(conn, job["id"])
+        return
+    try:
+        async with asyncio.timeout(SEND_DEADLINE_S):  # review M2: bounded, so it never outlives the job lease
+            out = await connector.send(target, task_id=cmd["task_id"], text=text,
+                                       reply_url=connector.reply_url(target, cmd["task_id"]), reply_token=token)
+    except TimeoutError:
+        out = {"outcome": "uncertain", "status_code": None, "error": "deadline"}
+    outcome = out["outcome"]
+    # Every move below is conditional on the command this send still holds ('sent', WEBHOOK_POSTING): a reply that
+    # came first (Task 10), or a reclaimed command, is left as it is (Astra review: no read-then-write gap).
+    if outcome == "delivered":
+        async with pool.connection() as conn, conn.transaction():
+            moved = await (await conn.execute(
+                """update message_commands set native_status = 'delivered', reconciliation = 'webhook: delivered',
+                       delivered_at = coalesce(delivered_at, now()), updated_at = now()
+                   where id = %s and state = 'sent' and reconciliation = %s returning id""",
+                (cmd["id"], WEBHOOK_POSTING))).fetchone()
+            if not moved:
+                await _let_go(conn, cmd, job["id"], outcome)
+                return
+            await conn.execute("update integrations set webhook_last_ok_at = now() where id = %s",
+                               (cmd["integration_id"],))
+            await conn.execute("update tasks set execution_state = 'running', updated_at = now() where id = %s",
+                               (cmd["task_id"],))
+            await _track(conn, cmd, "sent")
+            await _finish(conn, job["id"])
+        return
+    if outcome == "uncertain":
+        async with pool.connection() as conn, conn.transaction():
+            # parked T9: a deadline can come before any connection (slow DNS), so it says "may have been sent"
+            await _webhook_uncertain(conn, registry, cmd, job["id"],
+                                     "deadline: no answer in time, the request may have been sent; not retried"
+                                     if out["error"] == "deadline" else
+                                     f"{out['error']} after the request was sent; not retried")
+        return
+    if outcome == "not_sent" and out["error"] != "address_refused" and job["attempts"] < MAX_SEND_ATTEMPTS:
+        async with pool.connection() as conn, conn.transaction():  # never connected: nothing went out
+            back = await (await conn.execute(  # parked T9: only the command this send still holds (as delivered)
+                "update message_commands set state = 'prepared', reconciliation = %s, updated_at = now() "
+                "where id = %s and state = 'sent' and reconciliation = %s returning id",
+                (f"webhook: {out['error']}", cmd["id"], WEBHOOK_POSTING))).fetchone()
+            if back:
+                await _retry(conn, job["id"], min(5 * 2 ** job["attempts"], 120), out["error"])
+            else:
+                await _let_go(conn, cmd, job["id"], outcome)
+        return
+    why = {"address_refused": "its address is not allowed (the webhook host must resolve only to allowed "
+                              "addresses). Nothing was sent.",
+           "unreachable": f"it could not be reached after {MAX_SEND_ATTEMPTS} tries. Nothing was sent."}.get(
+        out["error"]) if outcome == "not_sent" else \
+        "the webhook refused the signature or key (auth_error)." if outcome == "auth_error" else \
+        f"the webhook answered {out['error']}."
+    await failed(f"webhook: {'auth_error' if outcome == 'auth_error' else out['error']}", why)
+
+
+async def _announced_elsewhere(conn, cmd: dict) -> bool:
+    """A reply that gets no notice of its own: the planner's weekly scorecard (the weekly review's push announces it),
+    a Test connection round (the test's own pass or fail notice does) and an agent session's round 2-3 (Release 3.7
+    Task 6: shown in its Chat conversation, with the round markers)."""
+    return cmd.get("task_request_kind") in QUIET_KINDS or await _announced_by_review(conn, cmd)
+
+
+async def record_webhook_reply(conn, task_id, text: str) -> dict | None:
+    """Release 3.3 Task 10: a webhook agent's reply (POST /hooks/agent-reply/<task id>, its token already checked
+    and spent by the caller, in the caller's transaction) makes the same state changes as a Hermes run that
+    completed: the command acknowledged (and delivered: a reply is evidence it arrived), result_excerpt (1500
+    characters), full_reply for weekly_scorecard, the morning plan's item statuses, the tracker (and a Chat
+    conversation it came from), one notice. What it says is AGENT-REPORTED and untrusted: it moves only the agent's
+    own stages, never `owner` ones, and nothing in it is routed to anyone. Returns the command row, or None."""
+    row = await (await conn.execute("select message_command_id from tasks where id = %s", (task_id,))).fetchone()
+    cmd = await _command(conn, row["message_command_id"]) if row and row["message_command_id"] else None
+    if cmd is None:
+        return None
+    text = no_nul(text)
+    excerpt = text[:1500]
+    await conn.execute(
+        """update message_commands set state = 'acknowledged', native_status = 'completed',
+               reconciliation = 'webhook: replied', delivered_at = coalesce(delivered_at, now()), updated_at = now()
+           where id = %s""", (cmd["id"],))
+    await conn.execute("update run_attempts set native_state = 'completed', updated_at = now() where id = %s",
+                       (cmd["attempt_id"],))
+    await conn.execute(
+        """update tasks set execution_state = 'completed_reported', result_excerpt = %s, updated_at = now(),
+               verification_status = case when coalesce(done_by, '') <> 'owner' then 'review_required'
+               else verification_status end
+           where id = %s""", (excerpt, task_id))
+    await record_plan_reply(conn, task_id, excerpt)
+    await keep_full_reply(conn, task_id, text)
+    await conn.execute("update integrations set webhook_last_ok_at = now() where id = %s", (cmd["integration_id"],))
+    await _track(conn, cmd, "replied")
+    if not await _announced_elsewhere(conn, cmd):
+        link = {"session_id": None, "task_id": str(task_id)}
+        kind, head, link = _reply_notice(cmd, link, default=("review_required", "Task ready for your review"))
+        await notify(conn, cmd["actor_user_id"], kind, head, f"{cmd['profile_key']} · {cmd['session_title'] or 'task'}",
+                     link, f"cmd:{cmd['id']}:completed")
+    return cmd
+
+
+def _reply_text(status: dict) -> str:
     out = status.get("output")
     if isinstance(out, list):
         out = " ".join(str(p.get("text", "")) if isinstance(p, dict) else str(p) for p in out)
-    return (str(out) if out else "")[:1500]
+    return no_nul(str(out)) if out else ""
+
+
+def _excerpt(status: dict) -> str:
+    return _reply_text(status)[:1500]
+
+
+FULL_REPLY_CHARS = 16000
+
+
+def no_nul(text: str) -> str:
+    """Release 3.7 Task 1 fix (M-1): Postgres text cannot hold NUL, so one in an agent's reply would fail the whole
+    save (excerpt, full_reply, the tracker and the Chat post). Every runtime's reply is stripped of it first."""
+    return text.replace("\x00", "")
+
+
+async def keep_full_reply(conn, task_id, reply: str) -> None:
+    """Release 3.3 Task 3, widened in Release 3.7 Task 1 (spec Part 3): every task keeps its agent's whole reply (up
+    to 16000 characters, the column's cap) beside the 1500-character result_excerpt, from all three runtimes (the
+    Hermes poll, the OpenClaw dispatch, the webhook reply). Chat posts it whole; the orchestrator reads it with read_agent_reply."""
+    await conn.execute("update tasks set full_reply = %s where id = %s",
+                       (no_nul(reply)[:FULL_REPLY_CHARS], task_id))
 
 
 async def handle_poll(pool: AsyncConnectionPool, registry: Registry, hermes: HermesConnector, job: dict) -> None:
@@ -455,6 +833,7 @@ async def handle_poll(pool: AsyncConnectionPool, registry: Registry, hermes: Her
                      _excerpt(status), ok, cmd["task_id"]))
                 if ok:
                     await record_plan_reply(conn, cmd["task_id"], _excerpt(status))
+                    await keep_full_reply(conn, cmd["task_id"], _reply_text(status))
             await _track(conn, cmd, "replied" if ok else "failed")
             if ok:
                 kind, head, link = _reply_notice(
@@ -462,8 +841,9 @@ async def handle_poll(pool: AsyncConnectionPool, registry: Registry, hermes: Her
                     else ("completion_reported", "Agent replied"))
             else:
                 kind, head = "failure", f"Agent run {native}"
-            await notify(conn, cmd["actor_user_id"], kind, head, f"{cmd['profile_key']} · {title}", link,
-                         f"cmd:{cmd['id']}:{native}")
+            if not (ok and await _announced_elsewhere(conn, cmd)):
+                await notify(conn, cmd["actor_user_id"], kind, head, f"{cmd['profile_key']} · {title}", link,
+                             f"cmd:{cmd['id']}:{native}")
             await _finish(conn, job["id"])
         elif polls >= POLL_LIMIT:
             await conn.execute("update message_commands set reconciliation = 'stopped polling; run still open' "
@@ -476,6 +856,9 @@ async def handle_poll(pool: AsyncConnectionPool, registry: Registry, hermes: Her
                  timedelta(seconds=POLL_FAST if polls < 20 else POLL_SLOW), job["id"]))
     if native == "completed":
         await _vault_reply(pool, cmd)
+    if native in TERMINAL and cmd["task_id"] and cmd.get("task_session"):
+        from . import sessions
+        await sessions.after_reply(pool, registry, cmd["task_id"])  # never raises
 
 
 async def _vault_reply(pool, cmd: dict) -> None:
@@ -487,12 +870,15 @@ async def _vault_reply(pool, cmd: dict) -> None:
 
 
 async def _link_new_session(pool: AsyncConnectionPool, cmd: dict, native_session_id: str) -> dict:
-    """A dispatched task opened a new native session: project it and link command and task to it."""
+    """A dispatched task opened a new native session: project it (its start: now, when none is known yet) and link
+    command and task to it."""
     async with pool.connection() as conn, conn.transaction():
         row = await (await conn.execute(
-            """insert into sessions (integration_id, profile_key, native_session_id, source, title, synced_at)
-               values (%s, %s, %s, 'api_server', %s, now())
-               on conflict (integration_id, profile_key, native_session_id) do update set synced_at = now()
+            """insert into sessions (integration_id, profile_key, native_session_id, source, title, started_at,
+                                     synced_at)
+               values (%s, %s, %s, 'api_server', %s, now(), now())
+               on conflict (integration_id, profile_key, native_session_id) do update set synced_at = now(),
+                   started_at = coalesce(sessions.started_at, now())
                returning id""",
             (cmd["integration_id"], cmd["profile_key"], native_session_id, cmd["session_title"]))).fetchone()
         await conn.execute("update message_commands set session_id = %s where id = %s", (row["id"], cmd["id"]))
@@ -501,8 +887,9 @@ async def _link_new_session(pool: AsyncConnectionPool, cmd: dict, native_session
     return {**cmd, "session_id": row["id"], "native_session_id": native_session_id}
 
 
-async def dispatch_openclaw(pool: AsyncConnectionPool, job: dict, cmd: dict, text: str) -> None:
-    """One Nova turn through the OpenClaw CLI. The CLI has no idempotency flag, so this is never retried
+async def dispatch_openclaw(pool: AsyncConnectionPool, job: dict, cmd: dict, text: str,
+                           registry: Registry | None = None) -> None:
+    """One OpenClaw main-agent turn through the OpenClaw CLI. The CLI has no idempotency flag, so this is never retried
     automatically: a failure or timeout is surfaced to the owner instead of risking a second turn."""
     from .openclaw_cli import OpenClawError, run_agent_turn
 
@@ -512,6 +899,7 @@ async def dispatch_openclaw(pool: AsyncConnectionPool, job: dict, cmd: dict, tex
                                (cmd["task_id"],))
     try:
         result = await run_agent_turn(text, session_key=cmd["session_key"])
+        result = {**result, "text": no_nul(result["text"])}  # also kept in raw_result (jsonb holds no \u0000)
         state, native, excerpt, error = "acknowledged", "completed", result["text"], None
     except OpenClawError as exc:
         result, error = exc.raw, str(exc)
@@ -540,10 +928,13 @@ async def dispatch_openclaw(pool: AsyncConnectionPool, job: dict, cmd: dict, tex
                  (result or {}).get("runId"), state == "acknowledged", cmd["task_id"]))
             if state == "acknowledged":
                 await record_plan_reply(conn, cmd["task_id"], excerpt[:1500])
+                await keep_full_reply(conn, cmd["task_id"], excerpt)
         if state != "uncertain":  # an unknown outcome stays 'sent' until someone looks
             await _track(conn, cmd, "replied" if state == "acknowledged" else "failed")
         what = "message" if in_session else "task"
-        if state == "acknowledged" and in_session:
+        if state == "acknowledged" and await _announced_elsewhere(conn, cmd):
+            pass  # the weekly review's push announces it; a session round is shown in Chat
+        elif state == "acknowledged" and in_session:
             await notify(conn, cmd["actor_user_id"], "completion_reported", f"{agent} replied",
                          f"{env} · {agent} · {title}", link, f"cmd:{cmd['id']}:completed")
         elif state == "acknowledged":
@@ -558,6 +949,9 @@ async def dispatch_openclaw(pool: AsyncConnectionPool, job: dict, cmd: dict, tex
         await _finish(conn, job["id"])
     if state == "acknowledged":
         await _vault_reply(pool, cmd)
+    if state != "uncertain" and registry is not None and cmd["task_id"] and cmd.get("task_session"):
+        from . import sessions
+        await sessions.after_reply(pool, registry, cmd["task_id"])  # never raises; the tick catches up anyway
 
 
 # --- email sends (release 3 Task 4) --------------------------------------------------------------------------------
@@ -810,7 +1204,7 @@ async def _give_up_send(conn, job: dict, error: str) -> None:
 
 async def tracker_sweep(pool: AsyncConnectionPool, registry: Registry, now: datetime | None = None) -> dict:
     """Orchestrator instructions (never their status checks, never morning plan tasks: the 18:00 run asks about
-    those) delivered ('sent') with no reply for 2 h: the first
+    those; never an agent session's round 2-3, which has its own 20-minute wait) delivered ('sent') with no reply for 2 h: the first
     time, send the agent the fixed task_status request into the instruction's own conversation (itself created with
     nudge_count = 1, so it is never checked on); after that, or when that is not possible (an approved card, no
     linked conversation yet, agent unreachable), mark the instruction stuck and tell the owner."""
@@ -822,7 +1216,9 @@ async def tracker_sweep(pool: AsyncConnectionPool, registry: Registry, now: date
     async with pool.connection() as conn:
         due = await (await conn.execute(
             """select id from tasks where origin = 'orchestrator' and tracker_state = 'sent' and nudge_of is null
-                   and items is null and updated_at < %s order by updated_at""", (cutoff,))).fetchall()
+                   and items is null and coalesce(request_kind, '') not in ('session_round', 'session_summary')
+                   and updated_at < %s
+               order by updated_at""", (cutoff,))).fetchall()
     for d in due:
         async with pool.connection() as conn, conn.transaction():
             # Re-check under a row lock so two sweeps never nudge (or notify) the same instruction twice.
@@ -831,7 +1227,8 @@ async def tracker_sweep(pool: AsyncConnectionPool, registry: Registry, now: date
                           c.updated_at as command_updated_at, c.reconciliation as command_reconciliation from tasks t
                        join message_commands c on c.id = t.message_command_id
                    where t.id = %s and t.origin = 'orchestrator' and t.tracker_state = 'sent' and t.nudge_of is null
-                     and t.items is null and t.updated_at < %s
+                     and t.items is null and coalesce(t.request_kind, '') not in ('session_round', 'session_summary')
+                     and t.updated_at < %s
                    for update of t skip locked""", (d["id"], cutoff))).fetchone()
             if not t:
                 continue
@@ -877,6 +1274,7 @@ async def tracker_sweep(pool: AsyncConnectionPool, registry: Registry, now: date
                     else f"{title}: no reply, and its run is still open, so no status check was sent." if running \
                     else f"{title}: no reply, and the agent can't be reached for a status check."
                 await post_agent_event(conn, t["id"], "stuck", body)
+                await notify_members(conn, registry, t["integration_id"], t["profile_key"], t["id"], "stuck")
                 await notify(conn, t["owner_user_id"], "failure",
                              f"{registry.display_name(t['integration_id'], t['profile_key'])} is stuck", body,
                              {"task_id": str(t["id"]), "thread_id": str(t["thread_id"]) if t["thread_id"] else None},

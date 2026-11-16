@@ -2,8 +2,10 @@
 // their signed `payload` (never `instructions`, which sits outside the signed digest).
 import {
   agentOf, companyOf, type EmailPayload, type Integration, type MorningPlanPayload, type PlaybookPayload, type Proposal,
+  type WeeklyPlanPayload, type WeeklyVenture,
 } from "./api";
 import { orchName } from "./orchestrator.ts";
+import { planAgentNames } from "./ventureText";
 
 const strs = (v: unknown): string[] | null => (Array.isArray(v) && v.every((x) => typeof x === "string") ? v : null);
 const str = (v: unknown): string | null => (typeof v === "string" ? v : null);
@@ -41,10 +43,28 @@ export function planOf(p: Proposal): MorningPlanPayload | null {
   return { date: x.date, agents, separate_cards: strs(x.separate_cards) ?? [] };
 }
 
+/** Release 3.3: the Weekly plan card's payload, or null when it is not the expected shape (it cannot be approved). */
+export function weeklyOf(p: Proposal): WeeklyPlanPayload | null {
+  const x = (p.payload ?? {}) as Record<string, unknown>;
+  if (!Array.isArray(x.ventures) || typeof x.week_start !== "string") return null;
+  const ventures = x.ventures.filter((v): v is WeeklyVenture => typeof v === "object" && v !== null
+    && typeof (v as { venture_id?: unknown }).venture_id === "string" && typeof (v as { title?: unknown }).title === "string"
+    && Array.isArray((v as { items?: unknown }).items));
+  return { week_start: x.week_start, drafted_by: x.drafted_by === "planner" ? "planner" : "loki", ventures,
+    separate_cards: strs(x.separate_cards) ?? [], notes: strs(x.notes) ?? [],
+    // Older cards stored `unplanned` as titles only: kept for the "no items proposed" line, with no venture id
+    // (so "Add items" cannot pick them).
+    unplanned: Array.isArray(x.unplanned) ? x.unplanned.map((u) => typeof u === "string" ? { venture_id: "", title: u } : u)
+      .filter((u): u is { venture_id: string; title: string } =>
+        typeof u === "object" && u !== null && typeof (u as { venture_id?: unknown }).venture_id === "string"
+        && typeof (u as { title?: unknown }).title === "string") : [] };
+}
+
 export const kindOf = (p: Proposal) => p.kind ?? "agent_message";
 
 export const KIND_LABEL: Record<string, string> = {
   agent_message: "Approval", email_send: "Send email", playbook: "Playbook", morning_plan: "Morning plan", reminder: "Reminder",
+  weekly_plan: "Weekly plan", connect: "Connect",
 };
 
 const itemCount = (plan: MorningPlanPayload) => plan.agents.reduce((n, a) => n + a.diff_items.length, 0);
@@ -63,8 +83,15 @@ export function cardSummary(p: Proposal, integrations: Integration[]): { eyebrow
   if (kind === "morning_plan") {
     const plan = planOf(p);
     if (!plan) return { eyebrow: "Morning plan · 07:00", title: p.title, sub: "" };
-    return { eyebrow: "Morning plan · 07:00", title: `Today's changes for ${plural(plan.agents.length, "agent")}`,
-      sub: `${plan.agents.map((a) => a.agent).join(", ")} · ${plural(itemCount(plan), "change")}` };
+    const names = planAgentNames(plan.agents);  // Release 3.7 Task 5: a shared agent's entries name it once
+    return { eyebrow: "Morning plan · 07:00", title: `Today's changes for ${plural(names.length, "agent")}`,
+      sub: `${names.join(", ")} · ${plural(itemCount(plan), "change")}` };
+  }
+  if (kind === "weekly_plan") {
+    const w = weeklyOf(p);
+    const items = w ? w.ventures.reduce((n, v) => n + v.items.length, 0) : 0;
+    return { eyebrow: "Weekly plan · Fri 17:00", title: p.title,
+      sub: w ? `${w.drafted_by === "planner" ? "Proposed by the planner" : `Drafted by ${orchName()}; planner not available`} · ${plural(w.ventures.length, "venture")} · ${plural(items, "item")}` : "" };
   }
   if (kind === "playbook") {
     const pb = playbookOf(p);
@@ -73,6 +100,11 @@ export function cardSummary(p: Proposal, integrations: Integration[]): { eyebrow
     return { eyebrow: `Playbook · ${pb.agent}${company ? ` · ${company}` : ""}`,
       title: pb.previous_text === null ? `Approve ${pb.agent}'s normal day` : `Change ${pb.agent}'s normal day`,
       sub: `${pb.base_version === null ? "Version 1" : `Replaces version ${pb.base_version}`} · drafted by ${orchName()}` };
+  }
+  if (kind === "connect") {  // Release 3.4: a Connect card names a service, never an agent
+    const left = p.expires_in_s ?? Math.max(0, (new Date(p.expires_at).getTime() - Date.now()) / 1000);
+    return { eyebrow: "Connect · outside service", title: p.title,
+      sub: `Needs your API key and a passkey check · expires in ${left >= 3600 ? `${Math.round(left / 3600)}h` : `${Math.max(1, Math.round(left / 60))}m`}` };
   }
   const { agent, company } = agentOf(p, integrations);
   const left = p.expires_in_s ?? Math.max(0, (new Date(p.expires_at).getTime() - Date.now()) / 1000);

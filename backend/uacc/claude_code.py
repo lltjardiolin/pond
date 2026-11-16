@@ -11,6 +11,11 @@ Release 3.1: a Chat turn with images attached runs `--input-format stream-json -
 --verbose` and gets one user message on stdin holding the prompt and a base64 image block per image (never a file,
 never a tool; `--tools ""` stays). The stream's init event lists the tools the session has: anything but the Pond
 bridge's own ends the reply and is logged with the stable prefix "claude lock-down:".
+
+Release 3.6 Task 3: the orchestrator's acting turns run stream-json too (`--include-partial-messages`, added for the orchestrator only, so
+Chat's argv and lockdown() are unchanged). Every stream-json run is read line by line and checked as each event
+arrives (Watch): a tool beyond the bridge's in the init list, or a tool_use / server_tool_use naming anything but an
+allowed Pond tool, kills the CLI's process group at once (LockdownError); a result with no init event fails closed.
 """
 import base64
 import asyncio
@@ -53,6 +58,11 @@ IMAGE_SIDE = 8000
 
 class ClaudeCodeError(Exception):
     pass
+
+
+class LockdownError(ClaudeCodeError):
+    """The session broke (or could not be checked against) the lock-down: something may have run outside the Pond
+    bridge, so the orchestrator's backup model never answers in its place (Release 3.5 Task 5 fix 1)."""
 
 
 @dataclass(frozen=True)
@@ -144,8 +154,13 @@ def render_prompt(history: list[dict], prompt: str) -> str:
 
 
 async def _run_cli(argv: list[str], env: dict, cwd: str, stdin: bytes,
-                   timeout_s: float | None = None, sink: dict | None = None) -> tuple[bytes, bytes]:
-    """Run the CLI to its end. sink (the probe): gets the exit code and the raw stdout."""
+                   timeout_s: float | None = None, sink: dict | None = None,
+                   watch=None) -> tuple[bytes, bytes]:
+    """Run the CLI to its end. sink (the probe): gets the exit code and the raw stdout. watch (a stream-json run,
+    Release 3.6 Task 3): the output is read line by line and each event goes to watch(event) as it arrives; when
+    it raises (a lock-down breach) the CLI's process group is killed at once."""
+    if watch is not None:
+        return await _run_watched(argv, env, cwd, stdin, timeout_s or TIMEOUT_S, sink, watch)
     proc = await asyncio.create_subprocess_exec(
         *argv, cwd=cwd, env=env, stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE, start_new_session=True)
@@ -161,6 +176,136 @@ async def _run_cli(argv: list[str], env: dict, cwd: str, stdin: bytes,
     except asyncio.CancelledError:  # a cancelled turn must not leave the CLI (and its bridge) running
         _kill_group(proc.pid)
         raise
+
+
+async def _run_watched(argv: list[str], env: dict, cwd: str, stdin: bytes, timeout_s: float, sink: dict | None,
+                       watch) -> tuple[bytes, bytes]:
+    """_run_cli for stream-json, modelled on codex_engine._run_cli: stdout read line by line, each event checked by
+    watch() on arrival, stderr drained beside it. The process group (the CLI and its bridge) is killed in `finally`:
+    after a breach, a timeout, a cancel (Stop) and the CLI's own exit alike."""
+    proc = await asyncio.create_subprocess_exec(
+        *argv, cwd=cwd, env=env, stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE, start_new_session=True, limit=LINE_LIMIT)
+    out, err = bytearray(), bytearray()
+
+    async def drain_stderr() -> None:
+        while chunk := await proc.stderr.read(65536):
+            err.extend(chunk)
+
+    async def write() -> None:  # beside the reader (final fix M5), as communicate() does: no pipe can fill up
+        try:
+            proc.stdin.write(stdin)
+            await proc.stdin.drain()
+            proc.stdin.close()
+        except (BrokenPipeError, ConnectionResetError):  # exited before reading the prompt: its output says why
+            log.warning("claude closed stdin early (exit pending); reading its output")
+
+    async def read() -> None:
+        while line := await proc.stdout.readline():
+            out.extend(line)
+            try:
+                event = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(event, dict):
+                watch(event)
+        await proc.wait()
+
+    stderr_task = asyncio.create_task(drain_stderr())
+    writer = asyncio.create_task(write())
+    reader = asyncio.create_task(read())
+    try:
+        done, _ = await asyncio.wait({reader}, timeout=timeout_s)
+        if reader not in done:
+            raise ClaudeCodeError("Claude Code timed out")
+        try:
+            reader.result()
+        except (ValueError, asyncio.LimitOverrunError):  # a line over LINE_LIMIT: never checked, so fail closed
+            log.error("%s a stream line over %d bytes could not be checked; process killed", LOCKDOWN_LOG,
+                      LINE_LIMIT)
+            raise LockdownError("Claude's session could not be checked. The reply was stopped.") from None
+        except ConnectionError as exc:  # a closed pipe
+            log.warning("claude output unreadable: %s; stderr: %s", type(exc).__name__,
+                        bytes(err[-300:]).decode("utf-8", "replace"))
+            raise ClaudeCodeError("Claude Code failed. Details are in the server log.") from None
+    finally:
+        _kill_group(proc.pid)
+        for task in (reader, writer):
+            if not task.done():
+                task.cancel()
+        await asyncio.gather(reader, writer, return_exceptions=True)
+        if proc.returncode is None:
+            # what is left on stdout is read away, so the pipe closes and wait() can return
+            async def discard() -> None:
+                while await proc.stdout.read(65536):
+                    pass
+            try:
+                await asyncio.wait_for(discard(), 5)
+            except (TimeoutError, ConnectionError, ValueError):
+                pass
+            await proc.wait()
+        try:
+            await asyncio.wait_for(asyncio.shield(stderr_task), 5)
+        except TimeoutError:
+            stderr_task.cancel()
+        if sink is not None:
+            sink.update(returncode=proc.returncode, stdout=bytes(out))
+    return bytes(out), bytes(err)
+
+
+class Watch:
+    """The live lock-down check of one stream-json run (Release 3.6 Task 3), one event at a time: the init event's
+    tools may only be the Pond bridge's (of those only `allowed`, when given); every *_tool_use block (tool_use,
+    server_tool_use, mcp_tool_use...), in an assistant message or a partial content_block_start, must name an
+    allowed Pond tool; a result with no init event before it fails closed. A breach raises LockdownError (the runner
+    then kills the CLI). With a live TextOut (`text`), partial text deltas (--include-partial-messages) become the
+    turn's live text, one message per model round."""
+
+    def __init__(self, allowed: frozenset | None, text=None):
+        self.allowed, self.text, self.seen_init = allowed, text, False
+        self.prefix = f"mcp__{BRIDGE}__"
+
+    def _ok(self, name) -> bool:
+        return isinstance(name, str) and name.startswith(self.prefix) and (
+            self.allowed is None or name[len(self.prefix):] in self.allowed)
+
+    def _tool_block(self, block) -> None:
+        # any *_tool_use type (tool_use, server_tool_use, mcp_tool_use, a future one) is a tool use
+        if isinstance(block, dict) and str(block.get("type", "")).endswith("tool_use") \
+                and not self._ok(block.get("name")):
+            log.error("%s %s %r in the event stream; process killed", LOCKDOWN_LOG, block.get("type"),
+                      str(block.get("name")))
+            raise LockdownError("Claude tried to use a tool it is not allowed. The reply was stopped.")
+
+    def __call__(self, event: dict) -> None:
+        kind = event.get("type")
+        if kind == "system" and event.get("subtype") == "init":
+            self.seen_init = True
+            tools = event.get("tools") if isinstance(event.get("tools"), list) else []
+            if extra := sorted(str(t) for t in tools if not self._ok(t)):
+                log.error("%s tools beyond the Pond bridge in the session: %s", LOCKDOWN_LOG, extra)
+                raise LockdownError("Claude had a tool it is not allowed. The reply was stopped.")
+        elif kind == "assistant":
+            content = (event.get("message") or {}).get("content") if isinstance(event.get("message"), dict) else None
+            for block in content if isinstance(content, list) else []:
+                self._tool_block(block)
+        elif kind == "stream_event" and isinstance(event.get("event"), dict):
+            inner = event["event"]
+            if inner.get("type") == "content_block_start":
+                self._tool_block(inner.get("content_block"))
+            elif inner.get("type") == "content_block_delta" and self.text is not None:
+                delta = inner.get("delta") if isinstance(inner.get("delta"), dict) else {}
+                if delta.get("type") == "text_delta" and isinstance(delta.get("text"), str):
+                    self.text.delta(delta["text"])
+            elif inner.get("type") in ("message_start", "message_stop") and self.text is not None:
+                self.text.end()
+        elif kind == "result":
+            if not self.seen_init:
+                log.error("%s no init event before the result: the session's tools were not checked",
+                          LOCKDOWN_LOG)
+                raise LockdownError("Claude's session could not be checked. The reply was stopped.")
+            if self.text is not None:
+                self.text.end()
 
 
 def _kill_group(pid: int) -> None:
@@ -215,12 +360,12 @@ def _parse_stream(stdout: bytes, stderr: bytes, allowed: frozenset | None) -> di
                 allowed is None or t[len(prefix):] in allowed)))
             if extra:
                 log.error("%s tools beyond the Pond bridge in the session: %s", LOCKDOWN_LOG, extra)
-                raise ClaudeCodeError("Claude had a tool it is not allowed. The reply was stopped.")
+                raise LockdownError("Claude had a tool it is not allowed. The reply was stopped.")
         elif event.get("type") == "result" and result is None:
             if not seen_init:
                 log.error("%s no init event before the result: the session's tools were not checked",
                           LOCKDOWN_LOG)
-                raise ClaudeCodeError("Claude's session could not be checked. The reply was stopped.")
+                raise LockdownError("Claude's session could not be checked. The reply was stopped.")
             result = event
     if result is None:
         raise _unparsable(stdout, stderr)
@@ -288,10 +433,15 @@ def mcp_config(sock_path: str, toolset: str = "agent") -> dict:
     return {"mcpServers": {BRIDGE: bridge_server(sock_path, toolset)}}
 
 
-def build_agent_argv(model: str, system_prompt: str, mcp_config: dict, *, stream: bool = False) -> list[str]:
-    """build_argv's lockdown (no built-in tools, restricted, no settings or slash commands) plus only our bridge."""
-    return build_argv(model, system_prompt, stream=stream) + ["--mcp-config", json.dumps(mcp_config),
-                                                              "--allowedTools", f"mcp__{BRIDGE}"]
+def build_agent_argv(model: str, system_prompt: str, mcp_config: dict, *, stream: bool = False,
+                     live: bool = False) -> list[str]:
+    """build_argv's lockdown (no built-in tools, restricted, no settings or slash commands) plus only our bridge.
+    live (the orchestrator, Release 3.6 Task 3): stream-json with partial messages, for the live answer text. It is added here,
+    never in build_argv's shared part, so Chat's argv and lockdown() (the image probe's pin) stay as they are."""
+    if live and not stream:
+        raise ValueError("live output needs stream-json")
+    return build_argv(model, system_prompt, stream=stream) + (["--include-partial-messages"] if live else []) + [
+        "--mcp-config", json.dumps(mcp_config), "--allowedTools", f"mcp__{BRIDGE}"]
 
 
 _TOOL_SERVERS: dict[int, tuple[set, dict]] = {}  # id(server) -> (running handler tasks, call budget)
@@ -367,12 +517,16 @@ async def stop_tools_server(server: asyncio.AbstractServer) -> None:
 
 async def run_agent(model: str, system_prompt: str, history: list[dict], prompt: str, ctx, *,
                     oauth_token: str | None, toolset: str = "agent", allowed: frozenset | None = None,
-                    timeout_s: float | None = None, images: list[Image] | tuple = ()):
+                    timeout_s: float | None = None, images: list[Image] | tuple = (), live: bool = False):
     """One acting turn on the subscription: the CLI may call the app's tools (and only those) through the bridge.
     `toolset` names the set the bridge lists and `allowed` the set the socket runs (the Chat tab passes "chat" and
     agent_tools.CHAT_TOOLS); `timeout_s` defaults to TIMEOUT_S. `images` (Chat) go in a stream-json user message.
-    Cancelling the task kills the CLI's process group."""
+    `live` (the orchestrator, Release 3.6 Task 3): stream-json in and out with partial messages; the answer text goes to the
+    turn's viewers as it is written (orch_runs.TextOut). Every stream-json run (live, or Chat with images) is
+    checked event by event as it arrives (Watch) and killed on a breach. Cancelling the task kills the CLI's
+    process group."""
     from .agent_loop import TurnResult, _stopped
+    from .orch_runs import TextOut
 
     workdir = tempfile.mkdtemp(prefix="uacc-cc-")  # 0700
     server = None
@@ -382,10 +536,12 @@ async def run_agent(model: str, system_prompt: str, history: list[dict], prompt:
         server = await start_tools_server(ctx, sock, budget, allowed=allowed)
         env = _token_env(_base_env() | {"UACC_TOOLS_SOCK": sock}, oauth_token, workdir)
         text = render_prompt(history, prompt)
-        stream = bool(images)
-        cli = (build_agent_argv(model, system_prompt, mcp_config(sock, toolset), stream=stream), env, workdir,
-               stream_input(text, list(images)) if stream else text.encode())
-        stdout, stderr = await (_run_cli(*cli) if timeout_s is None else _run_cli(*cli, timeout_s=timeout_s))
+        stream = live or bool(images)
+        cli = (build_agent_argv(model, system_prompt, mcp_config(sock, toolset), stream=stream, live=live), env,
+               workdir, stream_input(text, list(images)) if stream else text.encode())
+        kw = ({} if timeout_s is None else {"timeout_s": timeout_s}) | (
+            {"watch": Watch(allowed, TextOut(ctx) if live else None)} if stream else {})
+        stdout, stderr = await _run_cli(*cli, **kw)
     finally:
         try:
             if server is not None:

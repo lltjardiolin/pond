@@ -1,16 +1,37 @@
 """Runtime settings. Everything comes from UACC_* environment variables or a .env file."""
+import logging
 import os
+import re
 from functools import lru_cache
 from pathlib import Path
 
 from psycopg.conninfo import make_conninfo
-from pydantic import AliasChoices, Field
+from pydantic import AliasChoices, Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+log = logging.getLogger("uacc.config")
 
 ROOT = Path(__file__).resolve().parents[2]
 # Production (dedicated `uacc` user) keeps config and secrets outside the code tree, e.g. /etc/uacc and /var/lib/uacc.
 ENV_FILE = Path(os.environ.get("UACC_ENV_FILE", ROOT / ".env"))
 SECRETS_DIR = Path(os.environ.get("UACC_SECRETS_DIR", ROOT / ".secrets"))
+# Release 3.6.2 Task 3: public_url must be a plain https origin, https://<host>[:port] with an optional trailing "/".
+# The host is DNS labels (letters, digits, inner hyphens) separated by dots: no "=", "_", spaces, userinfo, path, query
+# or fragment. A joined env line ("...comUACC_PUSH_ENABLED=true", 15 Nov 2026) fails this. Unset (empty, the default):
+# no public host, so the Claude / ChatGPT connector and public webhook replies are off until you set UACC_PUBLIC_URL.
+PUBLIC_URL_DEFAULT = ""
+_LABEL = r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?"
+_PUBLIC_ORIGIN = re.compile(rf"https://{_LABEL}(?:\.{_LABEL})*(?::(\d{{1,5}}))?/?")
+
+
+def public_url_problem(value: str) -> str | None:
+    """Why value is not a plain https origin, or None when it is."""
+    m = _PUBLIC_ORIGIN.fullmatch(value)
+    if m is None or (m.group(1) is not None and not 0 < int(m.group(1)) <= 65535):
+        return "is not a plain https origin"
+    return None
+
+
 def _node_bin() -> Path:
     """UACC_NODE_BIN, else the newest nvm Node 24 that has openclaw (a fixed path broke on each Node patch bump)."""
     if os.environ.get("UACC_NODE_BIN"):
@@ -32,6 +53,17 @@ class Settings(BaseSettings):
     database_admin_url: str = "postgresql://uacc@127.0.0.1:5435/uacc"
     database_admin_password_file: Path = SECRETS_DIR / "pg_password"
     integrations_file: Path = ROOT / "config" / "integrations.json"
+    # Release 3.4 Task 7: the curated connector catalog (uacc.catalog); a missing file offers no connectors.
+    connectors_path: Path = ROOT / "config" / "connectors.json"
+    # Where the app writes per-person connector keys (<secrets_dir>/connectors/<id>-<user>.vault, uacc.connect).
+    secrets_dir: Path = SECRETS_DIR
+    # Release 3.3: base URLs must be localhost or a name in this tailnet (`<host>.<suffix>`, registry.base_url_problem);
+    # never "any .ts.net", since other tailnets' Funnel names resolve publicly. Empty (the default): localhost and
+    # loopback/tailnet IP literals only; set UACC_TAILNET_SUFFIX to your tailnet's MagicDNS suffix.
+    tailnet_suffix: str = ""
+    # Release 3.3 Task 9: the only hosts outside the tailnet a `webhook` agent's URL may name, matched exactly (no
+    # wildcards); each must resolve only to public addresses, checked at every connection (uacc.outbound).
+    webhook_hosts: list[str] = []
 
     # WebAuthn relying party. rp_id is the bare hostname; origin includes scheme and port.
     rp_id: str = "localhost"
@@ -53,7 +85,7 @@ class Settings(BaseSettings):
     # {public_url}/mcp. Redirect URIs are matched exactly, at registration and again at authorize. The claude.ai
     # callback is verified against a live registration (2026-11-09). The claude.com and chatgpt.com values
     # are NOT verified against the providers' docs; if one is wrong, that client's registration fails closed.
-    public_url: str = "https://pond.example.com"
+    public_url: str = PUBLIC_URL_DEFAULT
     connector_enabled: bool = False
     connector_redirect_uris: list[str] = [
         "https://claude.ai/api/mcp/auth_callback",
@@ -141,6 +173,28 @@ class Settings(BaseSettings):
             password = self.database_password_file.read_text().strip()
             return make_conninfo(self.database_url, password=password)
         return self.database_url
+
+    @field_validator("public_url", mode="after")
+    @classmethod
+    def _plain_public_url(cls, value: str) -> str:
+        """Release 3.6.2 Task 3: empty (or only spaces) means unset. A malformed value does not stop the app (it is a
+        public-only setting): one ERROR line (at most the first 60 characters of the value) and it is left unset. A
+        trailing "/" is trimmed."""
+        value = value.strip()
+        if not value:
+            return PUBLIC_URL_DEFAULT
+        if problem := public_url_problem(value):
+            log.error('UACC_PUBLIC_URL %s ("%s"); the public URL is left unset', problem, value[:60])
+            return PUBLIC_URL_DEFAULT
+        return value.rstrip("/")
+
+    @model_validator(mode="after")
+    def _connector_needs_public_url(self):
+        """The connector lives on the public host: with UACC_PUBLIC_URL unset it stays off (one ERROR line)."""
+        if self.connector_enabled and not self.public_url:
+            log.error("UACC_CONNECTOR_ENABLED is set but UACC_PUBLIC_URL is not; the connector stays off")
+            self.connector_enabled = False
+        return self
 
 
 @lru_cache

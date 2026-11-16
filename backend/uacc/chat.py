@@ -1,4 +1,4 @@
-"""Release 2.1: the Chat tab. The owner talks with Claude and ChatGPT on his own subscriptions; they can tag each other.
+"""Release 2.1: the Chat tab. The owner talks with Claude and ChatGPT on their own subscriptions; they can tag each other.
 
 A message from the owner starts a chain of replies, run as one background task per conversation (single flight). Each
 reply is a row in chat_messages that is 'generating' while the engine runs and ends 'done', 'stopped' or 'error'.
@@ -27,6 +27,7 @@ from typing import NamedTuple, TypedDict
 from uuid import UUID
 
 from . import agent_tools, attachments, instance, claude_code, codex_engine, codex_login, orchestrator, policy, vault
+from .connectors import apollo
 from .orchestrator import Evidence, _esc
 
 log = logging.getLogger("uacc.chat")
@@ -140,12 +141,13 @@ def handoff(engine: str, reply: str) -> str | None:
 
 
 # --- agent and the orchestrator tags (Release 3.1 Task 8, spec 15.6) --------------------------------------------------------
-# The owner tags a registry main agent (@atlas, @nova, @juno; Remy once registered) or @orchestrator in his own message. Only a
+# The owner tags a registry main agent (@atlas, @nova, @juno; Remy once registered) or @orchestrator in their own message. Only a
 # message with role 'owner' routes, and only tags outside code and quotes. The app handles it, no model in the loop:
 # a fixed request said plainly sends the fixed template free (policy.chat_request); anything else is an agent_message
 # card made by agent_tools.make_agent_card, the path the orchestrator's message_agent uses. @orchestrator asks the orchestrator. A tag anywhere else
 # (an engine reply, an agent reply, an orchestrator answer, a file) is inert text: the API lists it so the screen can offer it
-# as a chip that prefills the owner's composer. @zed is not a registry agent and stays plain text.
+# as a chip that prefills the owner's composer. @zed is not a registry agent and stays plain text; a registered webhook
+# agent routes like any other (Release 3.6.1).
 
 ORCH_TAG = instance.orchestrator_tag()  # @<tag> in the owner's message asks the orchestrator
 OVERLAP_CHARS = 80             # verbatim characters from one untrusted source that taint the owner's message
@@ -157,7 +159,7 @@ CHAT_CARD_REASON = "You wrote this in Chat; a message in your own words goes to 
 NOTHING_TO_SEND = "Nothing to send: write what {name} should do after the tag."
 LOKI_BUSY = f"{instance.orchestrator()} is answering another question; ask again when it is done."
 AGENT_FAILED = "Something went wrong, so this could not be handled for {name}; nothing was sent to {name}. Try again."
-SPEAKERS = {"loki": instance.orchestrator()}  # the role id stays "loki" (database)
+SPEAKERS = {"loki": instance.orchestrator(), "session": "Pond"}  # the role id stays "loki" (database); Release 3.7 Task 6: round markers and session notes
 _ANY_TAG = re.compile(r"(?<![\w@./-])@([A-Za-z][\w-]*)(?![\w-])")
 _QUOTE_MARK = re.compile(r"^\s*(?:>\s?)+")
 _STRIP_TAG = r"(?<![\w@./-])@(?:{names})(?![\w-])(?:['’]s)?[,:]?"
@@ -187,7 +189,7 @@ def agent_tags(text: str, registry) -> Tags:
 
 
 def strip_tags(text: str, registry) -> str:
-    """The owner's instruction: his text without its agent, the orchestrator and engine tags (only where they route: outside code and
+    """The owner's instruction: their text without its agent, the orchestrator and engine tags (only where they route: outside code and
     quotes; a quoted line keeps its words, tags included), spaces tidied."""
     names = sorted({*registry.main_agents(), ORCH_TAG, *ENGINES}, key=len, reverse=True)
     rx = re.compile(_STRIP_TAG.format(names="|".join(re.escape(n) for n in names)), re.IGNORECASE)
@@ -297,13 +299,41 @@ async def overlap_hits(text: str, rows: list[dict]) -> set:
 
 
 def _source_taint(kind: str, row: dict, registry) -> tuple[list[str], str]:
-    """The taint and the card's "Suggested after reading" detail for one quoted or copied source."""
+    """The taint and the card's "Suggested after reading" detail for one quoted or copied source. An orchestrator answer
+    whose turn read email or Apollo, or an engine reply in a conversation that holds one (row["outside"], from
+    source_origins), adds "chat:email" / "chat:apollo" (Release 3.4 Task 6 fix round 1)."""
     if kind == "attachment":
         return [CHAT_TAINT], f'Chat (attachment "{row["name"]}")'
     who = speaker(row, registry)
+    derived = agent_tools.derived_labels(CHAT_TAINT, row.get("outside") or [])
     if row["role"] == "agent":
-        return [CHAT_TAINT, f"agent:{who.lower()}"], f"Chat ({who})"
-    return [CHAT_TAINT], f"Chat ({who})"
+        return [CHAT_TAINT, f"agent:{who.lower()}", *derived], f"Chat ({who})"
+    return [CHAT_TAINT, *derived], f"Chat ({who})"
+
+
+async def conversation_origins(conn, conv_id) -> list[str]:
+    """The email/Apollo origins anything in this conversation carries: the turns behind its orchestrator answers and the
+    taint of the owner's own messages (a quote of such an answer). An engine reads the whole conversation, so its replies
+    (and a document it saves) carry them too."""
+    rows = await (await conn.execute(
+        """select t.tainted_by as taint from chat_messages m join orchestrator_turns t on t.id = m.loki_turn_id
+           where m.conversation_id = %s
+           union all
+           select m.tainted_by from chat_messages m where m.conversation_id = %s and m.role = 'owner'""",
+        (conv_id, conv_id))).fetchall()
+    return agent_tools.outside_origins([t for r in rows for t in r["taint"] or []])
+
+
+async def _with_origins(conn, conv_id, row: dict) -> dict:
+    """A quoted or copied message with its email/Apollo origins: an orchestrator answer's from its own turn, an engine
+    reply's from the whole conversation (fail closed), none for an agent's reply or an attachment."""
+    if row.get("role") == "loki" and row.get("loki_turn_id"):
+        t = await (await conn.execute("select tainted_by from orchestrator_turns where id = %s",
+                                      (row["loki_turn_id"],))).fetchone()
+        return {**row, "outside": agent_tools.outside_origins((t or {}).get("tainted_by"))}
+    if row.get("role") in ENGINES:
+        return {**row, "outside": await conversation_origins(conn, conv_id)}
+    return row
 
 
 async def taint_sources(conn, conv_id, user_id, attachment_ids=()) -> list[dict]:
@@ -312,10 +342,11 @@ async def taint_sources(conn, conv_id, user_id, attachment_ids=()) -> list[dict]
     (("message"|"attachment", id)), `kind` and the row itself."""
     out = []
     for m in await (await conn.execute(
-            """select id, role, text, agent_integration_id, agent_profile_key from chat_messages
+            """select id, role, text, agent_integration_id, agent_profile_key, loki_turn_id from chat_messages
                where conversation_id = %s and role <> 'owner' and status = 'done' order by created_at, id""",
             (conv_id,))).fetchall():
-        out.append({"key": ("message", str(m["id"])), "kind": "message", "text": m["text"], "row": m})
+        out.append({"key": ("message", str(m["id"])), "kind": "message", "text": m["text"],
+                    "row": await _with_origins(conn, conv_id, m)})
     for a in await (await conn.execute(
             """select id, name, text from chat_attachments where conversation_id = %s and user_id = %s
                and (message_id is not null or id = any(%s::uuid[])) order by created_at, id""",
@@ -326,9 +357,9 @@ async def taint_sources(conn, conv_id, user_id, attachment_ids=()) -> list[dict]
 
 async def message_taint(conn, conv_id, user_id, quotes: list, registry, *, rows: list[dict],
                         hits: set) -> tuple[list[str], list[str]]:
-    """The owner's words are his own instruction (not tainted by themselves). They carry `chat` when he used Quote on an
+    """The owner's words are their own instruction (not tainted by themselves). They carry `chat` when they used Quote on an
     engine reply, an attachment, an agent reply or an orchestrator answer of this conversation (`quotes`, the composer's
-    context), or when 80+ characters of one of those are in his text verbatim (`hits`, from overlap_hits over
+    context), or when 80+ characters of one of those are in their text verbatim (`hits`, from overlap_hits over
     `rows`, computed before the conversation is locked); an agent's reply adds agent:<name>. A quoted source not in
     `rows` (posted meanwhile) is looked up here. Returns (tainted_by, detail lines for the card)."""
     quoted = {(q.get("kind"), str(q.get("id"))) for q in quotes or [] if isinstance(q, dict)}
@@ -344,8 +375,9 @@ async def message_taint(conn, conv_id, user_id, quotes: list, registry, *, rows:
     for kind, ref in missing:
         if kind == "message":
             row = await (await conn.execute(
-                """select id, role, text, agent_integration_id, agent_profile_key from chat_messages
+                """select id, role, text, agent_integration_id, agent_profile_key, loki_turn_id from chat_messages
                    where id = %s and conversation_id = %s and role <> 'owner'""", (ref, conv_id))).fetchone()
+            row = await _with_origins(conn, conv_id, row) if row else None
         elif kind == "attachment":
             row = await (await conn.execute(
                 "select id, name, text from chat_attachments where id = %s and conversation_id = %s and user_id = %s",
@@ -372,23 +404,27 @@ def _can(state: dict) -> dict:
 
 
 async def dispatch_agents(state, principal, conv_id, msg_id, text: str, agents: list[tuple[str, str]],
-                          taint: list[str], taint_detail: list[str]) -> list[dict]:
-    """The owner's message to the agents he tagged, one at a time, each in its own transaction (spec 15.6). A fixed
+                          taint: list[str], taint_detail: list[str], *, session: dict | None = None) -> list[dict]:
+    """The owner's message to the agents they tagged, one at a time, each in its own transaction (spec 15.6). A fixed
     request said plainly to an agent that can be sent to: the fixed template, sent free and tracked (the owner's words are
     stored, never sent). Otherwise a card per agent (one batch, so Approve all works), made exactly as the orchestrator's; an
     agent that cannot be sent to right now (greyed) still gets its card, which waits. Every send and card counts
     toward the agent's daily cap (refused at the cap); none counts as a Chat reply. Returns the `dispatched` list:
-    {agent, integration_id, profile_key, kind: sent|card|refused, ...}."""
+    {agent, integration_id, profile_key, kind: sent|card|refused, ...}.
+    Release 3.7 Task 6: `session` {id, message, title, topic} is an agent session's round 1 (sessions.start): every
+    agent gets a card (never the free fixed-request send) carrying the round-1 text, classified on the owner's topic alone
+    (spec call 1), its payload naming the session and round 1."""
     registry = state.registry
-    instruction = strip_tags(text, registry)
-    phrase = policy.chat_request(instruction)
+    instruction = session["message"] if session else strip_tags(text, registry)
+    phrase = None if session else policy.chat_request(instruction)
     batch_id = uuid.uuid4()
     ctx = agent_tools.TurnContext(pool=state.pool, registry=registry, hermes=state.hermes, user_id=principal.user_id,
                                   device_id=principal.device_id, thread_id=None, turn_id=None, evidence=Evidence(),
                                   tainted_by=list(taint), batch_id=batch_id, via="chat", chat_message_id=msg_id,
                                   chat_conversation_id=conv_id)
     payload = {"from": "chat", "conversation_id": str(conv_id), "message_id": str(msg_id),
-               "taint_detail": list(taint_detail)}
+               "taint_detail": list(taint_detail),
+               **({"session_id": str(session["id"]), "session_round": 1} if session else {})}
     out = []
     for iid, pkey in agents:
         name = registry.display_name(iid, pkey)
@@ -412,17 +448,24 @@ async def dispatch_agents(state, principal, conv_id, msg_id, text: str, agents: 
                             policy.request_title(*phrase)
                         reason = f"{name} can't be sent to right now ({gates['reason']}); this fixed request waits " \
                                  f"for your approval"
+                    elif session:
+                        message, title, reason = instruction, session["title"], CHAT_CARD_REASON
                     else:
                         message, title, reason = instruction, _card_title(instruction), CHAT_CARD_REASON
                     r = await agent_tools.make_agent_card(
                         conn, ctx, iid, pkey, name, title, message, internal_reason=reason, require_draft=False,
-                        wait_closed_gate=True, chat_conversation_id=conv_id, payload=payload)
+                        wait_closed_gate=True, chat_conversation_id=conv_id, payload=payload,
+                        classify_text=session["topic"] if session else None)
                     if r.get("card"):
                         out.append({**entry, "kind": "card", "card_id": r["card_id"], "batch_id": str(batch_id),
                                     "effect": r["effect"], "reason": r["reason"], "can_send": _can(gates),
                                     "waiting": None if gates["gate_open"] else gates["reason"]})
                         continue
-                if r.get("blocked"):
+                if r.get("blocked") == ["lead_name"]:  # Release 3.4 (spec 18.0)
+                    out.append({**entry, "kind": "refused", "blocked": r["blocked"],
+                                "reason": f"It names a lead, and leads are never sent to {name}, which is hosted "
+                                          "outside the company; nothing was sent and no card was made."})
+                elif r.get("blocked"):
                     out.append({**entry, "kind": "refused", "blocked": r["blocked"],
                                 "reason": "It carries details that must never be sent to an agent; nothing was sent "
                                           "and no card was made."})
@@ -436,11 +479,18 @@ async def dispatch_agents(state, principal, conv_id, msg_id, text: str, agents: 
     return out
 
 
+APOLLO_WITHHELD = (f"{instance.orchestrator()} answered in its own conversation (open it with the link): that conversation shows Apollo "
+                   "results, which are not copied into Chat.")
+
+
 async def post_loki_answer(pool, conv_id, thread_id, *, result: dict | None = None, error: str | None = None,
-                           turn_id=None) -> None:
+                           turn_id=None, text: str | None = None, session: dict | None = None) -> dict | None:
     """The orchestrator's answer to an @orchestrator question, posted into the conversation as a message with role 'loki' (once per
     turn), with its citations, its cards (each a one-line notice "the orchestrator made a card: <title>"; the cards live in the
-    the orchestrator thread and in Decisions) and a link to the thread. A failure posts the error the same way."""
+    orchestrator thread and in Decisions) and a link to the thread. A failure posts the error the same way.
+    Release 3.7 Task 7 (an agent session's wrap-up): `text` replaces the answer's text (the plan's STEP lines taken
+    out), `session` ({session_id, kind: "wrapup", steps}) goes into the message's meta and ties it to the session. An
+    answer withheld for Apollo keeps no steps. Returns the stored meta (None when nothing could be stored)."""
     import json
 
     turn = (result or {}).get("turn") or {}
@@ -450,19 +500,31 @@ async def post_loki_answer(pool, conv_id, thread_id, *, result: dict | None = No
             "notices": [f"{instance.orchestrator()} made a card: {c['title']}" for c in cards],
             "engine_notice": turn.get("engine_notice"), "link": f"#orchestrator?thread={thread_id}",
             "model": ((turn.get("usage") or {}).get("served_by") if result else None)}
+    if session:
+        meta["session"] = dict(session)
+    text = ((turn.get("answer") or "") if text is None else text)[:REPLY_CHARS] if result else ""
     try:
         async with pool.connection() as conn, conn.transaction():
+            if result and await apollo.replayable(conn, thread_id):
+                # Release 3.4 Task 8 fix round 1 (M-3): the thread still shows Apollo results, which are never kept
+                # outside that thread (its 24-hour purge does not reach chat_messages); the answer stays in the orchestrator.
+                text, meta["citations"], meta["invalid_citations"] = APOLLO_WITHHELD, [], []
+                if session:
+                    meta["session"]["steps"] = []
             await conn.execute(
                 """insert into chat_messages (conversation_id, role, text, status, error, error_kind, loki_thread_id,
-                                              loki_turn_id, meta)
-                   values (%s, 'loki', %s, %s, %s, %s, %s, %s, %s)
+                                              loki_turn_id, meta, session_id_ref)
+                   values (%s, 'loki', %s, %s, %s, %s, %s, %s, %s, %s)
                    on conflict (loki_turn_id) where role = 'loki' do nothing""",
-                (conv_id, (turn.get("answer") or "")[:REPLY_CHARS] if result else "",
+                (conv_id, text,
                  "done" if result else "error", None if result else (error or f"{instance.orchestrator()} could not answer.")[:500],
-                 None if result else "failed", thread_id, turn.get("id") or turn_id, json.dumps(meta, default=str)))
+                 None if result else "failed", thread_id, turn.get("id") or turn_id, json.dumps(meta, default=str),
+                 session["session_id"] if session else None))
             await conn.execute("update chat_conversations set updated_at = now() where id = %s", (conv_id,))
     except Exception:  # the conversation was deleted meanwhile, or the database is down: the thread still has it
         log.exception(f"could not post {instance.orchestrator()}'s answer into chat %s", conv_id)
+        return None
+    return meta
 
 
 # --- prompts ----------------------------------------------------------------------------------------------------
@@ -800,13 +862,14 @@ async def _reply(state, conv_id: UUID, user_id: UUID, device_id: UUID, engine: s
                    order by created_at, id""",
                 (current, attachments.HEAD_CHARS + 1, conv_id, user_id))).fetchall():
             files.setdefault(row["message_id"], []).append(row)
+        origins = await conversation_origins(conn, conv_id)  # Task 6 fix round 1: an orchestrator answer that read mail
         msg_id = (await (await conn.execute(
             """insert into chat_messages (conversation_id, role, model, status, handoff_depth)
                values (%s, %s, %s, 'generating', %s) returning id""",
             (conv_id, engine, model, depth))).fetchone())["id"]
     ctx = agent_tools.TurnContext(pool=pool, registry=state.registry, hermes=state.hermes, user_id=user_id,
                                   device_id=device_id, thread_id=conv_id, turn_id=msg_id, evidence=Evidence(),
-                                  tainted_by=["chat"], chat=engine)
+                                  tainted_by=["chat", *agent_tools.derived_labels("chat", origins)], chat=engine)
     try:
         if not model:
             raise EngineError("failed", FAILED.format(name=NAMES[engine]))

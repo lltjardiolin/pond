@@ -217,7 +217,7 @@ async def test_not_found_rolls_over_weekly_and_refuses_other_peoples_turns(app, 
         assert await memvault.not_found_week(conn, uid, now=datetime(2026, 11, 15, 15, tzinfo=UTC)) == 1  # Sun
         assert await memvault.not_found_week(conn, uid, now=datetime(2026, 11, 15, 16, tzinfo=UTC)) == 0  # Mon
         assert await memvault.count_not_found(conn, uid, t1, ["Metro tender"], now=datetime(2026, 11, 16, 2, tzinfo=UTC))
-    (other,) = await _rows(app, "insert into users (display_name) values ('Kim') returning id")
+    (other,) = await _rows(app, "insert into users (display_name, role) values ('Kim', 'owner') returning id")
     t_other = await _turn(app, other["id"], "I couldn't find that.", "Metro tender")
     r = await client.post("/api/v2/memory/not-found", headers=H, json={"turn_id": str(t_other)})
     assert r.status_code == 404

@@ -1,4 +1,4 @@
-"""Run one NORTHWIND main-agent (Nova) turn through the OpenClaw CLI (Fable decision 2026-10-14).
+"""Run one NORTHWIND main-agent (Nova) turn through the OpenClaw CLI.
 
 No shell; a fixed argv with only the allowlisted flags. Delivery, routing, model and local-mode flags are never
 passed, so the turn cannot post to Telegram or change models. Each task gets its own session key, never the

@@ -1,0 +1,22 @@
+{
+  "connectors": [
+    {
+      "id": "apollo",
+      "name": "Apollo",
+      "runs_it": "Apollo.io, a hosted service in the USA",
+      "reads": "People and companies in Apollo's database: names, titles, companies, locations; a work email on enrich",
+      "base_url": "https://api.apollo.io",
+      "hosts": ["api.apollo.io"],
+      "auth": "api_key",
+      "key_header": "x-api-key",
+      "daily_cap": 50,
+      "actions": [
+        {"name": "apollo_search_people", "effect": "read", "offered": true},
+        {"name": "apollo_search_companies", "effect": "read", "offered": true},
+        {"name": "apollo_enrich", "effect": "read", "offered": true},
+        {"name": "Sequences and enrolment", "effect": "external", "offered": false},
+        {"name": "Emails and tasks", "effect": "external", "offered": false}
+      ]
+    }
+  ]
+}

@@ -288,14 +288,19 @@ async def _claude_card(monkeypatch, ctx):
     import asyncio
     from uacc import claude_code
 
-    async def fake_run(argv, env, cwd, stdin, timeout_s=None, sink=None):
+    async def fake_run(argv, env, cwd, stdin, timeout_s=None, sink=None, watch=None):
         reader, writer = await asyncio.open_unix_connection(env["UACC_TOOLS_SOCK"])
         writer.write(json.dumps(CARD_CALL).encode() + b"\n")
         await writer.drain()
         reply = json.loads(await reader.readline())
         writer.close()
-        return json.dumps({"is_error": False, "result": "Card made.", "stop_reason": "end_turn",
-                           "usage": {"input_tokens": 1, "output_tokens": 1}}).encode(), b"", reply
+        # Release 3.6 Task 3: the orchestrator on Claude runs stream-json, each event watched as it arrives
+        events = [{"type": "system", "subtype": "init", "tools": [f"mcp__pond__{CARD_CALL['name']}"]},
+                  {"type": "result", "is_error": False, "result": "Card made.", "stop_reason": "end_turn",
+                   "usage": {"input_tokens": 1, "output_tokens": 1}}]
+        for event in events:
+            watch(event)
+        return "".join(json.dumps(e) + "\n" for e in events).encode(), b"", reply
 
     seen = {}
 
@@ -373,3 +378,45 @@ async def test_watchdog_stop_after_a_card_says_what_was_kept(app, ctx, online, f
                               "Anything it already did is shown above.")
     assert [s["tool"] for s in ctx.steps] == ["message_agent"] and len(ctx.cards) == 1
     assert (await _acted(app, ctx))["cards"] == 1
+
+
+VIEWS = "Buttons and lists"
+
+
+@pytest.mark.parametrize("changes, views", [
+    ({}, True), ({"email": True}, True),
+    ({"via": "automation", "automation": "evening_report"}, False), ({"via": "connector"}, False),
+    ({"via": "chat"}, False), ({"via": "chat", "email": True}, False)])
+async def test_views_paragraph_only_where_the_view_tools_are(ctx, claude, monkeypatch, changes, views):
+    """Final fix M4: the buttons and panels paragraph reaches a turn only with show_link and show_panel in its set,
+    and every engine path sends the same prompt (agent_loop.system_prompt)."""
+    from uacc import claude_code, codex_engine
+    from uacc.orchestrator import AGENT_SYSTEM_PROMPT_NO_VIEWS
+
+    for k, v in changes.items():
+        setattr(ctx, k, v)
+    want = AGENT_SYSTEM_PROMPT if views else AGENT_SYSTEM_PROMPT_NO_VIEWS
+    assert (VIEWS in want) is views and agent_loop.system_prompt(ctx) == want
+    paragraph = AGENT_SYSTEM_PROMPT[AGENT_SYSTEM_PROMPT.index(VIEWS):].split("\n\n")[0] + "\n\n"
+    assert AGENT_SYSTEM_PROMPT.replace(paragraph, "") == AGENT_SYSTEM_PROMPT_NO_VIEWS  # only that paragraph goes
+    seen = []
+
+    async def capture(model, system_prompt, *a, **kw):
+        seen.append(system_prompt)
+        return {"text": "ok", "steps_capped": False, "usage": {}}
+    monkeypatch.setattr(claude_code, "run_agent", capture)
+    monkeypatch.setattr(codex_engine, "run", capture)
+    await agent_loop.run_turn({"kind": "claude_subscription", "model": "claude-opus-5-5"}, None, ctx, [], "?")
+    await agent_loop.run_turn({"kind": "chatgpt_subscription", "model": "gpt-6"}, None, ctx, [], "?")
+    claude["replies"] = [TEXT]
+    await agent_loop.run_turn(ANTHROPIC, "sk-ant-test", ctx, [], "?", llm_http_client=claude["client"])
+    seen.append(claude["requests"][-1]["system"][0]["text"])
+    reply = {"model": "gpt-x", "choices": [{"finish_reason": "stop", "message": {"role": "assistant",
+                                                                                  "content": "ok"}}]}
+    async with httpx.AsyncClient() as client:
+        with respx.mock() as router:
+            route = router.post(OPENAI).mock(return_value=httpx.Response(200, json=reply))
+            await agent_loop.run_turn({"kind": "openai", "model": "gpt-x"}, "sk-test", ctx, [], "?",
+                                      http_client=client)
+    seen.append(json.loads(route.calls[0].request.content)["messages"][0]["content"])
+    assert seen == [want] * 4

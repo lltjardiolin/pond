@@ -8,7 +8,7 @@ from uacc import channels
 
 async def _user(conn, name="Channel owner"):
     return (await (await conn.execute(
-        "insert into users (display_name) values (%s) returning id", (name,))).fetchone())["id"]
+        "insert into users (display_name, role) values (%s, 'owner') returning id", (name,))).fetchone())["id"]
 
 
 @pytest.mark.parametrize("raw, slug", [

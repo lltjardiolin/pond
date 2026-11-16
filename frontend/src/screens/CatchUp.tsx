@@ -1,16 +1,18 @@
-// Catch me up (spec 14.2): what changed since the owner last looked and what is waiting for him, with ages. Built by the
+// Catch me up (spec 14.2): what changed since the owner last looked and what is waiting for them, with ages. Built by the
 // server from stored data (no model call). Email subjects are never shown here: mail is counted, not quoted.
 import type { Catchup, CatchupItem } from "../api";
 import { Icon } from "../icons";
+import { catchupLeadsLink } from "../leadText";
 import { ageWords, localClock } from "../localtime";
 
 /** Away this long before the block shows again. */
 export const CATCHUP_AWAY_MS = 30 * 60_000;
 
-interface Line { key: string; text: string; age: number; warn?: boolean; link?: string | null; action?: string }
+interface Line { key: string; text: string; age: number; warn?: boolean; link?: string | null; action?: string; leads?: string | null }
 
 /** Only the board links the server makes are followed (#agents?item=<task>&n=<n>). */
-const boardLink = (link: string | null | undefined) => (link && /^#agents\?item=[0-9a-f-]{36}(&n=\d+)?$/i.test(link) ? link : null);
+const boardLink = (link: CatchupItem["link"]) => (typeof link === "string" && /^#agents\?item=[0-9a-f-]{36}(&n=\d+)?$/i.test(link) ? link : null);
+const leadsLink = catchupLeadsLink;
 
 const who = (i: CatchupItem) => i.agent || "An agent";
 const LATE_S = 86400;  // waiting a day or more is shown in gold
@@ -57,7 +59,7 @@ function catchupLines(c: Catchup): { changed: Line[]; waiting: Line[] } {
     .map((i): Line => ({ key: `${i.kind}:${i.id}:${i.n ?? ""}`, text: changedLine(i), age: i.age_s, link: boardLink(i.link), action: "Board" }));
   const waiting = c.waiting.filter((i) => i.kind !== "mail_needs_reply")
     .map((i): Line => ({ key: `${i.kind}:${i.id}:${i.n ?? ""}`, text: waitingLine(i), age: i.age_s, warn: i.age_s >= LATE_S,
-      link: boardLink(i.link), action: i.kind === "reported_done" ? "Confirm" : "Board" }));
+      link: boardLink(i.link), action: i.kind === "reported_done" ? "Confirm" : "Board", leads: leadsLink(i) }));
   const mail = mailLine([...c.changed, ...c.waiting]);
   if (mail) waiting.push(mail);
   return { changed, waiting };
@@ -77,7 +79,8 @@ export function CatchUpBlock({ data, decisions, onTellMore, onDecisions, onClose
     <ul className="cu-list">{lines.map((l) => (
       <li key={l.key}><i aria-hidden className={l.warn ? "cu-dot warn" : "cu-dot"} /><span className="grow">{l.text}</span>
         <span className={`cu-age${l.warn ? " warn" : ""}`}>{ageWords(l.age)}</span>
-        {l.link && onBoard && <button type="button" className="link strong cu-go" onClick={() => onBoard(l.link)}>{l.action} ›</button>}</li>
+        {l.link && onBoard && <button type="button" className="link strong cu-go" onClick={() => onBoard(l.link)}>{l.action} ›</button>}
+        {l.leads && <button type="button" className="link strong cu-go" onClick={() => { onClose(); location.hash = l.leads!.slice(1); }}>Leads ›</button>}</li>
     ))}</ul>
   );
   return (

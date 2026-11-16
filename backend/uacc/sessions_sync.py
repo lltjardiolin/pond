@@ -2,12 +2,19 @@
 from datetime import UTC, datetime
 
 
+def has_sessions(integration: dict | None) -> bool:
+    """Whether an integration has native sessions to list or read: a `webhook` agent (the webhook agent) has none, so every session
+    sync, list and read skips it (Release 3.3 Task 9)."""
+    return bool(integration) and integration.get("runtime_kind") != "webhook"
+
+
 def ts(value) -> datetime | None:
     return datetime.fromtimestamp(value, UTC) if isinstance(value, (int, float)) else None
 
 
 async def upsert_sessions(conn, integration_id: str, profile_key: str, native: list[dict]) -> list[tuple[dict, dict]]:
-    """Upsert native session summaries; returns (row, native) pairs where row has the UACC id."""
+    """Upsert native session summaries; returns (row, native) pairs where row has the UACC id. A start time already
+    stored is kept; a missing one is filled from the native summary."""
     out = []
     for s in native:
         row = await (await conn.execute(
@@ -18,6 +25,7 @@ async def upsert_sessions(conn, integration_id: str, profile_key: str, native: l
                    source = excluded.source, title = excluded.title,
                    parent_native_session_id = excluded.parent_native_session_id,
                    message_count = excluded.message_count, last_active_at = excluded.last_active_at,
+                   started_at = coalesce(sessions.started_at, excluded.started_at),
                    ended_at = excluded.ended_at, stale = false, synced_at = now()
                returning id, resume_verified""",
             (integration_id, profile_key, s["id"], s.get("source"), s.get("title"), s.get("parent_session_id"),

@@ -1,4 +1,4 @@
--- Release 2.1: the Chat tab. The owner talks with Claude and ChatGPT (on his own subscriptions) in conversations; each
+-- Release 2.1: the Chat tab. The owner talks with Claude and ChatGPT (on their own subscriptions) in conversations; each
 -- reply is one row in chat_messages. A reply that tags the other engine hands off to it (at most 4 per message from
 -- The owner). Replies are text only and never acted on; "Send to the orchestrator" copies one into an orchestrator question tainted "chat".
 --

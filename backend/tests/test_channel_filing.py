@@ -194,7 +194,7 @@ async def test_limit_tells_orchestrator_to_use_general(app, ctx):
 async def test_never_touches_another_users_thread(app, ctx, signed_in):
     async with app.state.pool.connection() as conn:
         other = (await (await conn.execute(
-            "insert into users (display_name) values ('Other') returning id")).fetchone())["id"]
+            "insert into users (display_name, role) values ('Other', 'owner') returning id")).fetchone())["id"]
         theirs = (await (await conn.execute(
             "insert into orchestrator_threads (user_id, title) values (%s, 'Theirs') returning id",
             (other,))).fetchone())["id"]
@@ -320,7 +320,7 @@ async def test_ask_with_foreign_or_archived_channel_is_404(app, client, signed_i
     claude["replies"] = [_text("Hello.")]
     await _ask(client, "warm up")
     async with app.state.pool.connection() as conn:
-        other = (await (await conn.execute("insert into users (display_name) values ('Other') returning id")).fetchone())["id"]
+        other = (await (await conn.execute("insert into users (display_name, role) values ('Other', 'owner') returning id")).fetchone())["id"]
         await channels.ensure_defaults(conn, other, app.state.registry)
         theirs = (await (await conn.execute("select id from channels where user_id = %s and slug = 'northwind'",
                                             (other,))).fetchone())["id"]
@@ -339,7 +339,7 @@ async def test_existing_thread_ignores_channel_id(app, client, signed_in, claude
     claude["replies"] = [_text("Hello.")]
     first = (await _ask(client, "Hi")).json()["turn"]
     async with app.state.pool.connection() as conn:
-        other = (await (await conn.execute("insert into users (display_name) values ('Other') returning id")).fetchone())["id"]
+        other = (await (await conn.execute("insert into users (display_name, role) values ('Other', 'owner') returning id")).fetchone())["id"]
         await channels.ensure_defaults(conn, other, app.state.registry)
         theirs = (await (await conn.execute("select id from channels where user_id = %s and slug = 'northwind'",
                                             (other,))).fetchone())["id"]

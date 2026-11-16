@@ -65,6 +65,12 @@ PUBLIC_PATHS = (
     "/.well-known/oauth-protected-resource", "/.well-known/oauth-protected-resource/mcp",
 )
 
+# Release 3.3 Task 10: a webhook agent's reply path. The tailnet app serves it; the public host serves it only while some
+# webhook integration says `reply_public: true` (spec 17.0a), POST only, with cookies dropped. The route itself checks
+# that the task's own integration is that one (PUBLIC_SCOPE marks a request that came in on the public host).
+REPLY_PREFIX = "/hooks/agent-reply/"
+PUBLIC_SCOPE = "uacc.public_host"
+
 CALLS_PER_HOUR = 60          # every tool call, per connection
 SAVES_PER_DAY = 20           # save_document + update_document that wrote, per connection, rolling 24 h
 AUTH_PER_MINUTE = 20         # each OAuth endpoint, per client IP (a sibling app's value)
@@ -196,7 +202,8 @@ async def _refuse(scope, receive, send) -> None:
 
 
 class PublicHostGuard:
-    """Outermost middleware. On the public host: only PUBLIC_PATHS (and only while the connector is enabled), no
+    """Outermost middleware. On the public host: only PUBLIC_PATHS (and only while the connector is enabled) and a
+    webhook agent's reply path (only while an integration has reply_public, whether or not the connector is on), no
     cookies, no CORS headers, bodies capped before parsing. Elsewhere (the tailnet app): the connector paths are a 404
     and everything else passes untouched. A request without a Host header is treated as public (fail closed)."""
 
@@ -227,11 +234,20 @@ class PublicHostGuard:
                 message = {**message, "headers": headers + list(PUBLIC_HEADERS)}
             await send(message)
 
+        no_cookie = [(k, v) for k, v in scope.get("headers", []) if k != b"cookie"]
+        if scope["type"] == "http" and path.startswith(REPLY_PREFIX) and scope.get("method") == "POST" \
+                and _reply_public(scope):
+            return await self.limited({**scope, "headers": no_cookie, PUBLIC_SCOPE: True}, receive, public_send)
         if (scope["type"] != "http" or not self.enabled or path not in PUBLIC_PATHS
                 or scope.get("method") == "OPTIONS"):
             return await _refuse(scope, receive, public_send)
-        scope = {**scope, "headers": [(k, v) for k, v in scope["headers"] if k != b"cookie"]}
-        await self.limited(scope, receive, public_send)
+        await self.limited({**scope, "headers": no_cookie}, receive, public_send)
+
+
+def _reply_public(scope) -> bool:
+    """Some webhook integration takes its replies on the public host (the app's registry, as configured now)."""
+    registry = getattr(getattr(scope.get("app"), "state", None), "registry", None)
+    return bool(registry is not None and registry.reply_public())
 
 
 # --- runtime ----------------------------------------------------------------------------------------------------
@@ -426,11 +442,42 @@ async def _connector_thread(app, link: Link) -> UUID:
     return thread
 
 
-def _ctx(app, link: Link, thread_id=None, turn_id=None) -> agent_tools.TurnContext:
+def _ctx(app, link: Link, thread_id=None, turn_id=None, origins=()) -> agent_tools.TurnContext:
     s = app.state
     return agent_tools.TurnContext(pool=s.pool, registry=s.registry, hermes=s.hermes, user_id=link.user_id,
                                    device_id=link.device_id, thread_id=thread_id, turn_id=turn_id, evidence=Evidence(),
-                                   tainted_by=["connector"], batch_id=uuid.uuid4(), via="connector")
+                                   tainted_by=["connector", *agent_tools.derived_labels("connector", origins)],
+                                   batch_id=uuid.uuid4(), via="connector")
+
+
+# --- the connection's email/Apollo mark (Release 3.4 Task 6 fix round 2, N-1) -------------------------------------
+# A connection that read something marked (an ask tool answer from a turn that read email or Apollo, a marked
+# document, memory note, instruction or vault note through search, fetch or tracker) keeps the mark: its later turns
+# start with "connector:<origin>", and what it writes (documents, memory suggestions) carries the mark.
+
+async def connection_origins(app, link: Link) -> list[str]:
+    """The connection's stored mark plus the origins of the turns in its own write thread (indexed by thread). An
+    ask-tool answer's mark is stored on the connection when it reaches the client (_ask, fetch L:), so its
+    threads need not be re-read (fix round 3, M-b). Takes one pool connection: never call it while holding one."""
+    async with app.state.pool.connection() as conn:
+        rows = await (await conn.execute(
+            """select outside_sources as marks from connections where id = %(c)s
+               union all
+               select t.tainted_by from orchestrator_turns t
+               where t.thread_id = (select thread_id from connections where id = %(c)s)""",
+            {"c": link.connection_id})).fetchall()
+    return agent_tools.outside_origins([m for r in rows for m in r["marks"] or []])
+
+
+async def _keep_mark(app, link: Link, origins) -> None:
+    """Add these origins to the connection's mark (it never shrinks)."""
+    origins = agent_tools.outside_origins(origins)
+    if not origins:
+        return
+    async with app.state.pool.connection() as conn:
+        await conn.execute(
+            """update connections set outside_sources = array(select distinct unnest(outside_sources || %s::text[]))
+               where id = %s""", (origins, link.connection_id))
 
 
 def _raise_for(result: dict) -> dict:
@@ -448,7 +495,10 @@ async def _agent_tool(app, link: Link, name: str, args: dict, *, thread_id=None,
     """whole: the structured result even past agent_tools.RESULT_CHARS (the caller cuts it to its own limit)."""
     args = {k: v for k, v in args.items() if v is not None}
     kw = {"max_chars": None} if whole else {}
-    return _raise_for(await agent_tools.call_tool(_ctx(app, link, thread_id, turn_id), name, args, **kw))
+    ctx = _ctx(app, link, thread_id, turn_id, await connection_origins(app, link))
+    result = await agent_tools.call_tool(ctx, name, args, **kw)
+    await _keep_mark(app, link, ctx.tainted_by)  # what the tool read (tracker: a marked instruction)
+    return _raise_for(result)
 
 
 async def _write_turn(app, link: Link, name: str, args: dict) -> dict:
@@ -460,7 +510,7 @@ async def _write_turn(app, link: Link, name: str, args: dict) -> dict:
             """insert into orchestrator_turns (user_id, device_id, model, question, thread_id, usage, tainted_by)
                values (%s, %s, 'connector', %s, %s, '{"cost_usd": 0}', '{connector}') returning id""",
             (link.user_id, link.device_id, f"{_app_name(link)} connector: {name}", thread))).fetchone())["id"]
-    ctx = _ctx(app, link, thread, turn)
+    ctx = _ctx(app, link, thread, turn, await connection_origins(app, link))
     try:
         result = await agent_tools.call_tool(ctx, name, {k: v for k, v in args.items() if v is not None})
     except BaseException:
@@ -472,9 +522,10 @@ async def _write_turn(app, link: Link, name: str, args: dict) -> dict:
     async with app.state.pool.connection() as conn, conn.transaction():
         failed = bool({"error", "blocked"} & set(result))
         await conn.execute(
-            "update orchestrator_turns set answer = %s, error = %s, steps = %s where id = %s",
+            "update orchestrator_turns set answer = %s, error = %s, steps = %s, tainted_by = %s where id = %s",
             (None if failed else (ctx.steps[-1]["summary"] if ctx.steps else "Done."),
-             ctx.steps[-1]["summary"] if failed and ctx.steps else None, json.dumps(ctx.steps), turn))
+             ctx.steps[-1]["summary"] if failed and ctx.steps else None, json.dumps(ctx.steps),
+             list(ctx.tainted_by), turn))
         await conn.execute("update orchestrator_threads set updated_at = now() where id = %s", (thread,))
     return _raise_for(result)
 
@@ -508,10 +559,11 @@ async def _channel_id(conn, app, link: Link, slug: str | None):
 
 async def _save_document(app, link: Link, title: str, body: str, channel: str | None) -> dict:
     slug = _channel_arg(channel)
+    origins = await connection_origins(app, link)  # before the write's connection is taken (M-c)
     try:
         async with app.state.pool.connection() as conn, conn.transaction():
             doc = await documents.create(conn, link.user_id, title=title, body=body, source=link.app, untrusted=True,
-                                         channel_id=await _channel_id(conn, app, link, slug))
+                                         channel_id=await _channel_id(conn, app, link, slug), outside_sources=origins)
     except ValueError as exc:
         raise ToolError(str(exc)) from None
     await memvault.hook(app.state.pool, link.user_id, "document", doc["id"])  # Release 3.2a, after the commit
@@ -525,10 +577,16 @@ async def _save_document(app, link: Link, title: str, body: str, channel: str | 
 
 async def _update_document(app, link: Link, id: str, expected_version: int, title: str | None,
                           body: str | None) -> dict:
+    origins = await connection_origins(app, link)  # before the write's connection is taken (M-c)
     try:
         async with app.state.pool.connection() as conn, conn.transaction():
             doc = await documents.update(conn, link.user_id, documents.strip_ref(id), title=title, body=body,
                                          expected_version=expected_version, source=link.app, untrusted=True)
+            if origins:  # the mark is added, never removed
+                await conn.execute(
+                    """update documents set outside_sources = array(select distinct unnest(outside_sources
+                                                                                       || %s::text[]))
+                       where id = %s""", (origins, UUID(doc["id"])))
     except documents.VersionConflict as exc:
         _set_outcome("conflict")
         return {"conflict": True, **exc.current,
@@ -553,7 +611,7 @@ async def _search(app, link: Link, query: str) -> dict:
     async with app.state.pool.connection() as conn:
         docs = await documents.search(conn, link.user_id, q, limit=SEARCH_HITS)
         notes = await (await conn.execute(
-            """select id, content from orchestrator_memory where user_id = %s and status = 'active'
+            """select id, content, outside_sources from orchestrator_memory where user_id = %s and status = 'active'
                    and (%s = '' or content ilike %s) order by created_at desc limit %s""",
             (link.user_id, q, like, SEARCH_OTHER))).fetchall()
         tasks = await (await conn.execute(
@@ -563,7 +621,7 @@ async def _search(app, link: Link, query: str) -> dict:
             (link.user_id, q, like, like, SEARCH_OTHER))).fetchall()
         # only the main agents' sessions (integration, profile pairs), filtered before the limit
         sessions = await (await conn.execute(
-            """select s.id, s.title, s.integration_id, s.profile_key, s.last_active_at from sessions s
+            """select s.id, s.title, s.integration_id, s.profile_key, s.last_active_at, s.native_session_id from sessions s
                join unnest(%s::text[], %s::text[]) as m(integration_id, profile_key)
                  on m.integration_id = s.integration_id and m.profile_key = s.profile_key
                where (%s = '' or s.title ilike %s)
@@ -580,6 +638,12 @@ async def _search(app, link: Link, query: str) -> dict:
     results += [{"id": f"S:{s['id']}", "title": s["title"] or "Session", "url": f"{origin}/#agents?session={s['id']}",
                  "snippet": f"{reg.display_name(s['integration_id'], s['profile_key'])} session (agent-written title)"}
                 for s in sessions]
+    async with app.state.pool.connection() as conn:  # what this search shows of marked rows marks the connection
+        shown = (await agent_tools._row_origins(conn, "documents", [d["id"] for d in docs])
+                 + await agent_tools._row_origins(conn, "tasks", [t["id"] for t in tasks])
+                 + agent_tools.outside_origins([o for n in notes for o in n["outside_sources"] or []])
+                 + [o for v in (await agent_tools.session_origins(conn, sessions)).values() for o in v])
+    await _keep_mark(app, link, shown)  # after that connection is released (M-c)
     vault_hits = await _vault_hits(app, link, q)
     # a row found both ways is listed once, as its V: hit (which carries the trust label)
     twins = {h.pop("_ref") for h in vault_hits} - {None}
@@ -609,6 +673,7 @@ async def _vault_hits(app, link: Link, q: str) -> list[dict]:
     # no character cap: the result is bounded by memvault's hit and link caps (12 x 8); the connector's own result
     # never drops hits for size (fix round 1, I2)
     out = await agent_tools.call_tool(ctx, "search_memory", {"query": q}, max_chars=None)
+    await _keep_mark(app, link, ctx.tainted_by)  # a hit behind a marked record
     if "hits" not in out:
         return []
     refs = {h["id"]: ctx.evidence.links.get(h["id"], {}).get("ref") for h in out["hits"]}
@@ -625,6 +690,8 @@ async def _fetch_document(app, link: Link, raw: str, section: int | None) -> dic
             raise ToolError("not found: use an id from search") from None
         except ValueError as exc:
             raise ToolError(str(exc)) from None
+        shown = await agent_tools._row_origins(conn, "documents", [doc["id"]])
+    await _keep_mark(app, link, shown)  # after that connection is released (M-c)
     text, truncated = documents.outline_first(doc["body"], doc["outline"], FETCH_CHARS, section=section is not None)
     meta = {"source": agent_tools.SOURCE_NAMES.get(doc["source"], doc["source"]), "untrusted": doc["untrusted"],
             "version": doc["version"], "updated": doc["updated_at"].isoformat(), "outline": documents.outline_head(doc["outline"]),
@@ -656,6 +723,7 @@ async def _fetch_task(app, link: Link, raw: str) -> dict:
             (task_id, link.user_id))).fetchone()
     if not t:
         raise ToolError("not found: use an id from search")
+    await _keep_mark(app, link, t["outside_sources"])
     agent = app.state.registry.display_name(t["integration_id"], t["profile_key"])
     reply = t["result_excerpt"] or ""
     text = f"{t['title'] or 'Instruction'}\nAgent: {agent}\nState: {t['tracker_state'] or 'queued'}"
@@ -674,10 +742,11 @@ async def _fetch_memory(app, link: Link, raw: str) -> dict:
         raise ToolError("not found: use an id from search") from None
     async with app.state.pool.connection() as conn:
         m = await (await conn.execute(
-            "select id, content, created_at from orchestrator_memory where id = %s and user_id = %s and status = 'active'",
-            (memory_id, link.user_id))).fetchone()
+            "select id, content, created_at, outside_sources from orchestrator_memory where id = %s and user_id = %s "
+            "and status = 'active'", (memory_id, link.user_id))).fetchone()
     if not m:
         raise ToolError("not found: use an id from search")
+    await _keep_mark(app, link, m["outside_sources"])
     return {"id": f"M:{m['id']}", "title": m["content"][:80], "text": m["content"],
             "url": f"{_origin(app)}/#orchestrator?memory={m['id']}",
             "metadata": {"kind": "memory", "created": m["created_at"].isoformat()}}
@@ -691,7 +760,7 @@ async def _fetch_answer(app, link: Link, raw: str) -> dict:
         raise ToolError(f"not found: use the thread_id {ASK_TOOL} returned") from None
     async with app.state.pool.connection() as conn:
         job = await (await conn.execute(
-            """select j.*, t.answer, t.engine_notice, th.title from connector_jobs j
+            """select j.*, t.answer, t.engine_notice, t.tainted_by as turn_taint, th.title from connector_jobs j
                join orchestrator_threads th on th.id = j.thread_id and th.user_id = j.user_id
                left join orchestrator_turns t on t.id = j.turn_id
                where j.thread_id = %s and j.connection_id = %s and j.user_id = %s
@@ -701,6 +770,7 @@ async def _fetch_answer(app, link: Link, raw: str) -> dict:
             if job and job["turn_id"] else []
     if not job:
         raise ToolError(f"not found: use the thread_id {ASK_TOOL} returned")
+    await _keep_mark(app, link, job["turn_taint"] or [])
     status = job["status"]
     if status == "answered":
         text = job["answer"] or ""
@@ -729,6 +799,9 @@ async def _fetch_vault(app, link: Link, raw: str, section: int | None) -> dict:
             raise ToolError(agent_tools.VAULT_OFF) from None
     if note is None:
         raise ToolError("not found: use an id from search")
+    async with app.state.pool.connection() as conn:
+        shown = await agent_tools.note_origins(conn, link.user_id, [note])
+    await _keep_mark(app, link, shown)  # after that connection is released (M-c)
     vault_meta = {"vault_id": f"V:{note['id']}", "kind": note["kind"], "trust": note["trust"],
                   "untrusted": bool(note["untrusted"]), "source": note["source"], "agent": note["agent"]}
     prefix, _, row_id = (note["ref"] or "").partition(":")
@@ -879,9 +952,10 @@ async def _run_job(app, job_id, link: Link, question: str, thread_id: UUID) -> N
                 async def record_turn(conn, turn_id):  # the job knows its turn from the moment it exists
                     await conn.execute("update connector_jobs set turn_id = %s where id = %s", (turn_id, job_id))
 
+                labels = agent_tools.derived_labels("connector", await connection_origins(app, link))
                 out = await orchestrator_routes.run_ask(
                     app.state, principal, orchestrator_routes.AskIn(question=question, thread_id=thread_id),
-                    extra_taint=("connector",), via="connector", on_turn=record_turn)
+                    extra_taint=("connector", *labels), via="connector", on_turn=record_turn)
             except HTTPException as exc:
                 await _set_job(app, job_id, "failed", error=_http_message(exc))
             except Exception:
@@ -933,11 +1007,12 @@ async def _ask(app, rt: Runtime, link: Link, question: str, channel: str | None,
     await asyncio.wait({task}, timeout=ASK_WAIT_S)
     async with app.state.pool.connection() as conn:
         row = await (await conn.execute(
-            """select j.status, j.error, t.answer, t.engine_notice from connector_jobs j
+            """select j.status, j.error, t.answer, t.engine_notice, t.tainted_by as turn_taint from connector_jobs j
                left join orchestrator_turns t on t.id = j.turn_id
                where j.id = %s""", (job,))).fetchone()
     out = {"thread_id": str(tid), "fetch_id": f"L:{tid}"}
-    if row["status"] == "answered":
+    if row["status"] == "answered":  # the answer is now with the client: its turn's mark is the connection's
+        await _keep_mark(app, link, row["turn_taint"] or [])
         return {**out, "status": "answered", "answer": row["answer"] or "",
                 **({"engine_notice": row["engine_notice"]} if row["engine_notice"] else {})}
     if row["status"] == "failed":
@@ -1057,7 +1132,7 @@ def build_server(app, rt: Runtime) -> PondServer:
     @server.tool(annotations=_RW)
     async def save_document(title: str, body: str, channel: str | None = None) -> dict[str, Any]:
         """Save a new markdown document in Pond (title up to 200 characters, body up to 200 KB), optionally
-        in a channel (e.g. "northwind"). It is marked as written by this app (untrusted) until the owner marks it his. If a
+        in a channel (e.g. "northwind"). It is marked as written by this app (untrusted) until the owner marks it theirs. If a
         similar title exists you are told; prefer update_document for an existing document."""
         return await _save_document(app, await link(), title, body, channel)
 

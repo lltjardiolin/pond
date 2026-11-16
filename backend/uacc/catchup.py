@@ -1,4 +1,4 @@
-"""Catch me up (spec 14.2): what changed since the owner last looked and what waits for him, from stored data only (no
+"""Catch me up (spec 14.2): what changed since the owner last looked and what waits for them, from stored data only (no
 model call, so it is instant and free).
 
 Each section is a list of providers: `async provider(w: Window) -> list[dict]`. A "changed" item has kind, id, title
@@ -66,6 +66,7 @@ async def tracker_changes(w: Window) -> list[dict]:
     rows = await (await w.conn.execute(
         """select id, title, integration_id, profile_key, tracker_state, done_by, updated_at, thread_id from tasks
            where owner_user_id = %s and origin = 'orchestrator' and tracker_state in ('replied', 'done', 'stuck')
+             and coalesce(request_kind, '') not in ('session_round', 'session_summary')
              and updated_at > %s and updated_at <= %s
            order by updated_at desc limit %s""", (w.user_id, w.since, w.now, PER_PROVIDER))).fetchall()
     out = []
@@ -141,7 +142,7 @@ async def stuck_items(w: Window) -> list[dict]:
 
 
 async def reported_done(w: Window) -> list[dict]:
-    """Waiting for the owner: what an agent reports done that only he can confirm (Confirm done on the board)."""
+    """Waiting for the owner: what an agent reports done that only they can confirm (Confirm done on the board)."""
     from datetime import datetime as _dt
 
     rows = await (await w.conn.execute(
@@ -149,6 +150,7 @@ async def reported_done(w: Window) -> list[dict]:
            from tasks where owner_user_id = %s and origin = 'orchestrator' and nudge_of is null
              and (snoozed_until is null or snoozed_until <= %s) and updated_at > %s - interval '7 days'
              and ((tracker_state = 'done' and coalesce(done_by, 'agent') <> 'owner') or items is not null)
+             and coalesce(request_kind, '') not in ('connection_test', 'session_round', 'session_summary')
            order by updated_at limit 50""", (w.user_id, w.now, w.now))).fetchall()
     out = []
     for r in rows:
@@ -182,8 +184,24 @@ async def due_reminders(w: Window) -> list[dict]:
              "thread_id": str(r["thread_id"]) if r["thread_id"] else None} for r in rows]
 
 
+async def stale_leads(w: Window) -> list[dict]:
+    """Release 3.4 (spec 18.1), owners only: one line when active leads have had no contact (mail or an agent's
+    reply; else since they were saved) for 5+ days. A count, never a name."""
+    from . import leads  # leads imports scope; keep the catch-me-up import graph flat
+
+    role = await (await w.conn.execute("select role from users where id = %s", (w.user_id,))).fetchone()
+    if not role or role["role"] != "owner":
+        return []
+    n = await leads.stale_count(w.conn, w.now, leads.STALE_DAYS)
+    if n < 1:
+        return []
+    line = f"{n} lead{'' if n == 1 else 's'}, no contact in {leads.STALE_DAYS}+ days"
+    return [{"kind": "stale_leads", "id": "stale_leads", "title": line, "line": line, "count": n, "age_s": 0,
+             "link": {"tab": "leads", "stale": leads.STALE_DAYS}}]
+
+
 CHANGED_PROVIDERS: list[Provider] = [tracker_changes, plan_reports, new_documents]
-WAITING_PROVIDERS: list[Provider] = [open_cards, stuck_items, reported_done, due_reminders]
+WAITING_PROVIDERS: list[Provider] = [open_cards, stuck_items, reported_done, due_reminders, stale_leads]
 
 
 async def decision_rows(conn, user_id: UUID, now: datetime, limit: int = 100) -> list[dict]:
@@ -215,6 +233,7 @@ async def board_waiting_count(conn, user_id: UUID, now: datetime) -> int:
                   count(*) filter (where tracker_state = 'done' and coalesce(done_by, 'agent') <> 'owner'
                                    and updated_at > %s - interval '7 days') as done
            from tasks where owner_user_id = %s and origin = 'orchestrator' and nudge_of is null and items is null
+             and coalesce(request_kind, '') not in ('connection_test', 'session_round', 'session_summary')
              and (snoozed_until is null or snoozed_until <= %s)""", (now, user_id, now))).fetchone())
     # Every plan the board shows: each agent's plan for today, and any other plan touched in the last 7 days (the
     # board's plans_open, as reported_done lists them); only items an agent reports done count.

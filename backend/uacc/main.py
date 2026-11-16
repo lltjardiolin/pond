@@ -3,23 +3,27 @@ import asyncio
 import contextlib
 import logging
 from contextlib import asynccontextmanager
+from datetime import UTC, datetime
 from pathlib import Path
 
 import httpx
-from fastapi import FastAPI, Request
+from fastapi import Depends, FastAPI, Request
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
-from . import chat, connector, daily_runs, instance, mail, memvault, push, reminders, scheduler, worker
+from . import (catalog, chat, connector, daily_runs, ideas, instance, leads, orch_runs, mail, memvault, outbound, push,
+               reminders, scheduler, sessions, version, weekly, worker)
 from .api import (agent_routes, attachment_routes, auth_routes, automation_routes, board_routes, catchup_routes,
-                  chat_routes, connection_routes,
-                  documents_routes,
+                  chat_routes, connect_routes, connection_routes, deps, hook_routes,
+                  documents_routes, idea_routes, lead_routes,
                   mail_routes, memory_routes, orchestrator_routes, people_routes, proposal_routes, push_routes,
-                  reminder_routes,
+                  reminder_routes, venture_routes, version_routes, week_routes,
                   work_routes)
 from .config import Settings, get_settings
+from .connectors import apollo
 from .connectors.base import ConnectorError
 from .connectors.hermes import HermesConnector
+from .connectors.webhook import WebhookConnector
 from .db import make_pool, migrate
 from .registry import Registry, load_config, probe, sync_config
 
@@ -83,17 +87,32 @@ def create_app(settings: Settings | None = None, *, start_background: bool = Tru
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
+        process_started = datetime.now(UTC)  # an orchestrator turn created before this belongs to an earlier process
         memvault.configure(settings)  # before sync_config: the registry hook writes agent stubs
         pool = make_pool(settings)
         await pool.open()
         if settings.migrate_on_start:
             await migrate(pool)
-        integrations = load_config(settings.integrations_file)
+        integrations = load_config(settings.integrations_file, tailnet_suffix=settings.tailnet_suffix,
+                                   webhook_hosts=settings.webhook_hosts)
         await sync_config(pool, integrations)
+        # Two clients: `client` for push services and the LLM providers (public hosts); `agent_client` for agents and
+        # webhooks only, through the address-checked transport (uacc.outbound: every connection goes to an address
+        # that passed the rule, so a name that re-resolves elsewhere is never reached).
         client = httpx.AsyncClient(timeout=settings.connector_timeout_seconds, follow_redirects=False)
+        agent_client = outbound.client(settings)
         app.state.settings, app.state.pool = settings, pool
         mail.SETTINGS = settings  # the approver and the worker read email_enabled at the moment they act
-        app.state.registry, app.state.hermes = Registry(integrations), HermesConnector(client)
+        app.state.registry, app.state.hermes = Registry(integrations), HermesConnector(agent_client)
+        app.state.http = client
+        worker.REPLY_BASE = {"origin": settings.origin, "public_url": settings.public_url}
+        app.state.webhook = WebhookConnector(agent_client, **worker.REPLY_BASE)
+        # Release 3.4 Task 7: the curated connector catalog, and the one client outside connectors (Apollo) use: it
+        # reaches only the catalog's hosts, on 443, at public addresses (uacc.outbound public_hosts).
+        app.state.catalog = catalog.CURRENT = catalog.load(settings.connectors_path)
+        outside_http = app.state.outside_http = outbound.client(settings,
+                                                                public_hosts=catalog.all_hosts(app.state.catalog))
+        apollo.SETTINGS, apollo.HTTP = settings, outside_http  # Task 8: the orchestrator's Apollo tools read these at call time
         # Release 3: one in-process scheduler. Later tasks add their jobs with app.state.scheduler.register/daily
         # before the loop starts (the loop only runs with the background workers).
         app.state.push_http = client
@@ -107,14 +126,34 @@ def create_app(settings: Settings | None = None, *, start_background: bool = Tru
         # only with settings.automations_enabled and when the person has not paused them.
         # Release 3.2a: the memory vault's hourly reconcile (orphans, changed notes, vault switched off).
         sched.register("vault.reconcile", memvault.RECONCILE_EVERY_S, lambda now: memvault.reconcile_all(pool, now))
+        # Release 3.4: the leads' mail dates (last contact, VERIFIED) and the 7-day purge of unconfirmed leads.
+        sched.register("leads.refresh", leads.REFRESH_EVERY_S, lambda now: leads.refresh(pool, now))
+        # Release 3.4 Task 5: ideas untouched for 30 days are parked (no model, no notification); unconfirmed ideas
+        # older than 7 days are purged.
+        sched.register("ideas.park", ideas.PARK_EVERY_S, lambda now: ideas.run(pool, now))
+        # Release 3.4 Task 8: 24 hours after an orchestrator turn that read Apollo, its answer becomes a notice.
+        sched.register("apollo.purge", apollo.PURGE_EVERY_S, lambda now: apollo.purge(pool, now))
+        # Release 3.7 Task 6: agent sessions in Chat; a round whose 20 minutes ran out moves on (the worker's hook
+        # after each reply moves the others at once). The registry is read at each tick (a config reload replaces it).
+        sched.register("sessions.tick", sessions.TICK_S, lambda now: sessions.tick(pool, app.state.registry, now))
+        # Release 3.7 Task 7: the orchestrator's wrap-up of an ended session (started at once after Stop); the orchestrator busy or capped:
+        # retried here every 60 s for up to 30 minutes.
+        sched.register("sessions.wrapup", sessions.TICK_S, lambda now: sessions.wrapup_tick(app.state, now))
         app.state.daily_runs = daily_runs.DailyRuns(app.state)
         app.state.daily_runs.register(sched)
+        # Release 3.3: the Friday 17:00 weekly review (recovery until Sunday 12:00, local), same switches and pause.
+        app.state.weekly_review = weekly.WeeklyReview(app.state)
+        app.state.weekly_review.register(sched)
+        # Release 3.6 Task 1: the orchestrator turns started from the app (POST /orchestrator/runs) and their live events
+        app.state.orch_runs = orch_runs.Registry()
         tasks = []
         await chat.start(app)
         if runtime is not None:
             await connector.start(app)
         if start_background:
             await _sweep_interrupted(pool)
+            # Release 3.6 Task 2: orchestrator turns the last process was running when it stopped are stored interrupted
+            await orchestrator_routes.sweep_interrupted_turns(pool, process_started)
         if start_background and settings.workers_enabled:
             tasks = [asyncio.create_task(_probe_loop(app)),
                      asyncio.create_task(worker.loop(pool, app.state.registry, app.state.hermes)),
@@ -124,6 +163,9 @@ def create_app(settings: Settings | None = None, *, start_background: bool = Tru
                 try:
                     yield
                 finally:
+                    # Release 3.6 Task 2: from here a cancelled orchestrator turn (connector, automation, Chat, app) is
+                    # stored interrupted by run_ask, not stopped and not left running
+                    app.state.orch_runs.closing = True
                     if runtime is not None:
                         await connector.stop(app)
         finally:
@@ -132,12 +174,18 @@ def create_app(settings: Settings | None = None, *, start_background: bool = Tru
                 task.cancel()
                 with contextlib.suppress(asyncio.CancelledError):
                     await task
+            await app.state.orch_runs.close()  # viewers hear "interrupted" before the turns are cancelled
             await chat.stop(app)
             await mail.stop()
             await client.aclose()
+            await agent_client.aclose()
+            await outside_http.aclose()
             await pool.close()
 
     app = FastAPI(title="UACC", lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
+    # Release 3.6.2 Task 2: the build this server serves (GET /api/v2/version), read from index.html now and again
+    # whenever the file changes
+    app.state.build_reader = version.BuildReader(FRONTEND)
 
     @app.middleware("http")
     async def harden(request: Request, call_next):
@@ -170,20 +218,27 @@ def create_app(settings: Settings | None = None, *, start_background: bool = Tru
     app.include_router(mail_routes.router)
     app.include_router(automation_routes.router)
     app.include_router(memory_routes.router)
+    app.include_router(venture_routes.router)
+    app.include_router(lead_routes.router)  # Release 3.4 Task 3: the Leads list
+    app.include_router(connect_routes.router)  # Release 3.4 Task 7: outside connectors (Apollo)
+    app.include_router(idea_routes.router)  # Release 3.4 Task 5: the Ideas list
+    app.include_router(week_routes.router)  # Release 3.3 Task 7: the Review screen (Week)
+    app.include_router(version_routes.router)  # Release 3.6.2 Task 2: "A new version of Pond is ready."
+    app.include_router(hook_routes.router)  # Release 3.3 Task 10: webhook agents' replies (no session, no cookies)
 
     # Release 2: the Claude / ChatGPT connector, before the SPA catch-all. Its host guard is always on: with the
     # connector off, the public host serves nothing at all.
     runtime = connector.mount(app, settings)
     app.add_middleware(connector.PublicHostGuard, settings=settings)
 
-    @app.get("/healthz")
+    @app.get("/healthz", dependencies=[Depends(deps.public)])
     async def healthz():
         return {"ok": True}
 
     if FRONTEND.exists():
         app.mount("/assets", StaticFiles(directory=FRONTEND / "assets"), name="assets")
 
-        @app.get("/{path:path}", include_in_schema=False)
+        @app.get("/{path:path}", include_in_schema=False, dependencies=[Depends(deps.public)])
         async def spa(path: str):
             candidate = (FRONTEND / path).resolve()
             if path and candidate.is_file() and FRONTEND in candidate.parents:

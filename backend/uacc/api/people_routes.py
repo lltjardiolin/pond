@@ -1,10 +1,17 @@
-"""/api/v2/people/*: who can sign in. Any owner can invite a person, cancel an invite, and disable or re-enable
-another person. Nobody can disable themselves, so there is always at least one owner who can sign in.
-Inviting, disabling and enabling need a recent passkey check (the 10-minute verified window).
-Each person also keeps a private list of personal details the orchestrator must never send to an agent."""
+"""/api/v2/people/*: who can sign in. Any owner can invite a person (as an owner or a member), cancel an invite,
+disable or re-enable another person, and change another person's role. Nobody can disable themselves or change their
+own role, and the last enabled owner is never made a member, so there is always at least one owner who can sign in.
+Inviting, disabling, enabling and role changes need a recent passkey check (the 10-minute verified window).
+Each person also keeps a private list of personal details the orchestrator must never send to an agent.
+
+Release 3.4 (spec 18.4): an owner assigns each person ventures (active ones only) and marks a member outside-hosted
+(the webhook agent's sign-in: never an owner); an invite carries both and accepting it applies them. For a member the ventures are
+the data boundary (scope.Viewer); an owner's own are only their saved "My ventures" filter (PUT /people/me/ventures).
+"""
 import json
 import secrets as pysecrets
 from datetime import timedelta
+from typing import Literal
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Request
@@ -12,7 +19,7 @@ from pydantic import BaseModel, Field, field_validator
 
 from .. import agent_tools, audit, memvault, policy, vault
 from ..auth import Principal, _sha
-from .deps import current_principal, owner
+from .deps import owner, signed_in
 
 router = APIRouter(prefix="/api/v2/people")
 
@@ -37,7 +44,45 @@ class NameIn(BaseModel):
         return _clean_name(v)
 
 
-InviteIn = NameIn
+Role = Literal["owner", "member"]
+
+
+MAX_VENTURES = 50
+
+
+class InviteIn(NameIn):
+    role: Role = "member"
+    venture_ids: list[UUID] = Field(default_factory=list, max_length=MAX_VENTURES)
+    outside_hosted: bool = False
+
+
+class PersonIn(BaseModel):
+    role: Role | None = None
+    venture_ids: list[UUID] | None = Field(default=None, max_length=MAX_VENTURES)
+    outside_hosted: bool | None = None
+
+
+class MyVenturesIn(BaseModel):
+    venture_ids: list[UUID] = Field(max_length=MAX_VENTURES)
+
+
+async def _active_ventures(conn, ids: list[UUID]) -> list[UUID]:
+    """The ids, de-duplicated in order, when every one is an active venture; 422 otherwise."""
+    ids = list(dict.fromkeys(ids))
+    found = {r["id"] for r in await (await conn.execute(
+        "select id from ventures where id = any(%s::uuid[]) and archived_at is null", (ids,))).fetchall()}
+    if len(found) != len(ids):
+        raise HTTPException(422, "each venture must be an active venture")
+    return ids
+
+
+async def _assign(conn, principal: Principal, user_id: UUID, ids: list[UUID]) -> None:
+    """Replace the person's ventures (already checked active), audited with the count only."""
+    await conn.execute("delete from user_ventures where user_id = %s", (user_id,))
+    for v in ids:
+        await conn.execute("insert into user_ventures (user_id, venture_id) values (%s, %s)", (user_id, v))
+    await audit.record(conn, action="person.ventures", outcome="ok", actor_user_id=principal.user_id,
+                       device_id=principal.device_id, target=str(user_id), detail={"ventures": len(ids)})
 
 
 class PrivateTermsIn(BaseModel):
@@ -66,14 +111,19 @@ def _require_verified(principal: Principal) -> None:
 async def people(request: Request, principal: Principal = Depends(owner)):
     async with request.app.state.pool.connection() as conn:
         users = await (await conn.execute(
-            """select u.id, u.display_name, u.role, u.created_at, u.disabled_at, u.vault_enabled,
+            """select u.id, u.display_name, u.role, u.created_at, u.disabled_at, u.vault_enabled, u.outside_hosted,
+                      array(select uv.venture_id::text from user_ventures uv join ventures v on v.id = uv.venture_id
+                            where uv.user_id = u.id and v.archived_at is null order by v.position, v.created_at)
+                          as venture_ids,
                       (select count(*) from vault_notes n where n.user_id = u.id) as vault_notes,
                       count(d.id) filter (where d.revoked_at is null) as devices,
                       max(d.last_used_at) as last_sign_in
                from users u left join devices d on d.user_id = u.id
                group by u.id order by u.created_at""")).fetchall()
         invites = await (await conn.execute(
-            """select i.id, i.display_name, i.created_at, i.expires_at, u.display_name as created_by_name
+            """select i.id, i.display_name, i.role, i.created_at, i.expires_at, i.outside_hosted,
+                      array(select x::text from unnest(i.venture_ids) x) as venture_ids,
+                      u.display_name as created_by_name
                from invites i join users u on u.id = i.created_by
                where i.used_at is null and i.revoked_at is null and i.expires_at > now()
                order by i.created_at desc""")).fetchall()
@@ -84,20 +134,25 @@ async def people(request: Request, principal: Principal = Depends(owner)):
 @router.post("/invites")
 async def create_invite(body: InviteIn, request: Request, principal: Principal = Depends(owner)):
     _require_verified(principal)
+    if body.outside_hosted and body.role == "owner":
+        raise HTTPException(422, "an owner cannot be outside-hosted")
     token = pysecrets.token_urlsafe(24)
     async with request.app.state.pool.connection() as conn, conn.transaction():
+        venture_ids = await _active_ventures(conn, body.venture_ids)
         open_count = (await (await conn.execute(
             "select count(*) as n from invites where used_at is null and revoked_at is null and expires_at > now()"
         )).fetchone())["n"]
         if open_count >= MAX_OPEN_INVITES:
             raise HTTPException(409, f"{MAX_OPEN_INVITES} invites are already open; cancel one first")
         row = await (await conn.execute(
-            """insert into invites (token_hash, display_name, role, created_by, expires_at)
-               values (%s, %s, 'owner', %s, now() + %s) returning id, expires_at""",
-            (_sha(token), body.display_name, principal.user_id, INVITE_TTL))).fetchone()
+            """insert into invites (token_hash, display_name, role, created_by, expires_at, venture_ids, outside_hosted)
+               values (%s, %s, %s, %s, now() + %s, %s, %s) returning id, expires_at""",
+            (_sha(token), body.display_name, body.role, principal.user_id, INVITE_TTL, venture_ids,
+             body.outside_hosted))).fetchone()
         await audit.record(conn, action="invite.create", outcome="ok", actor_user_id=principal.user_id,
                            device_id=principal.device_id, target=str(row["id"]),
-                           detail={"display_name": body.display_name})
+                           detail={"display_name": body.display_name, "role": body.role,
+                                   "ventures": len(venture_ids), "outside_hosted": body.outside_hosted})
     origin = request.app.state.settings.origin
     # The code is shown once; only its hash is stored.
     return {"id": str(row["id"]), "code": token, "link": f"{origin}/?invite={token}",
@@ -118,7 +173,7 @@ async def cancel_invite(invite_id: UUID, request: Request, principal: Principal 
 
 
 @router.post("/me/name")
-async def rename_me(body: NameIn, request: Request, principal: Principal = Depends(current_principal)):
+async def rename_me(body: NameIn, request: Request, principal: Principal = Depends(signed_in)):
     async with request.app.state.pool.connection() as conn:
         await conn.execute("update users set display_name = %s where id = %s", (body.display_name, principal.user_id))
         await audit.record(conn, action="person.rename", outcome="ok", actor_user_id=principal.user_id,
@@ -126,8 +181,31 @@ async def rename_me(body: NameIn, request: Request, principal: Principal = Depen
     return {"ok": True}
 
 
+@router.get("/me/ventures")
+async def my_ventures(request: Request, principal: Principal = Depends(signed_in)):
+    """The caller's assigned active ventures: a member's boundary (read only), an owner's saved filter."""
+    async with request.app.state.pool.connection() as conn:
+        rows = await (await conn.execute(
+            """select v.id, v.slug, v.title from user_ventures uv join ventures v on v.id = uv.venture_id
+               where uv.user_id = %s and v.archived_at is null order by v.position, v.created_at""",
+            (principal.user_id,))).fetchall()
+    return {"venture_ids": [str(r["id"]) for r in rows],
+            "ventures": [{**r, "id": str(r["id"])} for r in rows], "can_edit": principal.role == "owner"}
+
+
+@router.put("/me/ventures")
+async def set_my_ventures(body: MyVenturesIn, request: Request, principal: Principal = Depends(signed_in)):
+    """An owner saves their "My ventures" filter. A member's ventures are set by an owner only (403)."""
+    if principal.role != "owner":
+        raise HTTPException(403, "an owner assigns your ventures")
+    async with request.app.state.pool.connection() as conn, conn.transaction():
+        ids = await _active_ventures(conn, body.venture_ids)
+        await _assign(conn, principal, principal.user_id, ids)
+    return {"venture_ids": [str(v) for v in ids]}
+
+
 @router.get("/me/private-terms")
-async def my_private_terms(request: Request, principal: Principal = Depends(current_principal)):
+async def my_private_terms(request: Request, principal: Principal = Depends(owner)):
     async with request.app.state.pool.connection() as conn:
         try:
             terms = await agent_tools.load_personal_terms(conn, principal.user_id)
@@ -141,7 +219,7 @@ async def my_private_terms(request: Request, principal: Principal = Depends(curr
 
 @router.put("/me/private-terms")
 async def set_my_private_terms(body: PrivateTermsIn, request: Request,
-                               principal: Principal = Depends(current_principal)):
+                               principal: Principal = Depends(owner)):
     _require_verified(principal)
     async with request.app.state.pool.connection() as conn, conn.transaction():
         await conn.execute("update users set personal_terms_ciphertext = %s where id = %s",
@@ -151,6 +229,50 @@ async def set_my_private_terms(body: PrivateTermsIn, request: Request,
                            device_id=principal.device_id, detail={"count": len(body.terms)})
     await memvault.hook_reconcile(request.app.state.pool, principal.user_id)  # the vault is redacted again now
     return {"terms": body.terms, "masked": False}
+
+
+@router.patch("/{user_id}")
+async def change_person(user_id: UUID, body: PersonIn, request: Request, principal: Principal = Depends(owner)):
+    """An owner changes another person's role, ventures (active ones only) or outside-hosted flag (members only; making
+    someone an owner clears it). Takes effect on that person's next request (the role and the Viewer are read with the
+    session each time)."""
+    _require_verified(principal)
+    if body.role is None and body.venture_ids is None and body.outside_hosted is None:
+        raise HTTPException(422, "nothing to change")
+    if body.role is not None and user_id == principal.user_id:
+        raise HTTPException(409, "you cannot change your own role")
+    if body.role == "owner" and body.outside_hosted:
+        raise HTTPException(422, "an owner cannot be outside-hosted")
+    async with request.app.state.pool.connection() as conn, conn.transaction():
+        # The enabled owners are locked first, so two demotions at once cannot leave nobody who can manage people.
+        owners = {r["id"] for r in await (await conn.execute(
+            "select id from users where role = 'owner' and disabled_at is null order by id for update")).fetchall()}
+        row = await (await conn.execute("select role, outside_hosted from users where id = %s for update",
+                                        (user_id,))).fetchone()
+        if not row:
+            raise HTTPException(404, "person not found")
+        old = row["role"]
+        new = body.role or old
+        if body.outside_hosted and new == "owner":
+            raise HTTPException(422, "an owner cannot be outside-hosted")
+        if body.venture_ids is not None:
+            await _assign(conn, principal, user_id, await _active_ventures(conn, body.venture_ids))
+        if new != old:
+            if old == "owner" and not owners - {user_id}:
+                raise HTTPException(409, "the last enabled owner cannot be made a member")
+            await conn.execute("update users set role = %s, outside_hosted = outside_hosted and %s = 'member' "
+                               "where id = %s", (new, new, user_id))
+            if new == "member":  # final review M-4: their owner-days notices are marked read (and hidden, below)
+                await conn.execute("update notifications set read_at = now() where user_id = %s and read_at is null",
+                                   (user_id,))
+            await audit.record(conn, action="person.role", outcome="ok", actor_user_id=principal.user_id,
+                               device_id=principal.device_id, target=str(user_id),
+                               detail={"old_role": old, "new_role": new})
+        if body.outside_hosted is not None and body.outside_hosted != row["outside_hosted"]:
+            await conn.execute("update users set outside_hosted = %s where id = %s", (body.outside_hosted, user_id))
+            await audit.record(conn, action="person.outside_hosted", outcome="on" if body.outside_hosted else "off",
+                               actor_user_id=principal.user_id, device_id=principal.device_id, target=str(user_id))
+    return {"ok": True, "role": new}
 
 
 @router.post("/{user_id}/disable")

@@ -1,4 +1,4 @@
-// Chat (Figma "07 CHAT", release 2.1; "09 RELEASE 3.1 CHAT"): the owner talks with Claude and ChatGPT on his own sign-ins.
+// Chat (Figma "07 CHAT", release 2.1; "09 RELEASE 3.1 CHAT"): the owner talks with Claude and ChatGPT on their own sign-ins.
 // They can read; only the orchestrator acts. A reply that tags the other engine hands off to it (at most 4 times, then "Your
 // turn"). Replies are rendered as text (Markdown without HTML). While a reply is being written the thread is polled
 // every 1.5 s. Release 3.1: files (+, drag and drop, paste an image) with what the engines got on each chip; the file
@@ -8,7 +8,7 @@ import { createPortal } from "react-dom";
 import {
   api, ApiError, ENGINE_NAME, errorText, isUuid, modelName, upload, type BoardAgent, type ChatAttachment, type ChatConversation,
   type ChatEngine, type ChatEngines, type ChatMessage, type ChatQuote, type ChatStorage, type ChatThread, type InertTag,
-  type AttachmentText, type Integration, type Proposal,
+  type AttachmentText, type Integration, type Proposal, type VentureOption, type VenturesView,
 } from "../api";
 import { startModel } from "../chatDefaults";
 import {
@@ -18,19 +18,29 @@ import { ConfirmDialog } from "../ConfirmDialog";
 import { clock, dayLabel, dayWord, listTime } from "../format";
 import { Icon } from "../icons";
 import { readKey, writeKey } from "../personal";
+import { VenturePick } from "../VenturePick";
+import { sharedAgents } from "../ventureText";
+import {
+  editInChat, headerLine, markerLine, mergeStepQuote, MODE_NAME, MODES, pickerNote, sessionAnnouncement, sessionLive,
+  stopBody, taggedAgents, typedMode, waitFor, type SessionNoteMeta,
+  type ChatSession, type SessionMode, type SessionStep,
+} from "../sessionText";
 import { useVoice } from "../voice";
 import { MicButton, PendingBubble, UndoBar, VoiceHint, VoiceStatus } from "../VoiceParts";
 import { Overlay } from "./Channels";
 import {
   type Chip, ComposerChips, DeleteConversation, DropZone, FileMenu, ImageView, LimitBanners, SentChips, TextView,
 } from "./ChatFiles";
-import { AgentMessage, Dispatch, InertChips, OrchMessage, MentionMenu, MessageActions, type TagOption } from "./ChatTags";
+import {
+  AgentMessage, Dispatch, InertChips, OrchMessage, MentionMenu, MessageActions, SessionNote, WrapupSteps, type TagOption,
+} from "./ChatTags";
 import { Markdown } from "./Documents";
 import { orchName, orchTag } from "../orchestrator.ts";
 
 const POLL_MS = 1500;
 const LOKI_POLL_MS = 3000;    // an @orchestrator question is waiting for its answer
 const AGENT_POLL_MS = 15000;  // a tag went out today: its reply may come back into the conversation
+const SESSION_POLL_MS = 5000;  // Release 3.7: an agent session runs here, or its wrap-up is on its way
 const BOARD_STALE_MS = 30000; // the @ menu's agent chips are refreshed when it opens after this long
 const OTHER: Record<ChatEngine, ChatEngine> = { claude: "chatgpt", chatgpt: "claude" };
 const TALK_ONLY = "Tools are off for ChatGPT on this server";
@@ -58,7 +68,7 @@ function tagged(text: string): React.ReactNode {
   return out;
 }
 
-/** The owner's text: lines he quoted ("> ...", from Quote) as a quote block, the rest with its tags marked. */
+/** The owner's text: lines they quoted ("> ...", from Quote) as a quote block, the rest with its tags marked. */
 function OwnerText({ text }: { text: string }) {
   const blocks: { quote: boolean; lines: string[] }[] = [];
   for (const line of text.split("\n")) {
@@ -188,6 +198,9 @@ export default function Chat({ openId, clearOpen, ownerName, openSettings, integ
   const [conv, setConv] = useState<ChatConversation | null>(null);
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [cards, setCards] = useState<Record<string, Proposal>>({});
+  // Release 3.7 (spec call 5): the header's venture picker (shown once some agent is in two or more ventures)
+  const [ventures, setVentures] = useState<{ options: VentureOption[]; shared: boolean }>({ options: [], shared: false });
+  const [draftVenture, setDraftVenture] = useState<string | null>(null);  // picked for a chat not yet created (fix M1)
   const [generating, setGenerating] = useState(false);
   const [draft, setDraft] = useState<Partial<Record<ChatEngine, string>>>({});  // models picked for a chat not yet created
   // Words a closed Chat left unsent (spoken inside the 3-second undo) come back into the box.
@@ -212,9 +225,19 @@ export default function Chat({ openId, clearOpen, ownerName, openSettings, integ
   const [storage, setStorage] = useState<ChatStorage | null>(null);
   const [dragging, setDragging] = useState(0);  // files over the conversation (0: none)
   const [board, setBoard] = useState<BoardAgent[] | null>(null);
-  const [quotes, setQuotes] = useState<(ChatQuote & { at: string; who: string })[]>([]);
+  // `steps`: a quote made by Edit in Chat (the plan steps' owners it holds), not the owner's own Quote of a whole message
+  const [quotes, setQuotes] = useState<(ChatQuote & { at: string; who: string; steps?: string[] })[]>([]);
   const [prefilled, setPrefilled] = useState<string | null>(null);  // "Prefilled from Claude's suggestion"
   const [editing, setEditing] = useState<Proposal | null>(null);  // the card Edit came from: closed when the new one is sent
+  // Release 3.7 (spec Part 2): the conversation's latest agent session, the composer's mode picker, Stop's confirm.
+  const [session, setSession] = useState<ChatSession | null>(null);
+  const [mode, setMode] = useState<SessionMode | null>(null);
+  const [waitOn, setWaitOn] = useState(false);  // final fix (owner decision): the "Wait for the webhook agent" toggle
+  const [stopAsk, setStopAsk] = useState(false);
+  const [stopBusy, setStopBusy] = useState(false);
+  const [stopError, setStopError] = useState<string | null>(null);
+  const [announce, setAnnounce] = useState("");  // fix round 1 (M3): the one polite live region's latest session change
+  const seenSession = useRef<{ conv: string | null; note: string | null; state: string } | null>(null);
   const [textView, setTextView] = useState<{ a: ChatAttachment; data: AttachmentText | null; error: string | null } | null>(null);
   const [fileMenu, setFileMenu] = useState<{ a: ChatAttachment; at: DOMRect | null } | null>(null);
   const [fileBusy, setFileBusy] = useState(false);
@@ -273,7 +296,9 @@ export default function Chat({ openId, clearOpen, ownerName, openSettings, integ
     const r = await api.get<ChatThread>(`/api/v2/chat/conversations/${encodeURIComponent(id)}/messages`);
     if (viewing.current !== id) return;
     setConv(r.conversation);
+    setVentures({ options: r.venture_options ?? [], shared: !!r.shared_agents });
     setMessages(r.messages);
+    setSession(r.session ?? null);
     setCards((c) => {
       const next = { ...c, ...(r.cards ?? {}) };
       for (const [k, v] of Object.entries(c)) if (v.label === "Replaced" && next[k]) next[k] = { ...next[k], label: "Replaced" };
@@ -281,7 +306,7 @@ export default function Chat({ openId, clearOpen, ownerName, openSettings, integ
     });
     setGenerating(r.generating);
     // Quotes kept by the server but no longer on screen (a reload, another device): dropped, so the owner's next message
-    // is marked as read from Chat only for text he can see he quoted (review I-2).
+    // is marked as read from Chat only for text they can see they quoted (review I-2).
     if (first && r.pending_quotes?.length) api.del(`/api/v2/chat/conversations/${encodeURIComponent(id)}/quote`).catch(() => {});
     if (first) {
       setChips((r.pending_attachments ?? []).map((a) => ({ key: `s${a.id}`, name: a.name, size: a.size, kind: a.kind, progress: null, att: a, error: null })));
@@ -321,9 +346,10 @@ export default function Chat({ openId, clearOpen, ownerName, openSettings, integ
     setQuotes([]);
     setPrefilled(null);
     setEditing(null);
+    setSession(null); setMode(null); setWaitOn(false); setStopAsk(false); setAnnounce("");
     setGenerating(false);
     setError(null);
-    setDraft({});
+    setDraft({}); setDraftVenture(null);
     setMention(null);
     if (!id) { setTimeout(() => input.current?.focus(), 0); return; }
     try { await loadMessages(id, true); } catch (e) {
@@ -364,7 +390,10 @@ export default function Chat({ openId, clearOpen, ownerName, openSettings, integ
     return Boolean(task && !answeredTasks.has(task));
   }));
   const orchFresh = orchWaiting && Date.now() - Date.parse(lastOwnerAsked!.created_at) < LOKI_WAIT_MS;
-  const every = generating ? POLL_MS : orchFresh ? LOKI_POLL_MS : orchWaiting || awaiting ? AGENT_POLL_MS : null;
+  // fix round 1 (M6): the orchestrator busy with the wrap-up ("waiting", retried for up to 30 minutes) polls at the slow pace
+  const every = generating ? POLL_MS : orchFresh ? LOKI_POLL_MS
+    : sessionLive(session) ? (session?.state !== "running" && session?.wrapup_state === "waiting" ? AGENT_POLL_MS : SESSION_POLL_MS)
+    : orchWaiting || awaiting ? AGENT_POLL_MS : null;
   useEffect(() => {
     if (!activeId || every === null) return;
     let timer: number | undefined;
@@ -403,6 +432,25 @@ export default function Chat({ openId, clearOpen, ownerName, openSettings, integ
     } catch (ex) { setError(errorText(ex, "Couldn't change the model.")); }
   }
 
+  /** The header's venture: the conversation's, or the one picked for a new chat. */
+  const chatVenture = activeId ? conv?.venture_id ?? null : draftVenture;
+  // Fix M1: a new chat has no conversation to read the ventures from, so they come from the Ventures list.
+  useEffect(() => {
+    api.get<VenturesView>("/api/v2/ventures").then((v) => setVentures((cur) => cur.options.length ? cur
+      : { options: v.ventures.map((x) => ({ id: x.id, title: x.title })), shared: sharedAgents(v.ventures) }))
+      .catch(() => { /* no picker until a conversation is opened */ });
+  }, []);
+
+  /** Release 3.7: the venture this conversation is for; a tag in it gives a shared agent's card that venture. */
+  async function pickVenture(id: string | null) {
+    if (!activeId) { setDraftVenture(id); return; }
+    try {
+      const r = await api.patch<{ conversation: ChatConversation }>(`/api/v2/chat/conversations/${encodeURIComponent(activeId)}`,
+        { venture_id: id });
+      if (viewing.current === activeId) setConv((c) => ({ ...r.conversation, generating: c?.generating ?? false }));
+    } catch (ex) { setError(errorText(ex, "Couldn't change the venture.")); }
+  }
+
   /** A new chat is made on the server when its first file is attached (a file needs a conversation to belong to). */
   async function ensureConversation(): Promise<string> {
     if (viewing.current) return viewing.current;
@@ -410,12 +458,13 @@ export default function Chat({ openId, clearOpen, ownerName, openSettings, integ
     creating.current ??= (async () => {
       const models: Record<string, string> = {};
       for (const e of TAGS) { const m = modelOf(e); if (m) models[MODEL_FIELD[e]] = m; }
+      if (draftVenture) models.venture_id = draftVenture;
       const created = (await api.post<{ conversation: ChatConversation }>("/api/v2/chat/conversations", models)).conversation;
       if (viewing.current === null) {
         viewing.current = created.id;
         setActiveId(created.id);
         setConv(created);
-        setDraft({});
+        setDraft({}); setDraftVenture(null);
         madeForFiles.current = created.id;
       }
       return created.id;
@@ -577,15 +626,32 @@ export default function Chat({ openId, clearOpen, ownerName, openSettings, integ
   }
 
   // --- Quote ---
-  async function quote(body: { message_id: string } | { attachment_id: string }, who: string, at: string) {
-    if (!activeId) return;
+  /** `part`: only this part of the message is shown and sent as the quote (Edit in Chat on one plan step); the server
+   * still holds the whole message as the composer's quoted context, so the next message is tainted by it either way. */
+  async function quote(body: { message_id: string } | { attachment_id: string }, who: string, at: string,
+    part?: { text: string; steps: string[] }): Promise<boolean> {
+    if (!activeId) return false;
     setFileMenu(null);
     try {
       const r = await api.post<{ quote: ChatQuote }>(`/api/v2/chat/conversations/${encodeURIComponent(activeId)}/quote`, body);
-      if (viewing.current !== activeId) return;
-      setQuotes((qs) => [...qs.filter((x) => x.id !== r.quote.id), { ...r.quote, who, at }]);
+      if (viewing.current !== activeId) return false;
+      setQuotes((qs) => [...qs.filter((x) => x.id !== r.quote.id), { ...r.quote, who, at, ...(part ?? {}) }]);
       setTimeout(() => input.current?.focus(), 0);
-    } catch (e) { setError(errorText(e, "Couldn't quote that.")); }
+      return true;
+    } catch (e) { setError(errorText(e, "Couldn't quote that.")); return false; }
+  }
+
+  /** Edit in Chat on a plan step Make task refused (draft first), review M-6: the step's words are the orchestrator's, so they go
+   * in as a Quote of the wrap-up (pending_quotes on the server: the owner's message is marked as read from Chat and the card
+   * it makes says so), never as typed text; the text box gets only the step owner's tag. A failed quote adds nothing. */
+  async function editStep(m: ChatMessage, step: { agent: string; text: string }) {
+    const e = editInChat(step);
+    // Fix round 1: a second step of the same wrap-up joins the first in one chip (one pending quote per message);
+    // the owner's own Quote of the whole wrap-up already holds it, so that one stays
+    const merged = mergeStepQuote(quotesRef.current.find((x) => x.id === m.id), step);
+    const ok = "keep" in merged || await quote({ message_id: m.id }, merged.who, m.created_at, { text: merged.text, steps: merged.steps });
+    if (!ok) return;
+    prefill(e.tag, `${orchName()}'s plan step`);
   }
   function dropQuote(id: string) {
     const left = quotes.filter((x) => x.id !== id);
@@ -637,17 +703,27 @@ export default function Chat({ openId, clearOpen, ownerName, openSettings, integ
       if (!id) {
         const models: Record<string, string> = {};
         for (const e of TAGS) { const m = modelOf(e); if (m) models[MODEL_FIELD[e]] = m; }
+        if (draftVenture) models.venture_id = draftVenture;
         created = (await api.post<{ conversation: ChatConversation }>("/api/v2/chat/conversations", models)).conversation;
         id = created.id;
       }
       const r = await api.post<{ message: ChatMessage; engines: ChatEngine[] }>(
-        `/api/v2/chat/conversations/${encodeURIComponent(id)}/messages`, { text: body, attachment_ids: files.map((c) => c.att!.id) });
+        `/api/v2/chat/conversations/${encodeURIComponent(id)}/messages`, {
+          text: body, attachment_ids: files.map((c) => c.att!.id),
+          // Release 3.4: text the app prefilled (a card's Edit, a suggestion) is not the owner's own words for @orchestrator
+          composed: prefilled ? "app" : undefined,
+          // Release 3.7: the mode picker (with two or more tagged agents it starts a session; the server decides)
+          ...(sessionMode ? { mode: sessionMode } : {}),
+          // final fix: the rounds wait for the outside agent (else they only summarize at the end)
+          ...(sessionMode && waitBox?.checked ? { wait_outside: true } : {}),
+        });
       // Clear the composer only if it still holds what was sent, in the same conversation: text typed meanwhile, or
       // a draft in another chat opened while the send was pending, stays.
       if (viewing.current === from || (from === null && viewing.current === id)) {
         if (spoken === undefined && textRef.current === sent) setText("");
         if (quoted) setQuotes([]);
         setPrefilled(null);
+        setMode(null); setWaitOn(false);
         if (id === madeForFiles.current) madeForFiles.current = null;  // it has a message now: never cleaned up
         // Sent from a card's Edit: the new message makes the new card, so the first one is closed (review I-3).
         // Only when that agent got its new card (or the fixed request): a refusal (the daily cap, say) keeps the first
@@ -668,7 +744,7 @@ export default function Chat({ openId, clearOpen, ownerName, openSettings, integ
         viewing.current = id;
         setActiveId(id);
         setConv(created);
-        setDraft({});
+        setDraft({}); setDraftVenture(null);
       }
       if (viewing.current === id) {
         setMessages((ms) => [...ms, r.message]);
@@ -694,7 +770,7 @@ export default function Chat({ openId, clearOpen, ownerName, openSettings, integ
         viewing.current = created.id;
         setActiveId(created.id);
         setConv(created);
-        setDraft({});
+        setDraft({}); setDraftVenture(null);
         reloadList();
         loadMessages(created.id).catch(() => {});
       } else if (id) loadMessages(id).catch(() => {});
@@ -710,6 +786,21 @@ export default function Chat({ openId, clearOpen, ownerName, openSettings, integ
       await api.post(`/api/v2/chat/conversations/${encodeURIComponent(activeId)}/stop`);
       await loadMessages(activeId);
     } catch (e) { setError(errorText(e, "Couldn't stop the reply.")); } finally { setStopping(false); }
+  }
+
+  async function stopSession() {
+    if (!activeId) return;
+    setStopBusy(true);
+    setStopError(null);
+    try {
+      const r = await api.post<{ session: ChatSession | null }>(`/api/v2/chat/conversations/${encodeURIComponent(activeId)}/session/stop`);
+      setSession(r.session);
+      setStopAsk(false);
+      await loadMessages(activeId).catch(() => {});
+    } catch (e) {
+      setStopError(errorText(e, "Couldn't stop the session. Try again."));
+      loadMessages(activeId).catch(() => {});  // it may have ended meanwhile
+    } finally { setStopBusy(false); }
   }
 
   function copy(m: ChatMessage) {
@@ -835,14 +926,53 @@ export default function Chat({ openId, clearOpen, ownerName, openSettings, integ
     leave(null);
     viewing.current = null; setActiveId(null); setComposing(false); setConv(null); setMessages([]); setError(null);
     setChips([]); setLimits([]); setQuotes([]); setPrefilled(null); setEditing(null); setCards({});
+    setSession(null); setMode(null); setWaitOn(false); setStopAsk(false);
   }
   const count = list ? `${list.length} ${list.length === 1 ? "conversation" : "conversations"}${q.trim() ? "" : " · newest first"}` : "";
   const allFiles = [...filesOf(messages), ...chips.flatMap((c) => (c.att ? [c.att] : []))];
   const budget = budgetLine(quotes, text);
+  // Release 3.7: the agents the text tags and the mode (the word after the tags wins over the picker, as on the server)
+  const agentNames = (board ?? []).map((a) => a.name);
+  const tagged = taggedAgents(text, agentNames);
+  const typed = typedMode(text, agentNames);
+  const sessionMode = tagged.length >= 2 ? typed ?? mode : mode;
+  const running = session?.state === "running";
+  const outsideNames = (board ?? []).filter((a) => a.runtime_kind === "webhook").map((a) => a.name);
+  const waitBox = waitFor(sessionMode, tagged, outsideNames, waitOn, text);
+  const modeNote = pickerNote(sessionMode, tagged, running, outsideNames, !!waitBox?.checked);
+  const showMode = tagged.length > 0 || mode !== null;
+  const sessionHead = session ? headerLine(session, Date.now()) : null;
+  const lastNote = [...messages].reverse().find((m) => m.role === "session") ?? null;
+  // Who replied to each round (an agent's reply carries {session_id, round}), for the round markers.
+  const repliedIn = new Map<string, string[]>();
+  for (const m of messages) {
+    const at = m.role === "agent" && m.agent_event === "replied" ? m.session as { session_id?: string; round?: number } | undefined : undefined;
+    if (!at?.session_id || typeof at.round !== "number" || !m.agent) continue;
+    const k = `${at.session_id}:${at.round}`;
+    repliedIn.set(k, [...(repliedIn.get(k) ?? []), m.agent.name]);
+  }
+  // Fix round 1 (M3): the latest session change, said once in one polite live region: a new round marker or note, or
+  // the session's state (stopped, ended, wrap-up). A first look at a conversation (or a poll with nothing new) says
+  // nothing; the minutes left never do.
+  const noteMeta = lastNote?.session as SessionNoteMeta | undefined;
+  const noteText = !lastNote ? null : noteMeta?.kind === "round"
+    ? markerLine(noteMeta, session, repliedIn.get(`${noteMeta.session_id}:${noteMeta.round}`) ?? []) : lastNote.text;
+  const stateKey = session ? `${session.state}|${session.wrapup_state ?? ""}` : "";
+  const stateText = sessionHead?.text.replace(/, \d+ min left$/, "") ?? null;
+  const loaded = Boolean(activeId && conv?.id === activeId);
+  useEffect(() => {
+    if (!loaded) return;
+    const seen = seenSession.current;
+    const now = { note: lastNote?.id ?? null, state: stateKey };
+    const say = sessionAnnouncement(seen && seen.conv === activeId ? seen : null,
+      { ...now, noteText, stateText });
+    seenSession.current = { conv: activeId, ...now };
+    if (say) setAnnounce(say);
+  }, [loaded, activeId, lastNote?.id, stateKey]); // eslint-disable-line react-hooks/exhaustive-deps
   const canSend = !sending && !generating && voice.phase === "idle" && !uploading && Boolean(text.trim() || ready.length)
     && !budget?.over;
   const sees = (e: ChatEngine) => Boolean(engines?.[e].images);
-  // The files an engine reply read: those of the owner message it answered (every reply until his next message).
+  // The files an engine reply read: those of the owner message it answered (every reply until their next message).
   const answered = (n: number) => {
     for (let k = n - 1; k >= 0; k--) if (messages[k].role === "owner") return messages[k].attachments ?? [];
     return [];
@@ -869,6 +999,18 @@ export default function Chat({ openId, clearOpen, ownerName, openSettings, integ
       onQuote={() => quote({ message_id: m.id }, m.speaker ?? m.label, m.created_at)} />
   );
   const onPrefill = (m: ChatMessage) => (t: InertTag) => prefill(t.prefill, `${m.speaker ?? "a reply"}'s suggestion`);
+  /** A Plan wrap-up's steps under the orchestrator's message, each with Make task. */
+  const wrapSteps = (m: ChatMessage) => {
+    const w = m.session as { session_id?: string; kind?: string; steps?: SessionStep[] } | undefined;
+    if (w?.kind !== "wrapup" || !w.session_id || !w.steps?.length) return undefined;
+    const sid = w.session_id;
+    return <WrapupSteps sessionId={sid} steps={w.steps} cards={cards} integrations={integrations}
+      onCard={(p) => setCards((c) => ({ ...c, [p.id]: p }))}
+      onEditInChat={(step) => { editStep(m, step); }}
+      onMade={(n, cardId) => setMessages((ms) => ms.map((x) => x.id !== m.id ? x : {
+        ...x, session: { ...w, session_id: sid, kind: "wrapup", steps: w.steps!.map((st) => st.n === n ? { ...st, card_id: cardId } : st) },
+      }))} />;
+  };
 
   return (
     <section className="chat">
@@ -933,8 +1075,24 @@ export default function Chat({ openId, clearOpen, ownerName, openSettings, integ
                 onPick={(m) => pickModel("claude", m)} />
               <ModelPicker engine="chatgpt" engines={engines} value={modelOf("chatgpt")} disabled={gptSignedOut || generating}
                 onPick={(m) => pickModel("chatgpt", m)} />
+              {(ventures.shared || chatVenture) && (activeId ? !!conv : true) && (
+                <VenturePick prefix="Venture" heading="Venture of this chat" className="chat-picker chat-venture"
+                  label={chatVenture ? ventures.options.find((v) => v.id === chatVenture)?.title ?? "Archived venture" : "None"}
+                  choices={[...ventures.options, { id: null, title: "None" }]} current={chatVenture}
+                  onPick={pickVenture} foot="Tags here use it for an agent in that venture" />
+              )}
             </div>
+            {/* fix round 1: shown while the session runs or its wrap-up is on the way; gone once it is done. Not a live
+                region (its minutes change every poll): the one below announces only what is new. */}
+            {session && sessionHead?.live && (
+              <div className="chat-session-bar live">
+                <Icon name="chat" size={14} /><span className="grow">{sessionHead.text}</span>
+                {sessionHead.stop && <button type="button" className="chat-session-stop"
+                  onClick={() => { setStopError(null); setStopAsk(true); }}>Stop session</button>}
+              </div>
+            )}
           </header>
+          <p className="sr-only" aria-live="polite" aria-atomic="true">{announce}</p>
           {talkOnly && <p className="chat-note">{TALK_ONLY}</p>}
           {enginesError && <p className="note note-warn small" role="status">Couldn't load the Claude and ChatGPT sign-in status.
             New chats use the server's default models.{" "}<button className="link" onClick={loadEngines}>Try again</button></p>}
@@ -957,8 +1115,12 @@ export default function Chat({ openId, clearOpen, ownerName, openSettings, integ
                         onOrch={() => { setOrchError(null); setToOrch(m); }} onSignIn={goSettings} onPrefill={onPrefill(m)} />
                     ) : m.role === "agent" ? (
                       <AgentMessage m={m} integrations={integrations} actions={actions(m)} onPrefill={onPrefill(m)} />
+                    ) : m.role === "session" ? (
+                      <SessionNote m={m} session={session} cards={cards} integrations={integrations}
+                        replied={repliedIn.get(`${(m.session as { session_id?: string } | undefined)?.session_id}:${(m.session as { round?: number } | undefined)?.round}`) ?? []}
+                        onCard={(p) => setCards((c) => ({ ...c, [p.id]: p }))} />
                     ) : m.role === "loki" ? (
-                      <OrchMessage m={m} actions={actions(m)} onPrefill={onPrefill(m)} />
+                      <OrchMessage m={m} actions={actions(m)} onPrefill={onPrefill(m)} steps={wrapSteps(m)} />
                     ) : (
                       <>
                         <div className="owner">
@@ -1014,6 +1176,26 @@ export default function Chat({ openId, clearOpen, ownerName, openSettings, integ
             {menuOpen && mention && <MentionMenu options={options} pick={mention.pick} onPick={pickTag} />}
             <input ref={picker} type="file" multiple accept={ACCEPT} hidden tabIndex={-1} aria-hidden
               onChange={(e) => { addFiles([...(e.target.files ?? [])]); e.target.value = ""; }} />
+            {showMode && (
+              <div className="chat-mode-row">
+                <VenturePick prefix="Session" heading="Agent session" className="chat-mode-pick"
+                  label={sessionMode ? `${MODE_NAME[sessionMode]}${typed && tagged.length >= 2 ? " (typed)" : ""}` : "Off"}
+                  choices={[{ id: null, title: "Off: a normal tag" }, ...MODES.map((x) => ({ id: x, title: MODE_NAME[x] }))]}
+                  current={mode} onPick={(id) => setMode(id as SessionMode | null)}
+                  foot="Two or more tagged agents and a mode start a session of up to 3 rounds. You can also type discuss:, brainstorm: or plan: after the tags." />
+                {waitBox && (
+                  <label className="chat-wait">
+                    <button type="button" role="switch" aria-checked={waitBox.checked} aria-label={waitBox.label}
+                      disabled={waitBox.forced || waitBox.typed} className={`toggle${waitBox.checked ? " on" : ""}`}
+                      title={waitBox.forced ? "Fewer than two company agents are tagged, so the rounds wait anyway"
+                        : waitBox.typed ? "Your message says to wait" : undefined}
+                      onClick={() => setWaitOn((v) => !v)}><span className="knob" /></button>
+                    <span>{waitBox.label}</span>
+                  </label>
+                )}
+                {modeNote && <p className={`meta chat-mode-note${modeNote.warn ? " warn" : ""}`} role="status">{modeNote.text}</p>}
+              </div>
+            )}
             <div className="loki-composer-row">
               <button type="button" className="chat-attach" aria-label="Attach files" title="Attach files"
                 disabled={voice.phase !== "idle"} onClick={() => picker.current?.click()}><Icon name="plus" size={20} /></button>
@@ -1075,6 +1257,13 @@ export default function Chat({ openId, clearOpen, ownerName, openSettings, integ
 
       {viewImage && <ImageView a={viewImage} onClose={() => setViewImage(null)} />}
       {textView && <TextView a={textView.a} data={textView.data} error={textView.error} onClose={() => setTextView(null)} />}
+
+      {stopAsk && session && (
+        <ConfirmDialog title="Stop this session?" body={stopBody(session)} danger busy={stopBusy}
+          confirm={stopBusy ? "Stopping…" : "Stop session"} onConfirm={stopSession} onClose={() => setStopAsk(false)}>
+          {stopError && <p className="note note-error small" role="alert">{stopError}</p>}
+        </ConfirmDialog>
+      )}
 
       {toOrch && (
         <ConfirmDialog title={`Send this to ${orchName()} as a new question?`}

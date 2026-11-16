@@ -2,15 +2,16 @@
 the engines' status and the ChatGPT sign-in. Owner only; a conversation of another person is a 404."""
 import json
 import logging
+from typing import Literal
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from pydantic import BaseModel, Field
 
-from .. import attachments, audit, chat, codex_login
+from .. import agent_tools, attachments, audit, chat, codex_login, sessions
 from ..catchup import board_link
 from ..auth import Principal
-from . import orchestrator_routes
+from . import orchestrator_routes, proposal_routes
 from .deps import owner
 from .. import instance
 
@@ -24,6 +25,7 @@ class ConversationIn(BaseModel):
     title: str = Field(default="", max_length=120)
     model_claude: str | None = Field(default=None, max_length=120)
     model_chatgpt: str | None = Field(default=None, max_length=120)
+    venture_id: UUID | None = None  # Release 3.7: picked before a new chat's first message
 
 
 class ConversationPatch(BaseModel):
@@ -31,6 +33,9 @@ class ConversationPatch(BaseModel):
     model_claude: str | None = Field(default=None, max_length=120)
     model_chatgpt: str | None = Field(default=None, max_length=120)
     archived: bool | None = None
+    # Release 3.7 (spec call 5): the venture this conversation is for (an active venture), or null (none); a tag in it
+    # gives a shared agent's card that venture when the agent is in it
+    venture_id: UUID | None = None
 
 
 class QuoteIn(BaseModel):
@@ -47,6 +52,14 @@ class MessageIn(BaseModel):
     text: str = Field(default="", max_length=chat.TEXT_CHARS)
     # unsent chips of this conversation (uploaded with POST .../attachments); a file alone is a message
     attachment_ids: list[UUID] = Field(default_factory=list, max_length=attachments.FILES_PER_MESSAGE)
+    # Release 3.4 Task 4 fix round 2: "app" when the composer held text the app prefilled (a card's Edit, a suggestion)
+    composed: Literal["app"] | None = None
+    # Release 3.7 Task 6: the mode picker; with two or more tagged agents it starts an agent session (the word
+    # `discuss:` / `brainstorm:` / `plan:` right after the tags does the same)
+    mode: Literal["discuss", "brainstorm", "plan"] | None = None
+    # Release 3.7 final fix (owner decision): the Chat box's "Wait for the webhook agent" toggle: an outside agent tagged
+    # in a session takes the rounds too (each round waits for their card) instead of only summarizing at the end
+    wait_outside: bool = False
 
 
 def _rt(request: Request) -> chat.ChatRuntime:
@@ -57,6 +70,7 @@ def _conv_out(request: Request, c: dict) -> dict:
     return {"id": str(c["id"]), "title": c["title"], "model_claude": c["model_claude"],
             "model_chatgpt": c["model_chatgpt"], "last_engine": c["last_engine"], "notice": c["notice"],
             "archived": c["archived_at"] is not None, "generating": _rt(request).busy(c["id"]),
+            "venture_id": str(c["venture_id"]) if c.get("venture_id") else None,
             "created_at": c["created_at"], "updated_at": c["updated_at"],
             **({"preview": c["preview"]} if "preview" in c else {})}
 
@@ -75,7 +89,7 @@ def _loki_head(m: dict) -> str:
 def _msg_out(m: dict, files: list[dict] | None = None, registry=None) -> dict:
     """A message as the screen shows it. Release 3.1 Task 8 (spec 15.6) adds: `speaker`; `untrusted` (agent and the orchestrator
     messages: data, never instructions); `inert_tags` (tags in a message that is not the owner's: chips that only prefill
-    the composer, never route); for an owner message `tainted_by`, `taint_detail` and `dispatched` (what his tags did);
+    the composer, never route); for an owner message `tainted_by`, `taint_detail` and `dispatched` (what their tags did);
     for an agent message `agent`, `task_id`, `agent_event`, `trust_label` AGENT-REPORTED and `link` to the board; for an
     orchestrator message `loki` (thread, turn, citations, cards, notices, link)."""
     # loki_cut: how many characters Send to the orchestrator would leave out (the orchestrator's question has a 4,000-character limit).
@@ -99,7 +113,11 @@ def _msg_out(m: dict, files: list[dict] | None = None, registry=None) -> dict:
         out.update(agent={"integration_id": m["agent_integration_id"], "profile_key": m["agent_profile_key"],
                           "name": chat.speaker(m, registry)},
                    task_id=task, agent_event=m.get("agent_event"), trust_label="AGENT-REPORTED",
-                   link=board_link(task) if task else None)
+                   link=board_link(task) if task else None, session=meta.get("session"))
+    elif m["role"] == "session":
+        # Release 3.7 Task 6: a round marker or a session note, written by the app ({kind: round|no_reply|skipped|
+        # not_sent|ended|note, session_id, mode, round, of, agents, cards, ...}); it never routes
+        out.update(untrusted=False, session=meta)
     elif m["role"] == "loki":
         thread = str(m["loki_thread_id"]) if m.get("loki_thread_id") else meta.get("thread_id")
         out.update(loki={"thread_id": thread, "turn_id": str(m["loki_turn_id"]) if m.get("loki_turn_id") else None,
@@ -107,6 +125,8 @@ def _msg_out(m: dict, files: list[dict] | None = None, registry=None) -> dict:
                          or [], "cards": meta.get("cards") or [], "notices": meta.get("notices") or [],
                          "engine_notice": meta.get("engine_notice"), "model": meta.get("model"),
                          "link": f"#orchestrator?thread={thread}" if thread else None})
+        if meta.get("session"):  # Release 3.7 Task 7: an agent session's wrap-up ({session_id, kind, steps})
+            out["session"] = meta["session"]
     return out
 
 
@@ -115,13 +135,41 @@ async def _cards(conn, user_id, rows: list[dict]) -> dict:
     open), so the screen renders them inline with Approve / Edit / No and Approve all for a batch."""
     ids = [d["card_id"] for m in rows if m["role"] == "owner" for d in (m.get("meta") or {}).get("dispatched") or []
            if d.get("card_id")]
+    # Release 3.7 Task 6: an outside agent's session round card, listed on its round marker
+    ids += [c["card_id"] for m in rows if m["role"] == "session" for c in (m.get("meta") or {}).get("cards") or []
+            if c.get("card_id")]
+    # Release 3.7 Task 7: a card made from a step of a Plan wrap-up, listed under its step
+    ids += [x["card_id"] for m in rows if m["role"] == "loki"
+            for x in ((m.get("meta") or {}).get("session") or {}).get("steps") or [] if x.get("card_id")]
     if not ids:
         return {}
     await conn.execute("update proposals set status = 'expired' where user_id = %s and status = 'proposed' "
                        "and expires_at <= now() and id = any(%s::uuid[])", (user_id, ids))
     rows = await (await conn.execute("select * from proposals where user_id = %s and id = any(%s::uuid[])",
                                      (user_id, ids))).fetchall()
+    rows = await proposal_routes.with_venture_options(conn, rows)
     return {str(p["id"]): orchestrator_routes.card_out(p) for p in rows}
+
+
+async def _check_venture(conn, venture_id: UUID | None) -> None:
+    """A conversation's venture is an active venture or none (422 otherwise)."""
+    if venture_id is not None and not await (await conn.execute(
+            "select 1 from ventures where id = %s and archived_at is null", (venture_id,))).fetchone():
+        raise HTTPException(422, "that venture does not exist or is archived")
+
+
+async def _venture_options(conn) -> dict:
+    """Release 3.7 (spec call 5): the header's venture picker: the active ventures ({id, title}, in order) and
+    whether any main agent is in two or more of them (no shared agent: the screen shows no picker)."""
+    rows = await (await conn.execute(
+        """select id, title, agent_keys from ventures where archived_at is null order by position, created_at"""
+    )).fetchall()
+    seen, shared = set(), False
+    for v in rows:
+        for k in set(v["agent_keys"]):
+            shared = shared or k in seen
+            seen.add(k)
+    return {"venture_options": [{"id": str(v["id"]), "title": v["title"]} for v in rows], "shared_agents": shared}
 
 
 async def _files(conn, conv_id: UUID) -> tuple[dict, list[dict]]:
@@ -184,10 +232,12 @@ async def create_conversation(body: ConversationIn, request: Request, principal:
     _check_model("claude", body.model_claude, principal)
     _check_model("chatgpt", body.model_chatgpt, principal)
     async with request.app.state.pool.connection() as conn:
+        await _check_venture(conn, body.venture_id)
         row = await (await conn.execute(
-            """insert into chat_conversations (user_id, title, model_claude, model_chatgpt)
-               values (%s, %s, %s, %s) returning *""",
-            (principal.user_id, body.title.strip(), body.model_claude, body.model_chatgpt))).fetchone()
+            """insert into chat_conversations (user_id, title, model_claude, model_chatgpt, venture_id)
+               values (%s, %s, %s, %s, %s) returning *""",
+            (principal.user_id, body.title.strip(), body.model_claude, body.model_chatgpt,
+             body.venture_id))).fetchone()
     return {"conversation": _conv_out(request, row)}
 
 
@@ -210,6 +260,10 @@ async def update_conversation(conv_id: UUID, body: ConversationPatch, request: R
         args.append(fields["archived"])
     async with request.app.state.pool.connection() as conn, conn.transaction():
         row = await _conversation(conn, principal, conv_id, lock=True)
+        if "venture_id" in fields:
+            await _check_venture(conn, fields["venture_id"])
+            sets.append("venture_id = %s")
+            args.append(fields["venture_id"])
         if sets:
             row = await (await conn.execute(
                 f"update chat_conversations set {', '.join(sets)}, updated_at = now() where id = %s returning *",
@@ -228,11 +282,14 @@ async def messages(conv_id: UUID, request: Request, principal: Principal = Depen
                 order by created_at, id""", (conv_id,))).fetchall()
         sent, pending = await _files(conn, conv_id)
         cards = await _cards(conn, principal.user_id, rows)
+        venture_options = await _venture_options(conn)
+        session = await sessions.summary(conn, conv_id)
     out = _conv_out(request, conv)
     registry = request.app.state.registry
     return {"conversation": out, "messages": [_msg_out(m, sent.get(m["id"]), registry) for m in rows],
             "pending_attachments": [attachments.public(a) for a in pending], "generating": out["generating"],
-            "notice": conv["notice"], "cards": cards, "pending_quotes": conv["pending_quotes"] or []}
+            "notice": conv["notice"], "cards": cards, "pending_quotes": conv["pending_quotes"] or [],
+            "session": session, **venture_options}
 
 
 @router.post("/conversations/{conv_id}/messages", status_code=202)
@@ -256,8 +313,14 @@ async def post_message(conv_id: UUID, body: MessageIn, request: Request, princip
     registry = state.registry
     tagged = chat.agent_tags(text, registry)
     routes_out = bool(tagged.agents or tagged.orchestrator)
+    # Release 3.7 Task 6 (spec Part 2): two or more tagged agents and a mode (the word right after the tags, or the
+    # picker) start an agent session; one agent, or no mode, is a plain tag exactly as before
+    word = sessions.parse_mode(chat.strip_tags(text, registry)) if len(tagged.agents) >= 2 else None
+    session_mode = (word[0] if word else body.mode) if len(tagged.agents) >= 2 else None
     async with state.pool.connection() as conn:
         conv = await _conversation(conn, principal, conv_id)
+        if session_mode and await sessions.running_in(conn, conv_id):
+            raise HTTPException(409, "an agent session is running in this conversation; stop it first")
     if conv["archived_at"] is not None:
         raise HTTPException(409, "this conversation is archived")
     engines = chat.route(text, conv["last_engine"]) if tagged.engines or not routes_out else []
@@ -305,12 +368,17 @@ async def post_message(conv_id: UUID, body: MessageIn, request: Request, princip
                        title = case when title = '' then %s else title end where id = %s""",
                 ((text.splitlines()[0] if text else files[0]["name"])[:80], conv_id))
         dispatched = []
-        if tagged.agents:
+        if session_mode:
+            topic = word[1] if word else chat.strip_tags(text, registry)
+            dispatched += await sessions.start(state, principal, conv_id, msg["id"], session_mode, topic,
+                                               tagged.agents, taint, detail, wait=body.wait_outside)
+        elif tagged.agents:
             dispatched += await chat.dispatch_agents(state, principal, conv_id, msg["id"], text, tagged.agents,
                                                      taint, detail)
         if tagged.orchestrator:
             dispatched.append(await _ask_orchestrator(request, principal, conv_id, msg["id"],
-                                              chat.strip_tags(text, registry), taint))
+                                                      chat.strip_tags(text, registry), taint,
+                                                      typed=body.composed is None))
         if routes_out:
             async with state.pool.connection() as conn:
                 msg = await (await conn.execute(
@@ -333,8 +401,8 @@ async def post_message(conv_id: UUID, body: MessageIn, request: Request, princip
 
 
 async def _ask_orchestrator(request: Request, principal: Principal, conv_id: UUID, msg_id: UUID, question: str,
-                    taint: list[str]) -> dict:
-    """@orchestrator: the owner's words (without the tags) as an orchestrator question in the conversation's the orchestrator thread "From Chat:
+                            taint: list[str], *, typed: bool = True) -> dict:
+    """@orchestrator: the owner's words (without the tags) as an orchestrator question in the conversation's orchestrator thread "From Chat:
     <title>", tainted "chat" only when the message is (Quote or overlap); the answer is posted back as a 'loki'
     message. Refusals (no model, the daily limit, another question running) are a 'refused' entry, not an error.
     `cut`: how many characters of a question over the orchestrator's 4,000-character limit were left out (0 when none)."""
@@ -355,8 +423,9 @@ async def _ask_orchestrator(request: Request, principal: Principal, conv_id: UUI
         thread_id = await orchestrator_routes.ask_from_chat(
             state, principal, question, f"From Chat: {conv['title'] or 'conversation'}"[:80], _rt(request).track,
             thread_id=prior["loki_thread_id"] if prior else None,
-            taint=(orchestrator_routes.CHAT_TAINT,) if orchestrator_routes.CHAT_TAINT in taint else (),
-            on_done=on_done)
+            taint=((orchestrator_routes.CHAT_TAINT,) if orchestrator_routes.CHAT_TAINT in taint else ())
+            + tuple(agent_tools.outside_taint(taint)),  # Task 6 fix round 1: "chat:email" stays with the turn
+            on_done=on_done, typed=typed)
     except HTTPException as exc:
         detail = exc.detail.get("message") if isinstance(exc.detail, dict) else exc.detail
         reason = chat.LOKI_BUSY if exc.status_code == 429 and detail == "one question at a time" else str(detail)
@@ -373,7 +442,7 @@ async def _ask_orchestrator(request: Request, principal: Principal, conv_id: UUI
 @router.post("/conversations/{conv_id}/quote")
 async def quote(conv_id: UUID, body: QuoteIn, request: Request, principal: Principal = Depends(owner)):
     """Quote (spec 15.6): put an engine reply, an agent reply, an orchestrator answer or a sent attachment of this conversation
-    into the owner's composer. The server keeps it as the composer's context, so his next message is tainted by it (a card
+    into the owner's composer. The server keeps it as the composer's context, so their next message is tainted by it (a card
     from it says "Suggested after reading: ..."); that message clears it. Returns {quote: {kind, id, source, taint,
     text}, pending_quotes}: `text` is the quoted lines ("> ..."), at most 2,000 characters of it."""
     if (body.message_id is None) == (body.attachment_id is None):
@@ -413,7 +482,7 @@ async def quote(conv_id: UUID, body: QuoteIn, request: Request, principal: Princ
 
 @router.delete("/conversations/{conv_id}/quote")
 async def clear_quotes(conv_id: UUID, request: Request, principal: Principal = Depends(owner)):
-    """The owner cleared his composer: the quoted context is dropped (his next message is not tainted by it)."""
+    """The owner cleared their composer: the quoted context is dropped (their next message is not tainted by it)."""
     async with request.app.state.pool.connection() as conn:
         await _conversation(conn, principal, conv_id)
         await conn.execute("update chat_conversations set pending_quotes = '[]' where id = %s", (conv_id,))
@@ -422,8 +491,8 @@ async def clear_quotes(conv_id: UUID, request: Request, principal: Principal = D
 
 @router.delete("/conversations/{conv_id}/quote/{ref_id}")
 async def drop_quote(conv_id: UUID, ref_id: UUID, request: Request, principal: Principal = Depends(owner)):
-    """The owner removed one quote from his composer: only that source leaves the quoted context; the others stay, so his
-    next message is tainted by exactly what he still quotes (final review P2). Not quoted: nothing changes."""
+    """The owner removed one quote from their composer: only that source leaves the quoted context; the others stay, so their
+    next message is tainted by exactly what they still quote (final review P2). Not quoted: nothing changes."""
     async with request.app.state.pool.connection() as conn, conn.transaction():
         conv = await _conversation(conn, principal, conv_id, lock=True)
         pending = [q for q in conv["pending_quotes"] or [] if q.get("id") != str(ref_id)]
@@ -454,6 +523,7 @@ async def delete_conversation(conv_id: UUID, request: Request, only_if_empty: bo
                           or exists (select 1 from chat_attachments where conversation_id = %s)""",
                     (conv_id, conv_id))).fetchone():
                 raise HTTPException(409, "this conversation is not empty; nothing was deleted")
+            await sessions.stop(conn, principal.user_id, conv_id)  # Release 3.7 Task 6: a running session ends first
             # Its cards stay as history (unlinked by the delete). One still open is decided first, in this transaction,
             # so it can never be approved without its conversation: dismissed, or expired if past its 24 h.
             closed = await (await conn.execute(
@@ -479,6 +549,51 @@ async def delete_conversation(conv_id: UUID, request: Request, only_if_empty: bo
     return {"deleted": True}
 
 
+@router.post("/conversations/{conv_id}/session/stop")
+async def stop_session(conv_id: UUID, request: Request, principal: Principal = Depends(owner)):
+    """Release 3.7 Task 6: Stop session. The running agent session of this conversation stops at once: nothing new is
+    sent after it; replies already on their way are still recorded and shown. 409 when none is running."""
+    async with request.app.state.pool.connection() as conn, conn.transaction():
+        await _conversation(conn, principal, conv_id, lock=True)
+        s = await sessions.stop(conn, principal.user_id, conv_id)
+        if s is None:
+            raise HTTPException(409, "no agent session is running in this conversation")
+        await audit.record(conn, action="chat.session_stop", outcome="ok", actor_user_id=principal.user_id,
+                           device_id=principal.device_id, target=str(s["id"]),
+                           detail={"conversation_id": str(conv_id), "round": s["round"]})
+        out = await sessions.summary(conn, conv_id)
+    if out and out["wrapup_state"] == "due":  # Release 3.7 Task 7: the wrap-up starts now, not at the next tick
+        try:
+            await sessions.start_wrapup(request.app.state, UUID(out["id"]))
+        except Exception:  # noqa: BLE001  the tick retries it
+            log.exception("session %s: the wrap-up could not be started after Stop", out["id"])
+        async with request.app.state.pool.connection() as conn:
+            out = await sessions.summary(conn, conv_id)
+    return {"session": out}
+
+
+class MakeTaskIn(BaseModel):
+    step: int = Field(ge=1, le=sessions.MAX_STEPS)
+
+
+@router.post("/sessions/{session_id}/make-task")
+async def make_task(session_id: UUID, body: MakeTaskIn, request: Request, principal: Principal = Depends(owner)):
+    """Release 3.7 Task 7: Make task on a step of a Plan session's wrap-up: a normal agent_message card to the step's
+    owner (the session's venture and conversation, the usual approval; nothing is sent before it). One open card per
+    step at a time (409 while it is open or once approved; a dismissed or expired one can be made again). A step that
+    has an agent message a person without its exact draft: 409 {message, draft_first, agent, text, prefill}. Returns
+    {card_id, step, agent, card}."""
+    try:
+        out = await sessions.make_task(request.app.state, principal, session_id, body.step)
+    except sessions.StepRefused as exc:
+        # a draft-first refusal also names the step (Task 8: Edit in Chat prefills `@agent <text>`)
+        raise HTTPException(exc.status, {"message": str(exc), **exc.detail} if exc.detail else str(exc)) from None
+    async with request.app.state.pool.connection() as conn:
+        rows = await proposal_routes.with_venture_options(conn, await (await conn.execute(
+            "select * from proposals where id = %s", (out["card_id"],))).fetchall())
+    return {**out, "card": orchestrator_routes.card_out(rows[0])}
+
+
 @router.post("/conversations/{conv_id}/stop")
 async def stop(conv_id: UUID, request: Request, principal: Principal = Depends(owner)):
     async with request.app.state.pool.connection() as conn:
@@ -500,8 +615,11 @@ async def to_loki(message_id: UUID, request: Request, principal: Principal = Dep
         raise HTTPException(409, f"only a finished reply from Claude or ChatGPT can be sent to {instance.orchestrator()}")
     first_line = next((ln.strip() for ln in m["text"].splitlines() if ln.strip()), "")
     question = orchestrator_routes.cut_question(_loki_head(m), m["text"])
-    thread_id = await orchestrator_routes.ask_from_chat(state, principal, question, f"From Chat: {first_line[:60]}",
-                                                        _rt(request).track)
+    async with state.pool.connection() as conn:  # Task 6 fix round 1: the reply read whatever its conversation holds
+        origins = await chat.conversation_origins(conn, m["conversation_id"])
+    thread_id = await orchestrator_routes.ask_from_chat(
+        state, principal, question, f"From Chat: {first_line[:60]}", _rt(request).track,
+        taint=(orchestrator_routes.CHAT_TAINT, *agent_tools.derived_labels("chat", origins)))
     async with state.pool.connection() as conn:
         await audit.record(conn, action="chat.to_loki", outcome="ok", actor_user_id=principal.user_id,
                            device_id=principal.device_id, target=str(message_id),

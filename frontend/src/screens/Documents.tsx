@@ -12,6 +12,14 @@ import { withStepUp } from "../passkey";
 import { ConfirmDialog } from "../ConfirmDialog";
 import { hasUnsaved, setLeaveGuard } from "../leaveGuard";
 import { orchName } from "../orchestrator.ts";
+import { DocsSubTabs } from "./Ideas";
+import { docCount } from "../ideaText";
+import { NotInVentures } from "../components";
+import { isDenied } from "../mine";
+import { VentureChip } from "./Leads";
+
+/** Release 3.4: venture id -> title (a member gets their own ventures only), for the document's venture tag. */
+type VentureTitles = Map<string, string>;
 
 const LIMIT = 50;  // the API's maximum page
 const MAX_BYTES = 200 * 1024;
@@ -147,14 +155,15 @@ function BackLink({ label, onClick }: { label: string; onClick: () => void }) {
 
 // ---------- List ----------
 
-function DocRow({ d, channel, onOpen }: { d: DocSummary; channel: string | null; onOpen: () => void }) {
+function DocRow({ d, channel, venture, onOpen }: { d: DocSummary; channel: string | null; venture: string | null; onOpen: () => void }) {
   return (
     <li>
       <button className="doc-row" onClick={onOpen}>
         <span className="doc-row-text">
           <span className="doc-row-title">{d.title}</span>
           <span className="doc-row-meta">
-            <span>{SOURCE_NAME[d.source]}{channel && ` · #${channel}`} · {ago(d.updated_at)}</span>
+            <span>{d.shared ? "By an owner" : SOURCE_NAME[d.source]}{channel && ` · #${channel}`} · {ago(d.updated_at)}</span>
+            {venture && <VentureChip title={venture} />}
             {d.untrusted && <UntrustedBadge source={d.source} />}
           </span>
         </span>
@@ -164,13 +173,15 @@ function DocRow({ d, channel, onOpen }: { d: DocSummary; channel: string | null;
   );
 }
 
-function DocList({ channels, channelId, setChannelId, onOpen, onNew }: {
+function DocList({ channels, channelId, setChannelId, onOpen, onNew, openIdeas, isOwner, ventures }: {
   channels: Channel[] | null; channelId: string | null; setChannelId: (id: string | null) => void;
-  onOpen: (id: string) => void; onNew: () => void;
+  onOpen: (id: string) => void; onNew: () => void; openIdeas?: () => void; isOwner: boolean; ventures: VentureTitles;
 }) {
   const [q, setQ] = useState("");
   const [docs, setDocs] = useState<DocSummary[] | null>(null);
   const [error, setError] = useState<string | null>(null);
+  // The unfiltered count for the "Documents · n" sub-tab (null until the first unfiltered page lands).
+  const [total, setTotal] = useState<string | null>(null);
   const seq = useRef(0);
 
   useEffect(() => {
@@ -182,6 +193,7 @@ function DocList({ channels, channelId, setChannelId, onOpen, onNew }: {
       try {
         const r = await api.get<{ data: DocSummary[] }>(`/api/v2/documents?${params}`);
         if (n === seq.current) { setDocs(r.data); setError(null); }
+        if (!q.trim() && !channelId) setTotal(docCount(r.data.length, LIMIT));
       } catch (e) { if (n === seq.current) setError(errText(e, "Couldn't load documents.")); }
     }, q ? 250 : 0);
     return () => window.clearTimeout(t);
@@ -189,6 +201,11 @@ function DocList({ channels, channelId, setChannelId, onOpen, onNew }: {
 
   const slug = (id: string | null) => (id ? channels?.find((c) => c.id === id)?.slug ?? null : null);
   const current = channels?.find((c) => c.id === channelId) ?? null;
+  const vt = (d: DocSummary) => (d.venture_id ? ventures.get(d.venture_id) ?? null : null);
+  const row = (d: DocSummary) => <DocRow key={d.id} d={d} channel={slug(d.channel_id)} venture={vt(d)} onOpen={() => onOpen(d.id)} />;
+  // A member's list (Release 3.4): the owners' documents shared with their ventures, then their own notes.
+  const shared = !isOwner && docs ? docs.filter((d) => d.shared) : [];
+  const own = !isOwner && docs ? docs.filter((d) => !d.shared) : [];
   const count = docs ? `${docs.length >= LIMIT ? `${LIMIT}+` : docs.length} ${docs.length === 1 ? "document" : "documents"}` : "";
 
   return (
@@ -196,7 +213,8 @@ function DocList({ channels, channelId, setChannelId, onOpen, onNew }: {
       <header className="docs-head">
         <div className="grow">
           <h1>Documents</h1>
-          <p className="muted small wide-only">Notes and drafts saved by you, {orchName()}, Claude and ChatGPT.</p>
+          <p className="muted small wide-only">{isOwner ? `Notes and drafts saved by you, ${orchName()}, Claude and ChatGPT${openIdeas ? ", and your ideas" : ""}.`
+            : "Shared with your ventures, and your own notes."}</p>
         </div>
         <label className="doc-search">
           <Icon name="searchLg" size={18} />
@@ -205,6 +223,7 @@ function DocList({ channels, channelId, setChannelId, onOpen, onNew }: {
         </label>
         <button className="doc-new" onClick={onNew}><span className="narrow-inline">New</span><span className="wide-inline">New document</span></button>
       </header>
+      {openIdeas && <DocsSubTabs current="documents" docs={total} onDocuments={() => undefined} onIdeas={openIdeas} />}
       <div className="docs-split">
         {channels && (
           <nav className="doc-channels" aria-label="Channels">
@@ -225,9 +244,13 @@ function DocList({ channels, channelId, setChannelId, onOpen, onNew }: {
             <p className="meta">{count}{docs && docs.length > 0 && !q.trim() && " · newest first"}</p>
           </div>
           {error && <p className="note note-error" role="alert">{error}</p>}
-          {docs && docs.length > 0 && (
-            <ul className="doc-list">{docs.map((d) => <DocRow key={d.id} d={d} channel={slug(d.channel_id)} onOpen={() => onOpen(d.id)} />)}</ul>
-          )}
+          {docs && docs.length > 0 && isOwner && <ul className="doc-list">{docs.map(row)}</ul>}
+          {docs && docs.length > 0 && !isOwner && <>
+            {shared.length > 0 && <><p className="ch-eyebrow doc-group">Shared with your ventures · trusted · read only</p>
+              <ul className="doc-list">{shared.map(row)}</ul></>}
+            <p className="ch-eyebrow doc-group">My notes · only you see these</p>
+            {own.length > 0 ? <ul className="doc-list">{own.map(row)}</ul> : <p className="small muted">No notes of your own yet.</p>}
+          </>}
           {docs && docs.length === 0 && (
             <div className="doc-empty">
               <span className="doc-empty-badge"><Icon name="doc" size={24} /></span>
@@ -250,19 +273,52 @@ function DocList({ channels, channelId, setChannelId, onOpen, onNew }: {
 
 // ---------- Reader ----------
 
-function Reader({ id, channels, notice, similar, onBack, onEdit, onHistory, onDeleted, onOpen }: {
+/** The owner tags their document with one venture (Release 3.4): members of that venture can then read it, if trusted. */
+function VentureTag({ doc, ventures, onTagged }: { doc: Doc; ventures: VentureTitles; onTagged: (d: Doc | null, msg: string, warn?: boolean) => void }) {
+  const [busy, setBusy] = useState(false);
+  const pick = async (value: string) => {
+    setBusy(true);
+    try {
+      const d = await api.patch<Doc>(`/api/v2/documents/${encodeURIComponent(doc.id)}`, { venture_id: value || null, expected_version: doc.version });
+      onTagged(d, value ? `Tagged ${ventures.get(value) ?? "the venture"}.` : "Tag cleared: owners only.");
+    } catch (e) {
+      if (isConflict(e)) onTagged(null,  // read it again: the text changed under the reader
+        `This document changed to version ${e.detail.current_version}. Read it again, then pick the venture again.`, true);
+      else onTagged(doc, errText(e, "Couldn't tag it. Nothing changed."), true);  // keeps the tag it had
+    } finally { setBusy(false); }
+  };
+  const title = doc.venture_id ? ventures.get(doc.venture_id) : null;
+  return (
+    <div className="doc-venture">
+      <label className="people-field"><span className="field-label">Venture (one)</span>
+        <select value={doc.venture_id ?? ""} disabled={busy} onChange={(e) => pick(e.target.value)}>
+          <option value="">No venture: owners only</option>
+          {[...ventures].map(([vid, t]) => <option key={vid} value={vid}>{t}</option>)}
+        </select></label>
+      <p className="small muted">{title ? `Tagged ${title}: members with ${title} can read it. ` : "Untagged documents stay owner-only. "}
+        Documents from Claude, ChatGPT or a Chat file are untrusted and never shown to members.</p>
+    </div>
+  );
+}
+
+function Reader({ id, channels, notice, similar, onBack, onEdit, onHistory, onDeleted, onOpen, isOwner, ventures }: {
   id: string; channels: Channel[] | null; notice: string | null; similar: Doc["similar"];
   onBack: () => void; onEdit: (d: Doc) => void; onHistory: () => void; onDeleted: () => void; onOpen: (id: string) => void;
+  isOwner: boolean; ventures: VentureTitles;
 }) {
   const [doc, setDoc] = useState<Doc | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [denied, setDenied] = useState(false);
   const [msg, setMsg] = useState<{ text: string; warn?: boolean } | null>(notice ? { text: notice } : null);
   const [busy, setBusy] = useState(false);
   const [confirmDelete, setConfirmDelete] = useState(false);
 
   const load = useCallback(async () => {
     try { setDoc(await api.get<Doc>(`/api/v2/documents/${encodeURIComponent(id)}`)); setError(null); }
-    catch (e) { setError(e instanceof ApiError && e.status === 404 ? "This document was deleted or doesn't exist." : errText(e)); }
+    catch (e) {
+      if (isDenied(e)) setDenied(true);
+      setError(e instanceof ApiError && e.status === 404 ? "This document was deleted or doesn't exist." : errText(e));
+    }
   }, [id]);
   useEffect(() => { load(); }, [load]);
 
@@ -291,6 +347,8 @@ function Reader({ id, channels, notice, similar, onBack, onEdit, onHistory, onDe
 
   const jump = (index: number) => document.getElementById(`doc-h-${index}`)?.scrollIntoView({ behavior: "smooth", block: "start" });
 
+  if (denied) return <section className="doc-page"><BackLink label="Documents" onClick={onBack} /><NotInVentures>That document is tagged
+    with a venture outside yours. Ask an owner to add that venture to yours in Settings → People. The attempt is logged.</NotInVentures></section>;
   if (error) return <section className="doc-page"><BackLink label="Documents" onClick={onBack} /><p className="note note-error" role="alert">{error}</p></section>;
   if (!doc) return <section className="doc-page"><BackLink label="Documents" onClick={onBack} /><p className="muted">Loading…</p></section>;
   const channel = doc.channel_id ? channels?.find((c) => c.id === doc.channel_id)?.slug : null;
@@ -305,14 +363,15 @@ function Reader({ id, channels, notice, similar, onBack, onEdit, onHistory, onDe
           <p className="doc-meta">
             <span>{channel && `#${channel} · `}Version {doc.version} · updated {ago(doc.updated_at)}
               <span className="wide-inline"> · saved {savedHow(doc.source)}</span></span>
+            {doc.venture_id && ventures.get(doc.venture_id) && <VentureChip title={ventures.get(doc.venture_id)!} />}
             {doc.untrusted && <UntrustedBadge source={doc.source} />}
           </p>
         </div>
-        <div className="doc-actions">
+        {doc.shared ? <span className="pill pill-idle vault-pill doc-ro-pill"><i aria-hidden />Read only</span> : <div className="doc-actions">
           <button onClick={() => onEdit(doc)}><Icon name="pencilDoc" size={16} />Edit</button>
           <button onClick={onHistory}><Icon name="history" size={16} />History</button>
           <button className="danger doc-delete" onClick={() => setConfirmDelete(true)}><Icon name="trash" size={16} />Delete</button>
-        </div>
+        </div>}
       </header>
       <div className={`doc-read${outline.length ? " has-outline" : ""}`}>
         {outline.length > 0 && (
@@ -331,12 +390,16 @@ function Reader({ id, channels, notice, similar, onBack, onEdit, onHistory, onDe
         )}
         <div className="doc-main">
           {msg && <p className={`note small${msg.warn ? " note-warn" : ""}`} role="status">{msg.text}</p>}
+          {doc.shared && <p className="note small" role="note">An owner shared this with {doc.venture_id && ventures.get(doc.venture_id)
+            ? ventures.get(doc.venture_id) : "your venture"}. You can read it; only its owner changes it.</p>}
+          {isOwner && !doc.shared && <VentureTag doc={doc} ventures={ventures}
+            onTagged={(d, text, warn) => { if (d) setDoc({ ...doc, ...d }); else load(); setMsg({ text, warn }); }} />}
           {similar && similar.length > 0 && (
             <p className="note small note-warn" role="status">Saved. A document with a similar title already exists:{" "}
               {similar.map((s, k) => <Fragment key={s.id}>{k > 0 && ", "}<button className="link" onClick={() => onOpen(s.id)}>{s.title}</button></Fragment>)}.
               {" "}Update that one instead if it is the same thing.</p>
           )}
-          {doc.untrusted && (
+          {doc.untrusted && isOwner && (
             <div className="untrusted-notice">
               <p><Icon name="alertMd" size={16} />Saved {savedHow(doc.source)}. {orchName()} treats this as untrusted text until you mark
                 it as written by you.</p>
@@ -380,22 +443,23 @@ function Editor({ start, channels, defaultChannel, onCancel, onSaved }: {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [ask, setAsk] = useState<"leave" | "theirs" | null>(null);
-  // After "Use theirs": the owner's replaced text, shown read-only (and copied) so nothing he wrote is gone for good.
+  // After "Use theirs": the owner's replaced text, shown read-only (and copied) so nothing they wrote is gone for good.
   const [replaced, setReplaced] = useState<{ title: string; body: string; copied: boolean } | null>(null);
   const bytes = new TextEncoder().encode(body).length;
   const edited = title !== base.title || body !== base.body;
-  // His text is not saved while it differs from the version he started from, or while a save of it was refused.
-  // ...and after "Use theirs", while his replaced text has not been copied (or dismissed): it is the only copy left.
+  // Their text is not saved while it differs from the version they started from, or while a save of it was refused.
+  // ...and after "Use theirs", while their replaced text has not been copied (or dismissed): it is the only copy left.
   const unsaved = edited || conflict !== null || (replaced !== null && !replaced.copied);
   const canSave = !busy && title.trim().length > 0 && bytes <= MAX_BYTES && (edited || conflict !== null || !base.id);
-  // On "Keep mine": his title only if he changed it; otherwise theirs, so their rename is not undone silently.
+  // On "Keep mine": their title only if they changed it; otherwise theirs, so their rename is not undone silently.
   const keptTitle = conflict && title === base.title ? conflict.title : title;
 
   const unsavedRef = useRef(unsaved);
   useEffect(() => { unsavedRef.current = unsaved; });
   useEffect(() => {
     setLeaveGuard(() => unsavedRef.current);
-    const onUnload = (e: BeforeUnloadEvent) => { if (unsavedRef.current) e.preventDefault(); };
+    // hasUnsaved(), not the ref: once "Discard changes" cleared the guard (the update bar's reload), no second prompt
+    const onUnload = (e: BeforeUnloadEvent) => { if (hasUnsaved()) e.preventDefault(); };
     addEventListener("beforeunload", onUnload);
     return () => { setLeaveGuard(null); removeEventListener("beforeunload", onUnload); };
   }, []);
@@ -601,7 +665,13 @@ function VersionView({ id, version, onBack }: { id: string; version: number; onB
 
 // ---------- Screen ----------
 
-export default function Documents({ openDoc, clearOpenDoc }: { openDoc: string | null; clearOpenDoc: () => void }) {
+export default function Documents({ openDoc, clearOpenDoc, openIdeas, isOwner = true }: {
+  openDoc: string | null; clearOpenDoc: () => void;
+  /** Release 3.4: a member reads owners' trusted documents of their ventures (read only) next to their own notes. */
+  isOwner?: boolean;
+  /** Release 3.4: the Ideas sub-tab (desktop). */
+  openIdeas?: () => void;
+}) {
   const [view, setView] = useState<View>(openDoc ? { kind: "read", id: openDoc } : { kind: "list" });
   const [channels, setChannels] = useState<Channel[] | null>(null);
   const [channelId, setChannelId] = useState<string | null>(null);
@@ -610,9 +680,12 @@ export default function Documents({ openDoc, clearOpenDoc }: { openDoc: string |
   const [similar, setSimilar] = useState<Doc["similar"]>(undefined);
   const top = useRef<HTMLDivElement>(null);
 
+  const [ventures, setVentures] = useState<VentureTitles>(new Map());
   useEffect(() => {
-    api.get<{ data: Channel[] }>("/api/v2/orchestrator/channels").then((r) => setChannels(r.data), () => setChannels(null));
-  }, []);
+    if (isOwner) api.get<{ data: Channel[] }>("/api/v2/orchestrator/channels").then((r) => setChannels(r.data), () => setChannels(null));
+    api.get<{ ventures: { id: string; title: string }[] }>("/api/v2/ventures")
+      .then((r) => setVentures(new Map(r.ventures.map((v) => [v.id, v.title]))), () => { /* no venture names */ });
+  }, [isOwner]);
   // A deep link (#documents?doc=<id>) while this screen is already open.
   const [linked, setLinked] = useState<string | null>(null);  // a deep link that waits on "discard your changes?"
   useEffect(() => {
@@ -632,10 +705,10 @@ export default function Documents({ openDoc, clearOpenDoc }: { openDoc: string |
   return (
     <div ref={top}>
       {view.kind === "list" && <DocList channels={channels} channelId={channelId} setChannelId={setChannelId}
-        onOpen={(id) => go({ kind: "read", id })} onNew={() => edit(null)} />}
+        onOpen={(id) => go({ kind: "read", id })} onNew={() => edit(null)} openIdeas={openIdeas} isOwner={isOwner} ventures={ventures} />}
       {view.kind === "read" && <Reader key={`${view.id}:${notice ?? ""}`} id={view.id} channels={channels} notice={notice} similar={similar}
         onBack={() => go({ kind: "list" })} onEdit={edit} onHistory={() => go({ kind: "history", id: view.id })}
-        onDeleted={() => go({ kind: "list" })} onOpen={(id) => go({ kind: "read", id })} />}
+        onDeleted={() => go({ kind: "list" })} onOpen={(id) => go({ kind: "read", id })} isOwner={isOwner} ventures={ventures} />}
       {view.kind === "edit" && editStart && <Editor start={editStart} channels={channels} defaultChannel={channelId}
         onCancel={() => go(editStart.id ? { kind: "read", id: editStart.id } : { kind: "list" })}
         onSaved={(d) => go({ kind: "read", id: d.id }, d.similar?.length ? null : `Saved as version ${d.version}.`, d.similar)} />}

@@ -23,7 +23,7 @@ async def _exec(app, sql, *args):
 
 
 async def _other_user(app):
-    return (await _exec(app, "insert into users (display_name) values ('Other') returning id"))["id"]
+    return (await _exec(app, "insert into users (display_name, role) values ('Other', 'owner') returning id"))["id"]
 
 
 async def _create(app, user_id, title="Plan", body="Some text", *, source="app", untrusted=False, channel_id=None):
@@ -34,7 +34,7 @@ async def _create(app, user_id, title="Plan", body="Some text", *, source="app",
 
 @pytest.fixture
 async def user(app):
-    return (await _exec(app, "insert into users (display_name) values ('Doc owner') returning id"))["id"]
+    return (await _exec(app, "insert into users (display_name, role) values ('Doc owner', 'owner') returning id"))["id"]
 
 
 @pytest.fixture

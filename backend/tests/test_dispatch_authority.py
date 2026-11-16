@@ -3,7 +3,7 @@ and tracker states on orchestrator tasks."""
 import hashlib
 import hmac
 import json
-from datetime import timedelta
+from datetime import date, timedelta
 
 import pytest
 import respx
@@ -259,7 +259,7 @@ def master(tmp_path, monkeypatch):
 
 async def _other_owner_terms(app, vault, terms):
     async with app.state.pool.connection() as conn:
-        await conn.execute("insert into users (display_name, personal_terms_ciphertext) values ('Other', %s)",
+        await conn.execute("insert into users (display_name, personal_terms_ciphertext, role) values ('Other', %s, 'owner')",
                            (vault.encrypt(json.dumps(terms)) if isinstance(terms, list) else terms,))
 
 
@@ -468,7 +468,10 @@ async def test_t14_worker_refuses_any_non_fixed_orchestrator_text(app, signed_in
 @pytest.mark.parametrize("kind", sorted(policy.REQUEST_KINDS))
 async def test_t14_worker_sends_every_fixed_request(app, signed_in, online, kind):
     params = {"lead": "Acme Corp."} if kind in policy.LEAD_KINDS \
-        else {"items": [1, 2]} if kind in policy.ITEM_KINDS else None
+        else {"items": [1, 2]} if kind in policy.ITEM_KINDS \
+        else {"week": date(2026, 11, 9), "rows": [{"venture": "ORBIT", "delivered": 1, "replied": 1, "confirmed": 0,
+                                                   "emails_sent": None, "needs_reply": 2, "items": [(1, "planned")]}]} \
+        if kind == "weekly_scorecard" else {"n": 1} if kind == "connection_test" else None
     cmd, job = await _command(app, signed_in, policy.render_request(kind, params) + policy.TASK_FOOTER,
                               task_origin="orchestrator")
     with respx.mock(assert_all_called=False) as router:

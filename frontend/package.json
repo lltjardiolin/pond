@@ -7,7 +7,7 @@
     "dev": "vite",
     "build": "tsc -b && vite build",
     "lint": "eslint .",
-    "check": "node scripts/check-orch-pending.ts && node scripts/check-release3.ts && node scripts/check-vault.ts",
+    "check": "node scripts/check-orch-pending.ts && node scripts/check-orch-stream.ts && node scripts/check-orch-feedback.ts && node scripts/check-orch-links.ts && node scripts/check-release3.ts && node scripts/check-vault.ts && node scripts/check-week.ts && node scripts/check-ventures.ts && node scripts/check-sessions.ts && node scripts/check-webhook.ts && node scripts/check-logout.ts && node scripts/check-leads.ts && node scripts/check-ideas.ts && node scripts/check-people.ts && node scripts/check-connect.ts && node scripts/check-app-version.ts",
     "preview": "vite preview"
   },
   "dependencies": {

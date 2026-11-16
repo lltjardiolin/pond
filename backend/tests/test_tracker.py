@@ -327,7 +327,7 @@ async def test_tracker_lists_only_own(app, client, signed_in, online):
     mine, thread = await _instruction(app, uid, did, "Mine")
     async with app.state.pool.connection() as conn:
         other = (await (await conn.execute(
-            "insert into users (display_name) values ('Other') returning id")).fetchone())["id"]
+            "insert into users (display_name, role) values ('Other', 'owner') returning id")).fetchone())["id"]
         other_dev = (await (await conn.execute(
             "insert into devices (user_id, label, credential_id, public_key) values (%s, 'O', %s, %s) returning id",
             (other, pysecrets.token_bytes(16), b"pk"))).fetchone())["id"]
@@ -345,7 +345,10 @@ async def test_tracker_lists_only_own(app, client, signed_in, online):
     assert row["tracker_state"] == "sent" and row["result_excerpt"] == "all done"
     assert row["thread_id"] == str(thread) and row["created_at"] and row["updated_at"]
     assert set(row) == {"id", "title", "agent", "integration_id", "tracker_state", "result_excerpt",
-                        "created_at", "updated_at", "thread_id", "snoozed_until"}
+                        "created_at", "updated_at", "thread_id", "snoozed_until",
+                        "session_round",  # Release 3.7 Task 6: a session round is labelled (null otherwise)
+                        "session_summary"}  # polish (M-E): so is an outside agent's session summary
+    assert row["session_summary"] is False
 
     assert str(mine) not in [x["id"] for x in (await client.get("/api/v2/tracker?state=stuck")).json()["data"]]
     assert str(mine) in [x["id"] for x in (await client.get("/api/v2/tracker?state=sent")).json()["data"]]

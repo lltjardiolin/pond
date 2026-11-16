@@ -1,7 +1,9 @@
 import { useCallback, useEffect, useState } from "react";
 import { api, mainProfiles, type Board, type Catchup, type Integration } from "../api";
 import { canSendChip, countsPill, notDelivered, spanWords } from "../board";
-import { ErrorNote, Status, When } from "../components";
+import { ErrorNote, MineNote, MineToggle, Status, When } from "../components";
+import { useMyVentures } from "../mine";
+import { mineLine } from "../peopleText";
 import { Icon } from "../icons";
 import { localDay, localTime } from "../localtime";
 
@@ -9,25 +11,34 @@ import { localDay, localTime } from "../localtime";
 function boardLines(c: Catchup | null, b: Board | null, now: number): { key: string; text: string; action: string; link: string | null }[] {
   const out: { key: string; text: string; action: string; link: string | null }[] = [];
   for (const i of c?.waiting ?? []) {
-    if (i.kind === "reported_done") out.push({ key: `r:${i.id}:${i.n ?? ""}`, text: i.line ?? `${i.agent ?? "An agent"} reports done: ${i.title}`, action: "Confirm", link: i.link ?? null });
+    if (i.kind === "reported_done") out.push({ key: `r:${i.id}:${i.n ?? ""}`, text: i.line ?? `${i.agent ?? "An agent"} reports done: ${i.title}`, action: "Confirm", link: typeof i.link === "string" ? i.link : null });
     if (i.kind === "tracker_stuck") {
       const span = i.at ? ` ${spanWords(i.at, now)}` : "";
-      out.push({ key: `s:${i.id}`, text: `${i.agent ?? "An agent"} stuck${span}: ${i.title}`, action: "Board", link: i.link ?? null });
+      out.push({ key: `s:${i.id}`, text: `${i.agent ?? "An agent"} stuck${span}: ${i.title}`, action: "Board", link: typeof i.link === "string" ? i.link : null });
     }
   }
   for (const d of notDelivered(b)) out.push({ key: `d:${d.key}`, text: `Not delivered: ${d.title} · ${d.why}`, action: "Board", link: d.link });
   return out.slice(0, 6);
 }
 
-export default function MissionControl({ integrations, reload, openBoard }:
-  { integrations: Integration[]; reload: () => void; openBoard: (link?: string | null) => void }) {
-  const [board, setBoard] = useState<Board | null>(null);
+export default function MissionControl({ integrations: allIntegrations, reload, openBoard, isOwner = true, outsideHosted = false }: {
+  integrations: Integration[]; reload: () => void; openBoard: (link?: string | null) => void;
+  /** Release 3.4: a member reads their ventures' counts and board only (no catch me up, no Check now). */
+  isOwner?: boolean; outsideHosted?: boolean;
+}) {
+  const [board, setBoard] = useState<(Board & { mine_hint?: string | null }) | null>(null);
   const [catchup, setCatchup] = useState<Catchup | null>(null);
+  // An owner's "My ventures" (it only hides): the board and the environments of their saved ventures.
+  const [mine, setMine] = useState(false);
+  const [mineIntegrations, setMineIntegrations] = useState<Integration[] | null>(null);
+  const { titles, total } = useMyVentures(isOwner);
   const loadBoard = useCallback(() => {
-    api.get<Board>("/api/v2/board").then(setBoard).catch(() => { /* the pill falls back to connectivity */ });
-    // Reading catch me up does not mark it seen (that is POST /catchup/seen, from the orchestrator's block only).
-    api.get<Catchup>("/api/v2/catchup").then(setCatchup).catch(() => { /* no lines */ });
-  }, []);
+    api.get<Board>(`/api/v2/board${mine ? "?mine=true" : ""}`).then(setBoard).catch(() => { /* the pill falls back to connectivity */ });
+    if (mine) api.get<{ data: Integration[] }>("/api/v2/integrations?mine=true").then((r) => setMineIntegrations(r.data)).catch(() => { /* all shown */ });
+    // Reading catch me up does not mark it seen (that is POST /catchup/seen, from the orchestrator's block only). Owners only.
+    if (isOwner) api.get<Catchup>("/api/v2/catchup").then(setCatchup).catch(() => { /* no lines */ });
+  }, [isOwner, mine]);
+  const integrations = mine && mineIntegrations ? mineIntegrations : allIntegrations;
   useEffect(() => {
     loadBoard();
     const t = window.setInterval(() => { if (!document.hidden) loadBoard(); }, 30000);
@@ -75,6 +86,8 @@ export default function MissionControl({ integrations, reload, openBoard }:
         <div>
           <h1>Pond</h1>
           <p className="tagline">Monitor · Automate · Execute</p>
+          {!isOwner && <p className="small muted hero-scope">Read only · your ventures: {titles.join(", ") || "none yet"}</p>}
+          {isOwner && <div className="hero-mine"><MineToggle mine={mine} setMine={(on) => { setMine(on); if (!on) setMineIntegrations(null); }} /></div>}
         </div>
         <div className="clock">
           {/* local time, like every time in the app (Global Constraints). */}
@@ -88,6 +101,9 @@ export default function MissionControl({ integrations, reload, openBoard }:
               </button>}
         </div>
       </header>
+      {outsideHosted && <p className="outside-banner" role="note"><Icon name="eyeOff" size={18} />Outside-hosted account: statuses, counts and
+        app-written titles only.</p>}
+      {mine && <MineNote line={mineLine(titles, total)} hint={board?.mine_hint} />}
       {board && <div className="counts-narrow">{pill}
         <span className="small muted counts-hint">Tap to open the board. Three separate checks, not one green light.</span></div>}
 
@@ -116,9 +132,9 @@ export default function MissionControl({ integrations, reload, openBoard }:
             <div className="card-head">
               <div>
                 <h2>{i.display_name}</h2>
-                <p className="muted small">{i.host} · {i.status_only
-                  ? `OpenClaw ${i.pinned_version} · sessions read-only, tasks by approval`
-                  : `Hermes ${i.observed_version ?? "?"} (pinned ${i.pinned_version})`}</p>
+                <p className="muted small">{i.host ? `${i.host} · ` : ""}{i.status_only
+                  ? `OpenClaw${i.pinned_version ? ` ${i.pinned_version}` : ""} · sessions read-only, tasks by approval`
+                  : i.pinned_version ? `Hermes ${i.observed_version ?? "?"} (pinned ${i.pinned_version})` : "Hermes"}</p>
               </div>
               <Status value={i.connectivity} />
             </div>
@@ -149,9 +165,9 @@ export default function MissionControl({ integrations, reload, openBoard }:
               </span>
               <span className="row">
                 <button onClick={openAgents}>Board</button>
-                <button disabled={probing === i.id} onClick={() => probe(i.id)}>
+                {isOwner && <button disabled={probing === i.id} onClick={() => probe(i.id)}>
                   {probing === i.id ? "Checking…" : "Check now"}
-                </button>
+                </button>}
               </span>
             </div>
           </article>

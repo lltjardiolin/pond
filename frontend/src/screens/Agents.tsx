@@ -8,19 +8,28 @@ import {
   dayTime, doneWeekLine, findItem, planHeading, reportsDone, type BoardItemRef,
 } from "../board";
 import { localDate } from "../localtime";
-import { Empty, TrustChip } from "../components";
+import { Empty, MineNote, MineToggle, NotInVentures, TrustChip } from "../components";
+import { isDenied, useMyVentures } from "../mine";
+import { mineLine } from "../peopleText";
 import { Icon } from "../icons";
 import { boardActions, type ItemActions } from "../boardActions";
-import { IndicatorRow, ItemCard, ItemSheet } from "./BoardParts";
+import { ConnectionTest, IndicatorRow, ItemCard, ItemSheet, RefusedBox } from "./BoardParts";
+import { testRunning } from "../webhookTest";
 
 const POLL_MS = 15_000;
+/** While a webhook agent's Test connection has a round out, each passed round shows within seconds. */
+const TEST_POLL_MS = 5_000;
 
 export interface BoardFocus { task: string; n: number | null; at: number }
 
-function AgentCard({ a, now, actions, openItem, openSessions, checkNow }: {
+/** The role line under an agent's name (Release 3.3: the planner is a normal agent; their card says what they add). */
+const ROLE_LINE: Record<string, string> = { planner: "Writes the Friday plan" };
+
+function AgentCard({ a, now, actions, openItem, openSessions, checkNow, isOwner, reload }: {
   a: BoardAgent; now: number; actions: ItemActions; openItem: (r: BoardItemRef) => void;
-  openSessions: (() => void) | null; checkNow: () => Promise<void>;
+  openSessions: (() => void) | null; checkNow: () => Promise<void>; isOwner: boolean; reload: () => Promise<void>;
 }) {
+  const ro = !isOwner;  // Release 3.4: a member's card is read only (no Confirm done, Ask for status, Snooze or Check now)
   const [weekOpen, setWeekOpen] = useState(false);
   const working = a.working_on ?? [];
   const stuck = a.stuck ?? [];
@@ -28,11 +37,15 @@ function AgentCard({ a, now, actions, openItem, openSessions, checkNow }: {
   const last = a.last_update;
   const week = a.done_week ?? [];
   const ref = (x: Omit<BoardItemRef, "agent">): BoardItemRef => ({ agent: a, ...x });
+  const wh = a.runtime_kind === "webhook" ? a.webhook ?? null : null;
+  // The address check was refused: the Online chip says so in the design's words (its sheet keeps the details).
+  const shown = wh?.refused ? { ...a, online: { ...a.online, label: "Check refused" } } : a;
+  const roleLine = a.role ? ROLE_LINE[a.role] : undefined;
   const stuckSec = (
       <section className="b-sec">
         <p className={`b-sec-head${stuck.length ? " warn" : ""}`}>Stuck <b>{stuck.length}</b></p>
         {stuck.length === 0 ? <p className="small muted b-none">Nothing stuck.</p>
-          : stuck.map((s) => <ItemCard key={s.task_id} now={now} actions={actions} onOpen={openItem}
+          : stuck.map((s) => <ItemCard key={s.task_id} now={now} actions={actions} onOpen={openItem} readOnly={ro}
             r={ref({ task_id: s.task_id, n: null, title: s.title, label: s.label, stages: s.stages, stuck: s })} />)}
       </section>
   );
@@ -44,13 +57,16 @@ function AgentCard({ a, now, actions, openItem, openSessions, checkNow }: {
           <h2>{a.name}</h2>
           <p className="small muted">{a.company}{a.runtime_kind ? ` · ${a.runtime_kind === "openclaw" ? "OpenClaw" : a.runtime_kind === "hermes" ? "Hermes" : a.runtime_kind}` : ""}</p>
         </div>
-        {openSessions && <button type="button" className="link strong b-sessions" onClick={openSessions}>Sessions ›</button>}
+        {openSessions && !wh && <button type="button" className="link strong b-sessions" onClick={openSessions}>Sessions ›</button>}
       </header>
-      <IndicatorRow agent={a} now={now} onCheckNow={checkNow} />
+      {roleLine && <p className="small muted b-role">{roleLine}</p>}
+      <IndicatorRow agent={shown} now={now} onCheckNow={ro ? undefined : checkNow} />
+      {wh?.refused && <RefusedBox refused={wh.refused} />}
+      {wh && <ConnectionTest agent={a} webhook={wh} now={now} isOwner={isOwner} onStarted={reload} />}
 
       {working.length > 0 && <section className="b-sec">
         <p className="b-sec-head">Working on <b>{working.length}</b></p>
-        {working.map((i) => <ItemCard key={i.task_id} now={now} actions={actions} onOpen={openItem}
+        {working.map((i) => <ItemCard key={i.task_id} now={now} actions={actions} onOpen={openItem} readOnly={ro}
           r={ref({ task_id: i.task_id, n: null, title: i.title, label: i.label, stages: i.stages, inst: i })} />)}
       </section>}
 
@@ -58,14 +74,14 @@ function AgentCard({ a, now, actions, openItem, openSessions, checkNow }: {
       {stuck.length > 0 && stuckSec}
       {plan && <section className="b-sec">
         <p className="b-sec-head">Today's plan <span>{planHeading(plan)}</span></p>
-        {plan.items.map((it) => <ItemCard key={it.n} now={now} actions={actions} onOpen={openItem}
+        {plan.items.map((it) => <ItemCard key={it.n} now={now} actions={actions} onOpen={openItem} readOnly={ro}
           r={ref({ task_id: plan.task_id, n: it.n, title: it.text, label: it.label, stages: it.stages, plan, item: it })} />)}
       </section>}
 
       {(a.plans_open ?? []).map((op) => <section key={op.task_id} className="b-sec">
         <p className="b-sec-head">{op.date ? `Plan for ${localDate(op.date)}` : "Earlier plan"}
           <span>{op.reported_done} waiting for Confirm</span></p>
-        {op.items.filter(reportsDone).map((it) => <ItemCard key={it.n} now={now} actions={actions} onOpen={openItem}
+        {op.items.filter(reportsDone).map((it) => <ItemCard key={it.n} now={now} actions={actions} onOpen={openItem} readOnly={ro}
           r={ref({ task_id: op.task_id, n: it.n, title: it.text, label: it.label, stages: it.stages, plan: op, item: it })} />)}
       </section>)}
 
@@ -93,15 +109,23 @@ function AgentCard({ a, now, actions, openItem, openSessions, checkNow }: {
             <TrustChip label={d.label} /></li>
         ))}</ul>}
       </section>}
+      {wh && <p className="small muted">No Sessions link: a webhook agent has no sessions. Its replies come back on a
+        one-time link per message.</p>}
     </article>
   );
 }
 
-export default function Agents({ integrations, openSessions, openSession, openThread, focus, clearFocus, reload }: {
+export default function Agents({ integrations, openSessions, openSession, openThread, focus, clearFocus, reload, isOwner, outsideHosted = false }: {
   integrations: Integration[]; openSessions: (p: Profile) => void; openSession: (id: string) => void;
-  openThread: (id: string) => void; focus: BoardFocus | null; clearFocus: () => void; reload: () => void;
+  openThread: (id: string) => void; focus: BoardFocus | null; clearFocus: () => void; reload: () => void; isOwner: boolean;
+  /** Release 3.4: the webhook agent's sign-in gets no Sessions links. */
+  outsideHosted?: boolean;
 }) {
   const [board, setBoard] = useState<Board | null>(null);
+  // Release 3.4: an owner's "My ventures" (mine=1 only hides agents); a member's board is their ventures only.
+  const [mine, setMine] = useState(false);
+  const [denied, setDenied] = useState(false);
+  const { titles, total } = useMyVentures(isOwner);
   const [error, setError] = useState<string | null>(null);
   const [now, setNow] = useState(() => Date.now());
   const [open, setOpen] = useState<{ task: string; n: number | null } | null>(null);
@@ -109,16 +133,23 @@ export default function Agents({ integrations, openSessions, openSession, openTh
 
   const load = useCallback(async () => {
     try {
-      setBoard(await api.get<Board>("/api/v2/board"));
+      setBoard(await api.get<Board>(`/api/v2/board${mine ? "?mine=true" : ""}`));
       setNow(Date.now());
       setError(null);
-    } catch (e) { setError(errorText(e, "Couldn't load the board.")); }
-  }, []);
+      setDenied(false);
+    } catch (e) {
+      if (isDenied(e)) setDenied(true);
+      else setError(errorText(e, "Couldn't load the board."));
+    }
+  }, [mine]);
+  const testing = Boolean(board?.agents.some((a) => testRunning(a.webhook, now)));
   useEffect(() => {
     load();
-    const t = window.setInterval(() => { if (!document.hidden) load(); }, POLL_MS);
-    return () => window.clearInterval(t);
   }, [load]);
+  useEffect(() => {
+    const t = window.setInterval(() => { if (!document.hidden) load(); }, testing ? TEST_POLL_MS : POLL_MS);
+    return () => window.clearInterval(t);
+  }, [load, testing]);
 
   // A deep link (#agents?item=<task>&n=<n>, from catch me up or a push) opens that item's stages once the board is in.
   useEffect(() => {
@@ -151,14 +182,17 @@ export default function Agents({ integrations, openSessions, openSession, openTh
       <header className="page-head board-head">
         <div className="grow">
           <h1>Agents</h1>
-          <p className="muted small">What each agent is on, what is stuck, and when it last moved<span className="wide-only-inline">.
+          <p className="muted small">{!isOwner && `Read only · your ventures: ${titles.join(", ") || "none yet"}. `}What each agent is on, what is stuck, and when it last moved<span className="wide-only-inline">.
             Built from the tracker, no model.</span>{board && <span className="narrow-only-inline"> · {dayTime(board.now, now)}</span>}</p>
           <p className="board-legend wide-only-flex small muted">Labels: <TrustChip label="VERIFIED" /><TrustChip label="OWNER-CONFIRMED" />
             <TrustChip label="AGENT-REPORTED" /><TrustChip label="UNKNOWN" />
-            <span>“Reports done” stays until you tap Confirm done.</span></p>
+            <span>{isOwner ? "“Reports done” stays until you tap Confirm done." : "“Reports done” waits for an owner."}</span></p>
         </div>
+        {isOwner ? <MineToggle mine={mine} setMine={setMine} /> : <span className="pill pill-idle vault-pill"><i aria-hidden />Read only</span>}
         {board && <p className="small muted wide-only-inline board-updated">Updated {dayTime(board.now, now)} · every 15 s</p>}
       </header>
+      {mine && <MineNote line={mineLine(titles, total)} hint={board?.mine_hint} />}
+      {denied && <NotInVentures />}
       {error && <p className="note note-error" role="alert">{error}</p>}
       {gone && <p className="note small" role="status">That item is no longer on the board: it was confirmed or is older than a week.{" "}
         <button type="button" className="link" onClick={() => setGone(false)}>Dismiss</button></p>}
@@ -168,10 +202,10 @@ export default function Agents({ integrations, openSessions, openSession, openTh
           const p = profileOf(a);
           return <AgentCard key={`${a.integration_id}:${a.profile_key}`} a={a} now={now} actions={actions}
             openItem={(r) => setOpen({ task: r.task_id, n: r.n })} checkNow={checkNow(a)}
-            openSessions={p ? () => openSessions(p) : null} />;
+            openSessions={p && !outsideHosted ? () => openSessions(p) : null} isOwner={isOwner} reload={load} />;
         })}
       </div>
-      {current && <ItemSheet r={current} now={now} actions={actions} onClose={() => setOpen(null)} />}
+      {current && <ItemSheet r={current} now={now} actions={actions} onClose={() => setOpen(null)} readOnly={!isOwner} />}
     </section>
   );
 }

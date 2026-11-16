@@ -12,6 +12,17 @@ deploy/release32a/README.md
 backend/tests/test_rollback_cleanup.py
 deploy/release32a/rollback_cleanup.py
 backend/tests/test_rollback_cleanup_32a.py
+# Releases 3.3 to 3.7: the original install's deploy runbooks, and the one-off rollback helpers of 3.3 and 3.4 with
+# their tests (the README's sections are the generic version).
+deploy/release33/
+deploy/release34/
+deploy/release35/
+deploy/release36/
+deploy/release361/
+deploy/release362/
+deploy/release37/
+backend/tests/test_rollback_cleanup_33.py
+backend/tests/test_rollback34.py
 # Local tooling:
 .superpowers/
 .claude/

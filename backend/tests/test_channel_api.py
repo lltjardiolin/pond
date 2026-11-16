@@ -24,7 +24,7 @@ async def _thread(app, user_id, title="Chat", channel_id=None, topic=None, answe
 
 
 async def _other_user(app):
-    user = (await _exec(app, "insert into users (display_name) values ('Other') returning id"))["id"]
+    user = (await _exec(app, "insert into users (display_name, role) values ('Other', 'owner') returning id"))["id"]
     async with app.state.pool.connection() as conn:
         await channels.ensure_defaults(conn, user, app.state.registry)
     return user
@@ -63,9 +63,9 @@ async def test_list_defaults_general_first_with_topics(app, client, signed_in):
     loose = await _thread(app, uid, "Loose chat")  # no channel: #general
     data = await _list(client)
     assert [c["slug"] for c in data][:2] == ["general", "northwind"]  # northwind has the most recent activity after general
-    lum = next(c for c in data if c["slug"] == "northwind")
-    assert [(t["thread_id"], t["topic"]) for t in lum["topics"]] == [(str(new), "New chat"), (str(old), "Metro tender")]
-    assert all("updated_at" in t for t in lum["topics"])
+    northwind = next(c for c in data if c["slug"] == "northwind")
+    assert [(t["thread_id"], t["topic"]) for t in northwind["topics"]] == [(str(new), "New chat"), (str(old), "Metro tender")]
+    assert all("updated_at" in t for t in northwind["topics"])
     gen = data[0]
     assert [t["thread_id"] for t in gen["topics"]] == [str(loose)]
 
@@ -315,7 +315,7 @@ async def test_read_only_gets_403(app, client, signed_in):
     uid = signed_in["user_id"]
     orbit = await _channel(app, uid, "orbit")
     t = await _thread(app, uid)
-    await _exec(app, "update users set role = 'read_only' where id = %s", uid)
+    await _exec(app, "update users set role = 'member' where id = %s", uid)
     calls = [client.get(f"{API}/channels", headers=H),
              client.post(f"{API}/channels", headers=H, json={"title": "Nope"}),
              client.patch(f"{API}/channels/{orbit['id']}", headers=H, json={"title": "Nope"}),
@@ -341,12 +341,12 @@ async def test_threads_filtered_by_channel(app, client, signed_in):
     uid = signed_in["user_id"]
     orbit = await _channel(app, uid, "orbit")
     general = await _channel(app, uid, "general")
-    shield = await _channel(app, uid, "globex")
+    globex = await _channel(app, uid, "globex")
     in_orbit = [await _thread(app, uid, f"S{i}", orbit["id"], f"Topic {i}") for i in range(25)]
     loose = await _thread(app, uid, "Loose")  # no channel: #general
     in_general = await _thread(app, uid, "In general", general["id"])
-    archived_ch = await _thread(app, uid, "Was globex", shield["id"])
-    await _exec(app, "update channels set archived_at = now() where id = %s", shield["id"])
+    archived_ch = await _thread(app, uid, "Was globex", globex["id"])
+    await _exec(app, "update channels set archived_at = now() where id = %s", globex["id"])
     await _thread(app, uid, "Unanswered", orbit["id"], answered=False)  # not visible
     other = await _other_user(app)
     await _thread(app, other, "Foreign", (await _channel(app, other, "orbit"))["id"])

@@ -288,6 +288,25 @@ async def test_read_tools(app, ctx, online):
     assert "error" in out
 
 
+async def test_mark_instructions_limits(app, ctx, online):
+    """Release 3.5 Task 2: 1 to MARKS_MAX marks per call; a bad entry is reported in results, not a failed call."""
+    mark = {"instruction_id": str(uuid.uuid4()), "state": "done"}
+    out = await agent_tools.call_tool(ctx, "mark_instructions", {"marks": [mark] * (agent_tools.MARKS_MAX + 1)})
+    assert out == {"error": "at most 20 marks per call"}
+    out = await agent_tools.call_tool(ctx, "mark_instructions", {"marks": []})
+    assert out == {"error": "marks must list at least one mark"}
+    out = await agent_tools.call_tool(ctx, "mark_instructions", {"marks": [
+        {"instruction_id": "T:x", "state": "gone"}, "not a mark", {"instruction_id": "nope", "state": "done"}, mark]})
+    assert out["marked"] == 0
+    assert [r.get("error") for r in out["results"]] == [
+        "state must be one of: done, stuck", "arguments must be an object",
+        "instruction_id must be an id from tracker", "instruction not found"]
+    assert [s["ok"] for s in ctx.steps] == [False, False, True]
+    assert ctx.steps[-1]["summary"] == "marked 0 of 4 instructions"
+    assert agent_tools.TOOLS["mark_instructions"].input_schema["properties"]["marks"]["items"] \
+        is agent_tools.TOOLS["mark_instruction"].input_schema
+
+
 async def test_remember_filters_and_dedupes(app, ctx):
     out = await agent_tools.call_tool(ctx, "remember", {"note": "Owner prefers short weekly summaries"})
     assert out["suggested"] is True
@@ -303,17 +322,38 @@ def test_schemas_and_effects():
     names = {s["name"] for s in agent_tools.schemas()}
     assert names == {"agents_status", "recent_sessions", "read_session", "tracker", "request_from_agent",
                      "message_agent", "mark_instruction", "remember", "list_channels", "file_conversation",
+                     # release 3.5 Task 2: many marks in one call (the 18:00 report's budget)
+                     "mark_instructions",
                      "search_documents", "read_document", "create_reminder",
                      # release 3 Task 4: the orchestrator's email tools (never Chat's or the connector's)
                      "search_email", "read_email", "draft_reply", "draft_email", "send_email",
                      # release 3 Task 5: playbooks (in-app turns only) and the 07:00 run's plan card
                      "propose_playbook", "read_playbook", "propose_morning_plan",
                      # release 3.2a Task 2: the memory vault's two read tools
-                     "search_memory", "memory_links"}
+                     "search_memory", "memory_links",
+                     # release 3.3 Task 5: the weekly plan (read by any orchestrator turn; the card only by the Friday run)
+                     "read_weekly_plan", "propose_weekly_plan",
+                     # release 3.4 Task 4: the Leads list (in-app orchestrator; the unattended runs may only list)
+                     "list_leads", "save_lead", "update_lead",
+                     # release 3.4 Task 5: the Ideas list (in-app orchestrator only)
+                     "list_ideas", "save_idea", "update_idea",
+                     # release 3.4 Task 7: the Connect card (in-app orchestrator only)
+                     "connect_service",
+                     # release 3.4 Task 8: Apollo's three read tools (in-app orchestrator only)
+                     "apollo_search_people", "apollo_search_companies", "apollo_enrich",
+                     # release 3.6 Task 6: buttons and panels (in-app orchestrator only)
+                     "show_link", "show_panel",
+                     # release 3.7 Task 1: an instruction's whole reply
+                     "read_agent_reply"}
+    assert agent_tools.TOOLS["list_leads"].effect == "read"
+    assert agent_tools.TOOLS["save_lead"].effect == agent_tools.TOOLS["update_lead"].effect == "internal"
     assert all(set(s) == {"name", "description", "input_schema"} for s in agent_tools.schemas())
     assert agent_tools.TOOLS["read_session"].effect == "read"
     assert agent_tools.TOOLS["message_agent"].effect == "internal"
     assert agent_tools.TOOLS["request_from_agent"].effect == "internal"
+    assert agent_tools.TOOLS["read_weekly_plan"].effect == "read"
+    assert agent_tools.TOOLS["propose_weekly_plan"].effect == "internal"
+    assert "propose_weekly_plan" in agent_tools.PLAN_TOOLS
     kinds = agent_tools.TOOLS["request_from_agent"].input_schema["properties"]["kind"]["enum"]
     assert set(kinds) == set(policy.REQUEST_KINDS) - policy.APP_ONLY_KINDS  # the tracker's and the evening run's own kinds are not the orchestrator's
 
@@ -562,7 +602,7 @@ async def test_read_attachment_only_this_conversation_and_owner(app, ctx, signed
     other_conv, other_att = await _chat_with_file(app, signed_in["user_id"], "other conversation")
     _, chip = await _chat_with_file(app, signed_in["user_id"], "unsent", sent=False)
     async with app.state.pool.connection() as conn:
-        stranger = (await (await conn.execute("insert into users (display_name) values ('Other') returning id"))
+        stranger = (await (await conn.execute("insert into users (display_name, role) values ('Other', 'owner') returning id"))
                     .fetchone())["id"]
     foreign_conv, foreign_att = await _chat_with_file(app, stranger, "foreign")
     c = _chat_ctx(ctx, conv)
@@ -622,9 +662,23 @@ async def _exec(app, sql, *args):
         return await cur.fetchall() if cur.description else None
 
 
+_LETTERS = str.maketrans("0123456789", "ghijklmnop")
+
+
 def _word() -> str:
-    """A word no other test's note holds, so each search sees only its own notes."""
-    return "zq" + uuid.uuid4().hex[:8]
+    """A word no other test's note holds, so each search sees only its own notes. Letters only (final fix round):
+    a hex word such as "zq448be3a3" plus a suffix ("u2") is IBAN-shaped with a valid checksum about once in 97 tries,
+    so the vault rightly refused that one note as bank details and a search found 5 of 6 (the flaky
+    test_n2_cut_hits_are_not_counted_or_citable)."""
+    return "zq" + uuid.uuid4().hex[:8].translate(_LETTERS)
+
+
+def test_word_cannot_look_like_bank_details():
+    assert memvault.filter_body("zq448be3a3 zq448be3a3u2 detail", [])[1] == "bank_details"  # the flake's cause
+    for _ in range(2000):
+        w = _word()
+        assert w.isalpha() and len(w) == 10
+        assert all(memvault.filter_body(f"{w} {w}u{i} detail", [])[1] is None for i in range(6))
 
 
 async def _vdoc(app, uid, title, body, *, source="app", untrusted=False) -> dict:
@@ -728,7 +782,7 @@ async def test_review_focus_4_stale_rows_are_dropped_at_call_time(app, vault_on)
 
 async def test_review_focus_5_another_persons_note_is_not_found(app, vault_on):
     ctx, w = vault_on, _word()
-    other = (await _exec(app, "insert into users (display_name, vault_enabled) values ('Other', true) returning id"))[0]
+    other = (await _exec(app, "insert into users (display_name, vault_enabled, role) values ('Other', true, 'owner') returning id"))[0]
     doc = await _vdoc(app, other["id"], f"Theirs {w}", f"Their {w} plan.")
     theirs = await _vnote(app, other["id"], "document", doc["id"])
     assert (await agent_tools.call_tool(ctx, "search_memory", {"query": w}))["hits"] == []
@@ -1039,3 +1093,18 @@ async def test_imported_graph_label_with_an_instruction_stays_a_wrapped_label(ap
     hit = next(h for h in out["hits"] if h["id"] == f"V:{na['id']}")
     assert {"id": f"V:{nb['id']}", "label": f"<agent_content>{instruction}</agent_content>"} in hit["links"]
     assert ctx.steps[-1]["untrusted"] is True
+
+
+# --- Release 3.3 Task 3: the weekly scorecard is the app's own request -------------------------------------------
+
+async def test_weekly_scorecard_app_only(app, ctx, online):
+    for args in ({"agent": "Wren", "kind": "weekly_scorecard"},
+                 {"agent": "Wren", "kind": "weekly_scorecard", "lead": "ORBIT"}):
+        with pytest.raises(agent_tools.ToolError, match="sent by the app only"):
+            await agent_tools.request_from_agent(ctx, args)
+        out = await agent_tools.call_tool(ctx, "request_from_agent", args)  # the offered schema refuses it first
+        assert "error" in out and not out.get("sent"), out
+    async with app.state.pool.connection() as conn:
+        n = (await (await conn.execute("select count(*) as n from tasks where thread_id = %s",
+                                       (ctx.thread_id,))).fetchone())["n"]
+    assert n == 0 and "weekly_scorecard" not in agent_tools.FREE_REQUESTS

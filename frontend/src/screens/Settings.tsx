@@ -1,8 +1,13 @@
-import { useEffect, useRef, useState, type KeyboardEvent } from "react";
+import { useCallback, useEffect, useRef, useState, type KeyboardEvent } from "react";
 import { getAppearance, setAppearance, type Appearance } from "../appearance";
 import { clearPersonal, setPerson } from "../personal";
-import { api, ApiError, errorText, type Device, type Integration, type NewInvite, type OpenInvite, type Person } from "../api";
+import {
+  api, ApiError, errorText, logout, type Device, type Integration, type MyVentures, type NewInvite, type OpenInvite, type Person, type Venture,
+} from "../api";
+import { filterLine, invitesWaiting, personChanges, sectionAllowed, venturesLine, type Role, type VentureRef } from "../peopleText";
+import { VentureChip } from "./Leads";
 import { When } from "../components";
+import { localLabel } from "../localtime";
 import { Icon } from "../icons";
 import { registerPasskey, stepUp, withStepUp } from "../passkey";
 import { currentSubscription, turnOff } from "../push";
@@ -10,7 +15,9 @@ import AutomationSettings from "./AutomationSettings";
 import ChatSettings from "./ChatSettings";
 import MailSettings from "./MailSettings";
 import MemorySettings from "./MemorySettings";
+import OrchFeedbackSettings from "./OrchFeedbackSettings";
 import NotificationSettings from "./NotificationSettings";
+import VentureSettings from "./VentureSettings";
 import Connections from "./Connections";
 import { orchName } from "../orchestrator.ts";
 
@@ -48,123 +55,336 @@ function AppearanceCard() {
   );
 }
 
-function People({ onRenamed }: { onRenamed: () => void }) {
-  const [people, setPeople] = useState<Person[]>([]);
-  const [invites, setInvites] = useState<OpenInvite[]>([]);
-  const [name, setName] = useState("");
-  const [myName, setMyName] = useState("");
-  const [created, setCreated] = useState<(NewInvite & { name: string }) | null>(null);
-  const [msg, setMsg] = useState<string | null>(null);
+type PersonRow = Person;
+type InviteRow = OpenInvite;
+interface Draft { role: Role; venture_ids: string[]; outside_hosted: boolean }
 
-  const load = async () => {
-    const r = await api.get<{ data: Person[]; invites: OpenInvite[] }>("/api/v2/people");
+/** Owner / Member, the two roles (Release 3.4). */
+function RolePill({ role }: { role: string }) {
+  return role === "owner" ? <span className="pill pill-accent vault-pill"><i aria-hidden />Owner</span>
+    : <span className="pill pill-idle vault-pill"><i aria-hidden />Member</span>;
+}
+
+/** The venture picks (active ventures only): a tap turns one on or off. */
+function VenturePicks({ all, picked, onChange, label }: {
+  all: VentureRef[]; picked: string[]; onChange: (ids: string[]) => void; label: string;
+}) {
+  if (!all.length) return <p className="small muted">No ventures yet. Add them in Settings → Ventures.</p>;
+  return (
+    <div className="venture-picks" role="group" aria-label={label}>
+      {all.map((v) => {
+        const on = picked.includes(v.id);
+        return <button key={v.id} type="button" aria-pressed={on} className={`venture-pick${on ? " on" : ""}`}
+          onClick={() => onChange(on ? picked.filter((x) => x !== v.id) : [...picked, v.id])}>{on ? "✓ " : ""}{v.title}</button>;
+      })}
+    </div>
+  );
+}
+
+function RoleSwitch({ role, onChange, wide }: { role: Role; onChange: (r: Role) => void; wide?: boolean }) {
+  return (
+    <div className={`segmented role-switch${wide ? " role-switch-wide" : ""}`} role="radiogroup" aria-label="Role">
+      {(["member", "owner"] as Role[]).map((r) => (
+        <button key={r} type="button" role="radio" aria-checked={role === r} className={role === r ? "active" : ""}
+          onClick={() => onChange(r)}>{r === "owner" ? "Owner" : "Member"}</button>
+      ))}
+    </div>
+  );
+}
+
+function OutsideBox() {
+  return <p className="note note-warn small people-warn">This account sees statuses, counts and app-written titles only. No Leads,
+    Sessions, Documents or agent-written text. Instructions show as "Instruction (text hidden)". Lead names never reach it.</p>;
+}
+
+/** Your name: everyone (owners and members) renames themselves here. */
+function YourName({ name: initial, onRenamed }: { name: string; onRenamed: () => void }) {
+  const [name, setName] = useState(initial);
+  const [msg, setMsg] = useState<{ text: string; error?: boolean } | null>(null);
+  return (
+    <div className="card">
+      <h2>Your name</h2>
+      <form className="row" onSubmit={(e) => { e.preventDefault(); setMsg(null);
+        api.post("/api/v2/people/me/name", { display_name: name }).then(() => { onRenamed(); setMsg({ text: "Name saved." }); },
+          (err) => setMsg({ text: errorText(err, "Couldn't save your name. Try again."), error: true })); }}>
+        <input aria-label="Your name" value={name} maxLength={60} onChange={(e) => setName(e.target.value)} />
+        <button disabled={!name.trim()}>Save my name</button>
+      </form>
+      {msg && <p className={`note small${msg.error ? " note-error" : ""}`} role={msg.error ? "alert" : "status"}>{msg.text}</p>}
+    </div>
+  );
+}
+
+/** A member's own ventures, read only: an owner sets them in Settings → People. */
+function MyVenturesCard({ outsideHosted }: { outsideHosted: boolean }) {
+  const [mine, setMine] = useState<MyVentures | null>(null);
+  useEffect(() => { api.get<MyVentures>("/api/v2/people/me/ventures").then(setMine).catch(() => { /* the card says so */ }); }, []);
+  return (
+    <div className="card">
+      <div className="people-head"><h2 className="grow">Your ventures</h2><RolePill role="member" />
+        {outsideHosted && <span className="pill pill-warn vault-pill"><i aria-hidden />Outside-hosted</span>}</div>
+      <p className="muted small">You read these ventures only, and nothing can be changed from this account. An owner
+        changes the list in Settings → People.</p>
+      {mine === null ? <p className="small muted">Loading…</p> : mine.ventures.length
+        ? <div className="venture-chips">{mine.ventures.map((v) => <VentureChip key={v.id} title={v.title} />)}</div>
+        : <p className="small muted">No ventures yet: an owner has not given you any.</p>}
+      {outsideHosted && <OutsideBox />}
+    </div>
+  );
+}
+
+/** One person's edit panel: role, ventures and outside-hosted (members only), saved with a passkey; Disable. For the
+ * owner's own row the ventures are their "My ventures" filter (saved without a passkey: it only hides). */
+function PersonPanel({ p, all, onClose, onSaved, onToggleDisabled }: {
+  p: PersonRow; all: VentureRef[]; onClose: () => void; onSaved: (msg: string) => void; onToggleDisabled: (p: PersonRow) => void;
+}) {
+  const start: Draft = { role: p.role === "owner" ? "owner" : "member", venture_ids: p.venture_ids ?? [], outside_hosted: !!p.outside_hosted };
+  const [d, setD] = useState<Draft>(start);
+  const [busy, setBusy] = useState(false);
+  const [err, setErr] = useState<string | null>(null);
+  const [confirmVault, setConfirmVault] = useState<boolean | null>(null);
+  // One column (a phone): the panel sits under the invite card, so it comes into view when opened.
+  const box = useRef<HTMLDivElement>(null);
+  useEffect(() => { if (window.matchMedia?.("(max-width: 900px)").matches) box.current?.scrollIntoView?.({ block: "start", behavior: "smooth" }); }, []);
+  const filterChanged = p.me && (d.venture_ids.length !== start.venture_ids.length || d.venture_ids.some((v) => !start.venture_ids.includes(v)));
+  // Nobody changes their own role (the server refuses it), so one's own panel has no role switch.
+  const changes = p.me ? null : personChanges(start, d);
+  const dirty = Boolean(changes || filterChanged);
+
+  const save = async () => {
+    setBusy(true);
+    setErr(null);
+    try {
+      if (filterChanged) await api.put("/api/v2/people/me/ventures", { venture_ids: d.venture_ids });
+      if (changes) await withStepUp(() => api.patch(`/api/v2/people/${encodeURIComponent(p.id)}`, changes));
+      onSaved(p.me ? "Saved. My ventures only hides; you still see everything with it off." : `Saved. ${p.display_name} sees it on their next tap.`);
+    } catch (e) {
+      // The last-owner refusal (409) and every other refusal: the server's own words, nothing changed.
+      setErr(errorText(e, "Couldn't save. Nothing changed."));
+    } finally { setBusy(false); }
+  };
+  const setVault = async (on: boolean) => {
+    setBusy(true);
+    setErr(null);
+    try {
+      await withStepUp(() => api.put(`/api/v2/people/${encodeURIComponent(p.id)}/vault`, { enabled: on }));
+      onSaved(`Memory vault ${on ? "on" : "off"}.`);
+    } catch (e) { setErr(errorText(e, "Couldn't change the vault. Nothing changed.")); }
+    finally { setBusy(false); setConfirmVault(null); }
+  };
+  const member = d.role === "member";
+  const outside = member && d.outside_hosted;
+  return (
+    <div ref={box} className="card people-edit" role="group" aria-label={`Edit ${p.display_name}`}>
+      <div className="people-head"><h2 className="grow">Edit {p.display_name}</h2>
+        {outside ? <span className="pill pill-warn vault-pill"><i aria-hidden />Outside-hosted</span> : <RolePill role={d.role} />}</div>
+      <div className="people-field">
+        <p className="field-label">Role</p>
+        {p.me ? <p className="small muted">You are {d.role === "owner" ? "an owner" : "a member"}. Another owner changes your role.</p>
+          : <RoleSwitch role={d.role} wide onChange={(role) => setD({ ...d, role })} />}
+      </div>
+      {err && <p className="note note-error small" role="alert">{err}</p>}
+      {(member || p.me) && <div className="people-field">
+        <p className="field-label">{p.me ? "My ventures (a filter: it hides, never blocks)" : "Ventures"}</p>
+        <VenturePicks all={all} picked={d.venture_ids} label="Ventures" onChange={(venture_ids) => setD({ ...d, venture_ids })} />
+      </div>}
+      {!member && !p.me && <p className="small muted">An owner sees all ventures. Their own My ventures filter is theirs to set.</p>}
+      {member && !p.me && <div className="people-toggle-row">
+        <p className="grow"><b>Outside-hosted</b></p>
+        <button type="button" role="switch" aria-checked={d.outside_hosted} aria-label="Outside-hosted account"
+          className={`toggle${d.outside_hosted ? " on" : ""}`} onClick={() => setD({ ...d, outside_hosted: !d.outside_hosted })}><span className="knob" /></button>
+      </div>}
+      {outside && <OutsideBox />}
+      <div className="row people-save">
+        <button type="button" className="primary grow" disabled={busy || !dirty} onClick={save}>
+          {busy ? "Saving…" : p.me && !changes ? "Save" : "Save with passkey"}</button>
+        <button type="button" className="link strong" onClick={onClose}>Cancel</button>
+      </div>
+      {!p.disabled_at && <div className="vault-person">
+        <div className="grow">
+          <b>Memory vault</b>
+          <p className="muted small">{p.vault_enabled ? `On · ${p.vault_notes ?? 0} note${p.vault_notes === 1 ? "" : "s"}`
+            : `Off · only ${p.me ? "your" : "their"} memory notes are used`}</p>
+        </div>
+        <button type="button" role="switch" aria-checked={!!p.vault_enabled} aria-label={`Memory vault for ${p.display_name}`}
+          disabled={busy || confirmVault !== null} className={`toggle${p.vault_enabled ? " on" : ""}`}
+          onClick={() => setConfirmVault(!p.vault_enabled)}><span className="knob" /></button>
+        {confirmVault !== null && (
+          <div className="vault-confirm" role="group" aria-label="Confirm">
+            <p>Confirm it's you to turn {confirmVault ? "on" : "off"} {p.me ? "your" : `${p.display_name}'s`} vault.
+              {!confirmVault && " Its vault notes are removed; the records stay."}</p>
+            <div className="row">
+              <button className="primary" onClick={() => setVault(confirmVault)}>Use passkey</button>
+              <button className="link" onClick={() => setConfirmVault(null)}>Cancel</button>
+            </div>
+          </div>
+        )}
+      </div>}
+      {!p.me && <div className="row people-disable">
+        <p className="small muted grow">{p.disabled_at ? `${p.display_name} is disabled and can't sign in.` : `Disabling signs ${p.display_name} out everywhere.`}</p>
+        <button type="button" className={p.disabled_at ? "" : "danger"} disabled={busy} onClick={() => onToggleDisabled(p)}>
+          {p.disabled_at ? "Enable" : "Disable"}</button>
+      </div>}
+    </div>
+  );
+}
+
+/** Settings → People (Release 3.4, Figma 117:13765 / 117:14079): who signs in, as owner or member, which ventures each
+ * member sees, and the outside-hosted account. Every change but an owner's own filter asks for the passkey step. */
+function People() {
+  const [people, setPeople] = useState<PersonRow[]>([]);
+  const [invites, setInvites] = useState<InviteRow[]>([]);
+  const [all, setAll] = useState<VentureRef[]>([]);
+  const [editing, setEditing] = useState<string | null>(null);
+  const [name, setName] = useState("");
+  const [inv, setInv] = useState<Draft>({ role: "member", venture_ids: [], outside_hosted: false });
+  const [created, setCreated] = useState<(NewInvite & { name: string }) | null>(null);
+  const [msg, setMsg] = useState<{ text: string; error?: boolean } | null>(null);
+  const [busy, setBusy] = useState(false);
+
+  const load = useCallback(async () => {
+    const r = await api.get<{ data: PersonRow[]; invites: InviteRow[] }>("/api/v2/people");
     setPeople(r.data);
     setInvites(r.invites);
-    setMyName((n) => n || r.data.find((p) => p.me)?.display_name || "");
-  };
-  useEffect(() => { load().catch(() => {}); }, []);
+  }, []);
+  useEffect(() => {
+    load().catch((e) => setMsg({ text: errorText(e, "Couldn't load the people."), error: true }));
+    api.get<{ ventures: Venture[] }>("/api/v2/ventures").then((r) => setAll(r.ventures.map((v) => ({ id: v.id, title: v.title }))))
+      .catch(() => { /* the rows show no venture names */ });
+  }, [load]);
 
   async function run(fn: () => Promise<void>) {
     setMsg(null);
-    try { await fn(); await load(); } catch (e) { setMsg(errorText(e, "Couldn't do that. Refresh to check, then try again.")); }
+    setBusy(true);
+    try { await fn(); await load(); } catch (e) { setMsg({ text: errorText(e, "Couldn't do that. Refresh to check, then try again."), error: true }); }
+    finally { setBusy(false); }
   }
-
   const invite = () => run(async () => {
-    const inv = await withStepUp(() => api.post<NewInvite>("/api/v2/people/invites", { display_name: name }));
-    setCreated({ ...inv, name: name.trim() });
+    const member = inv.role === "member";
+    const body = { display_name: name, role: inv.role, venture_ids: member ? inv.venture_ids : [], outside_hosted: member && inv.outside_hosted };
+    const made = await withStepUp(() => api.post<NewInvite>("/api/v2/people/invites", body));
+    setCreated({ ...made, name: name.trim() });
     setName("");
+    setInv({ role: "member", venture_ids: [], outside_hosted: false });
   });
-
-  const toggle = (p: Person) => {
+  const toggle = (p: PersonRow) => {
     const action = p.disabled_at ? "enable" : "disable";
     if (action === "disable" && !window.confirm(`Disable ${p.display_name}? Their sessions end now and they can't sign in until re-enabled.`)) return;
-    run(() => withStepUp(() => api.post(`/api/v2/people/${encodeURIComponent(p.id)}/${encodeURIComponent(action)}`)));
+    run(async () => { await withStepUp(() => api.post(`/api/v2/people/${encodeURIComponent(p.id)}/${encodeURIComponent(action)}`)); setEditing(null); });
   };
-
-  const [confirmVault, setConfirmVault] = useState<{ person: Person; on: boolean } | null>(null);
-  // Release 3.2a: on rebuilds the person's vault from the records; off removes their vault notes (records stay).
-  const setVault = (p: Person, on: boolean) => run(async () => {
-    try {
-      await withStepUp(() => api.put(`/api/v2/people/${encodeURIComponent(p.id)}/vault`, { enabled: on }));
-    } finally { setConfirmVault(null); }
-  });
-
-  const copy = (text: string) => navigator.clipboard?.writeText(text).then(() => setMsg("Copied."), () => {});
+  const copy = (text: string) => navigator.clipboard?.writeText(text).then(() => setMsg({ text: "Copied." }), () => {});
+  const open = people.find((p) => p.id === editing) ?? null;
+  const member = inv.role === "member";
 
   return (
-    <div className="card">
-      <h2>People</h2>
-      <p className="muted small">Everyone here has full access: all agents, sending, Ask and approvals, each with their
-        own passkeys, tasks and Inbox. Nobody can disable themselves.</p>
-      <ul className="device-list">
-        {people.map((p) => (
-          <li key={p.id} className={p.disabled_at ? "revoked" : ""}>
-            <div>
-              <b>{p.display_name}</b>{p.me && <span className="tag">you</span>}
-              <p className="muted small">{p.devices} passkey{p.devices === 1 ? "" : "s"} · last sign-in <When iso={p.last_sign_in} />
-                {p.disabled_at && <> · disabled <When iso={p.disabled_at} /></>}</p>
-            </div>
-            {!p.me && <button className={p.disabled_at ? "" : "danger"} onClick={() => toggle(p)}>
-              {p.disabled_at ? "Enable" : "Disable"}</button>}
-            {!p.disabled_at && (
-              <div className="vault-person">
-                <div className="grow">
-                  <b>Memory vault</b>
-                  <p className="muted small">{p.vault_enabled ? `On · ${p.vault_notes ?? 0} note${p.vault_notes === 1 ? "" : "s"}`
-                    : `Off · only ${p.me ? "your" : "their"} memory notes are used`}</p>
-                </div>
-                <button type="button" role="switch" aria-checked={!!p.vault_enabled} aria-label={`Memory vault for ${p.display_name}`}
-                  disabled={!!confirmVault} className={`toggle${p.vault_enabled ? " on" : ""}`}
-                  onClick={() => setConfirmVault({ person: p, on: !p.vault_enabled })}><span className="knob" /></button>
-                {confirmVault?.person.id === p.id && (
-                  <div className="vault-confirm" role="group" aria-label="Confirm">
-                    <p>Confirm it's you to turn {confirmVault.on ? "on" : "off"} {p.me ? "your" : `${p.display_name}'s`} vault.
-                      {!confirmVault.on && " Its vault notes are removed; the records stay."}</p>
-                    <div className="row">
-                      <button className="primary" onClick={() => setVault(p, confirmVault.on)}>Use passkey</button>
-                      <button className="link" onClick={() => setConfirmVault(null)}>Cancel</button>
-                    </div>
+    <div className="people-cols">
+      <div className="people-col">
+        <div className="card">
+          <div className="people-head"><h2 className="grow">People · {people.length}</h2>
+            {invites.length > 0 && <span className="pill pill-warn vault-pill"><i aria-hidden />{invitesWaiting(invites.length)}</span>}</div>
+          <p className="muted small">Owners see and do everything. Members read their ventures only: no cards, no {orchName()} or
+            Chat, no Mail, no Decisions, no amounts. The server enforces it.</p>
+          <ul className="people-list">
+            {people.map((p) => {
+              const v = venturesLine(p.role, p.venture_ids ?? [], all);
+              return (
+                <li key={p.id} className={`person${p.disabled_at ? " revoked" : ""}${editing === p.id ? " selected" : ""}`}>
+                  <span className="avatar" aria-hidden>{p.display_name.slice(0, 1).toUpperCase()}</span>
+                  <div className="grow person-info">
+                    <p className="person-name"><b>{p.display_name}</b>{p.me && <span className="muted small">you</span>}<RolePill role={p.role} />
+                      {p.outside_hosted && <span className="pill pill-warn vault-pill"><i aria-hidden />Outside-hosted</span>}
+                      {p.disabled_at && <span className="pill pill-bad vault-pill"><i aria-hidden />Disabled</span>}</p>
+                    <p className="muted small">{p.devices} passkey{p.devices === 1 ? "" : "s"} · last sign-in <When iso={p.last_sign_in} />
+                      {p.disabled_at && <> · disabled <When iso={p.disabled_at} /></>}</p>
+                    {v.text ? <p className="small person-ventures">{v.text}</p>
+                      : <div className="venture-chips">{v.chips.map((t) => <VentureChip key={t} title={t} />)}</div>}
+                    {p.me && p.role === "owner" && <p className="small muted">{filterLine(p.venture_ids ?? [], all)}</p>}
+                    {p.outside_hosted && <p className="small ind-text-warn">Statuses, counts and app-written titles only. No Leads,
+                      Sessions, Documents or agent text.</p>}
                   </div>
-                )}
-              </div>
-            )}
-          </li>
-        ))}
-        {invites.map((i) => (
-          <li key={i.id}>
-            <div>
-              <b>{i.display_name}</b><span className="tag">invited</span>
-              <p className="muted small">By {i.created_by_name} · expires <When iso={i.expires_at} /></p>
-            </div>
-            <button className="danger" onClick={() => run(() => api.del(`/api/v2/people/invites/${encodeURIComponent(i.id)}`))}>Cancel</button>
-          </li>
-        ))}
-      </ul>
-      <p className="r3-note"><Icon name="alertNote" size={16} />Turning a vault on or off asks for your passkey if your
-        last check was over 10 minutes ago. Off removes that person's vault notes; their records stay, and turning it
-        back on rebuilds them.</p>
-      <form className="row" onSubmit={(e) => { e.preventDefault(); invite(); }}>
-        <input placeholder="Name, e.g. Sam" value={name} maxLength={60} onChange={(e) => setName(e.target.value)} />
-        <button className="primary" disabled={!name.trim()}>Invite</button>
-      </form>
-      {created && (
-        <div className="note">
-          <p><b>Invite for {created.name}.</b> Send this link to them. They open it on their own phone or computer
-            (on the tailnet) and create a passkey. It works once and expires <When iso={created.expires_at} />.
-            It is shown only now.</p>
-          <p><code className="wrap">{created.link}</code></p>
-          <div className="row">
-            <button onClick={() => copy(created.link)}>Copy link</button>
-            <button className="link" onClick={() => setCreated(null)}>Done</button>
-          </div>
+                  <button type="button" onClick={() => setEditing(editing === p.id ? null : p.id)} aria-expanded={editing === p.id}>Edit</button>
+                </li>
+              );
+            })}
+            {invites.map((i) => {
+              const v = venturesLine(i.role ?? "member", i.venture_ids ?? [], all);
+              return (
+                <li key={i.id} className="person person-invite">
+                  <span className="avatar" aria-hidden>{i.display_name.slice(0, 1).toUpperCase()}</span>
+                  <div className="grow person-info">
+                    <p className="person-name"><b>{i.display_name}</b><RolePill role={i.role ?? "member"} />
+                      {i.outside_hosted && <span className="pill pill-warn vault-pill"><i aria-hidden />Outside-hosted</span>}
+                      <span className="pill pill-warn vault-pill"><i aria-hidden />Invite waiting</span></p>
+                    <p className="muted small">Invited by {i.created_by_name} · link expires {localLabel(i.expires_at)}</p>
+                    {v.text ? <p className="small person-ventures">{v.text}</p>
+                      : <div className="venture-chips">{v.chips.map((t) => <VentureChip key={t} title={t} />)}</div>}
+                  </div>
+                  <button type="button" className="link strong" disabled={busy}
+                    onClick={() => run(() => api.del(`/api/v2/people/invites/${encodeURIComponent(i.id)}`))}>Cancel invite</button>
+                </li>
+              );
+            })}
+          </ul>
+          <p className="small muted narrow-only">Tap Edit to change a person's role and ventures.</p>
+          {msg && <p className={`note small${msg.error ? " note-error" : ""}`} role={msg.error ? "alert" : "status"}>{msg.text}</p>}
         </div>
-      )}
-      <form className="row" onSubmit={(e) => { e.preventDefault(); run(async () => {
-        await api.post("/api/v2/people/me/name", { display_name: myName }); onRenamed(); setMsg("Name saved."); }); }}>
-        <input aria-label="Your name" value={myName} maxLength={60} onChange={(e) => setMyName(e.target.value)} />
-        <button disabled={!myName.trim()}>Save my name</button>
-      </form>
-      {msg && <p className="note">{msg}</p>}
+
+        <div className="card">
+          <h2>Invite someone</h2>
+          <form className="people-invite" onSubmit={(e) => { e.preventDefault(); if (name.trim()) invite(); }}>
+            <div className="people-invite-row">
+              <label className="people-field grow"><span className="field-label">Name</span>
+                <input placeholder="Name, e.g. Dana Lim" value={name} maxLength={60} onChange={(e) => setName(e.target.value)} /></label>
+              <div className="people-field"><p className="field-label">Role</p>
+                <RoleSwitch role={inv.role} onChange={(role) => setInv({ ...inv, role })} /></div>
+            </div>
+            <div className="people-field">
+              <p className="field-label">{member ? "Ventures this member sees" : "Ventures"}</p>
+              {member ? <VenturePicks all={all} picked={inv.venture_ids} label="Ventures this member sees"
+                onChange={(venture_ids) => setInv({ ...inv, venture_ids })} />
+                : <p className="small muted">An owner sees all ventures; they pick their own My ventures filter later.</p>}
+            </div>
+            {member && <div className="people-toggle-row">
+              <div className="grow"><b>Outside-hosted account</b>
+                <p className="small muted">Turn on when an outside service signs in with it (like an outside bot).</p></div>
+              <button type="button" role="switch" aria-checked={inv.outside_hosted} aria-label="Outside-hosted account"
+                className={`toggle${inv.outside_hosted ? " on" : ""}`} onClick={() => setInv({ ...inv, outside_hosted: !inv.outside_hosted })}><span className="knob" /></button>
+            </div>}
+            {member && inv.outside_hosted && <OutsideBox />}
+            <div className="row people-save">
+              <button className="primary" disabled={busy || !name.trim()}>Create invite link</button>
+              <span className="small muted">Asks for your passkey if your last check was over 10 minutes ago.</span>
+            </div>
+          </form>
+          {created && (
+            <div className="note">
+              <p><b>Invite for {created.name}.</b> Send this link to them. They open it on their own phone or computer
+                (on the tailnet) and create a passkey. It works once and expires {localLabel(created.expires_at)}.
+                It is shown only now.</p>
+              <p><code className="wrap">{created.link}</code></p>
+              <div className="row">
+                <button onClick={() => copy(created.link)}>Copy link</button>
+                <button className="link" onClick={() => setCreated(null)}>Done</button>
+              </div>
+            </div>
+          )}
+        </div>
+      </div>
+      <div className="people-col">
+        {open && <PersonPanel key={open.id} p={open} all={all} onClose={() => setEditing(null)} onToggleDisabled={toggle}
+          onSaved={(text) => { setEditing(null); setMsg({ text }); load().catch(() => {}); }} />}
+        <div className="card people-rules">
+          <h2>What a member sees</h2>
+          <p className="people-rule"><b className="ind-text-ok">Sees</b><span className="small muted">Overview counts, the board, Week
+            (scorecard, the planner's assessment, the approved plan), Sessions read only, Leads and Ideas, trusted documents tagged
+            to their ventures, their own notes.</span></p>
+          <p className="people-rule"><b className="ind-text-bad">Never</b><span className="small muted">No card taps (approve, send,
+            connect, confirm done), no {orchName()} or Chat, no Mail, no Decisions, no People, Connections or Automations. Push says
+            only "&lt;Agent&gt; has an update".</span></p>
+        </div>
+        <p className="r3-note"><Icon name="alertNote" size={16} />Role, ventures, outside-hosted, disabling and the memory vault
+          ask for your passkey if your last check was over 10 minutes ago. The last owner can never be made a member.</p>
+      </div>
     </div>
   );
 }
@@ -330,26 +550,41 @@ function PrivateDetails() {
   );
 }
 
-export type SettingsSection = "account" | "devices" | "private" | "connections" | "chat" | "notifications" | "email" | "automations"
-  | "memory";
+export type SettingsSection = "account" | "people" | "devices" | "private" | "connections" | "chat" | "notifications" | "email" | "automations"
+  | "ventures" | "memory" | "orch-feedback";
 const SECTIONS: { id: SettingsSection; label: string; lead: string }[] = [
-  { id: "account", label: "Account", lead: "Appearance on this device, your name, the people with access, and signing out." },
+  { id: "account", label: "Account", lead: "Appearance on this device, your name, and signing out." },
+  { id: "people", label: "People", lead: "People: who signs in, as owner or member, and which ventures each member sees." },
   { id: "devices", label: "Devices", lead: "Devices that can sign in with a passkey. Revoking one ends its sessions at once." },
   { id: "private", label: "Private details", get lead() { return `Details ${orchName()} never sends to anyone.`; } },
-  { id: "connections", label: "Connections", lead: "Apps that can reach Pond from outside, and requests waiting for your OK." },
+  { id: "connections", label: "Connections", lead: "Connections: apps that reach Pond from outside, and outside services Pond reads from." },
   { id: "chat", label: "Chat", lead: "Claude and ChatGPT for the Chat tab. Both use your own sign-ins and can only read." },
   { id: "notifications", label: "Notifications", lead: "Pushes to this phone for things waiting for you. Never mail text, contact names or amounts." },
   { id: "email", label: "Email", get lead() { return `Mail accounts ${orchName()} can read and draft from. Nothing is sent without your tap. Each person adds their own.`; } },
   { id: "automations", label: "Automations", get lead() { return `Runs ${orchName()} does on its own, local time. Anything that leaves the company still waits for your tap.`; } },
+  { id: "ventures", label: "Ventures", lead: "Ventures: the businesses the weekly plan and the Friday scorecard are grouped by. One list for the whole business; every owner sees and edits it." },
   { id: "memory", label: "Memory", get lead() { return `What ${orchName()} and Chat can look up for you, built by the app from its own records. No model writes here.`; } },
+  { id: "orch-feedback", get label() { return `${orchName()} feedback`; }, get lead() { return `${orchName()} feedback: the answers you rated, newest first, for your own review. ${orchName()} never reads them.`; } },
 ];
 
 export default function Settings({ onSignedOut, onRenamed, section, setSection, openDocuments, openChat, openDecisions, decisions = 0,
-  openMail, integrations = [], openCard }: {
+  openMail, integrations = [], openCard, openWeek, weekWaiting = false, openLeads, staleLeads = 0, openIdeas, isOwner = true,
+  outsideHosted = false, displayName }: {
   onSignedOut: () => void; onRenamed: () => void;
-  section: SettingsSection; setSection: (s: SettingsSection) => void; openDocuments: () => void; openChat: () => void;
+  section: SettingsSection; setSection: (s: SettingsSection) => void;
+  /** Release 3.4: each is left out for a person who does not get that screen (a member has no Chat, Mail or Decisions;
+   * an outside-hosted member no Documents, Leads or Ideas). */
+  openDocuments?: () => void; openChat?: () => void;
+  /** Release 3.4: a member gets Account, Devices and Notifications only. */
+  isOwner?: boolean; outsideHosted?: boolean; displayName?: string | null;
   openDecisions?: () => void; decisions?: number;
   openMail?: () => void; integrations?: Integration[]; openCard?: (id: string) => void;
+  /** Release 3.3: the Review screen; on a phone it is the first row here. */
+  openWeek?: () => void; weekWaiting?: boolean;
+  /** Release 3.4: Leads, the row under Week on a phone, with the "n no contact 5+" pill. */
+  openLeads?: () => void; staleLeads?: number;
+  /** Release 3.4: Ideas, the row under Leads on a phone (a Documents sub-tab on the desktop). */
+  openIdeas?: () => void;
 }) {
   const [devices, setDevices] = useState<Device[]>([]);
   const [label, setLabel] = useState("");
@@ -383,14 +618,38 @@ export default function Settings({ onSignedOut, onRenamed, section, setSection, 
     // This browser's pushes stop with the sign-out (a shared browser never shows the next person this one's counts).
     // Best effort, while still signed in; it never holds up the sign-out.
     try { if (await currentSubscription()) await turnOff(); } catch { /* offline or already gone */ }
-    await api.post("/api/v2/auth/logout");
+    await logout();  // an already-dead session (401) still signs out here
     onSignedOut();
   }
 
   const lead = SECTIONS.find((x) => x.id === section)?.lead;
   return (
     <section>
-      {/* Phone: the tab bar is full, so Decisions, Mail, Documents and Chat live here under More. */}
+      {/* Phone: the tab bar is full, so Week, Leads, Ideas, Decisions, Mail, Documents and Chat live here under More. */}
+      {openWeek && (
+        <button className={`more-entry narrow-only-flex${weekWaiting ? " more-entry-on" : ""}`} onClick={openWeek}>
+          <span className="doc-empty-badge small-badge"><Icon name="calendar" size={22} /></span>
+          <span className="grow"><b>Week</b><span className="meta block">{isOwner ? "Friday scorecard, what the planner reports and next week's plan"
+            : "Your ventures' scorecard, what the planner reports and the approved plan. Read only"}</span></span>
+          {weekWaiting && <span className="pill pill-warn vault-pill more-waiting"><i aria-hidden />Card waiting</span>}
+          <Icon name="chevRight" size={16} />
+        </button>
+      )}
+      {openLeads && (
+        <button className="more-entry narrow-only-flex" onClick={openLeads}>
+          <span className="doc-empty-badge small-badge"><Icon name="leads" size={22} /></span>
+          <span className="grow"><b>Leads</b><span className="meta block">{isOwner ? "Who each venture is talking to" : "Your ventures' leads · read only"}</span></span>
+          {staleLeads > 0 && <span className="pill pill-warn vault-pill more-waiting"><i aria-hidden />{staleLeads} no contact 5+</span>}
+          <Icon name="chevRight" size={16} />
+        </button>
+      )}
+      {openIdeas && (
+        <button className="more-entry narrow-only-flex" onClick={openIdeas}>
+          <span className="doc-empty-badge small-badge"><Icon name="idea" size={22} /></span>
+          <span className="grow"><b>Ideas</b><span className="meta block">{isOwner ? "Money ideas and web-app ideas" : "Your ventures' ideas · read only"}</span></span>
+          <Icon name="chevRight" size={16} />
+        </button>
+      )}
       {openDecisions && (
         <button className="more-entry narrow-only-flex" onClick={openDecisions}>
           <span className="doc-empty-badge small-badge"><Icon name="decisionsGold" size={24} /></span>
@@ -406,23 +665,25 @@ export default function Settings({ onSignedOut, onRenamed, section, setSection, 
           <Icon name="chevRight" size={16} />
         </button>
       )}
-      <button className="more-entry narrow-only-flex" onClick={openDocuments}>
+      {openDocuments && <button className="more-entry narrow-only-flex" onClick={openDocuments}>
         <span className="doc-empty-badge small-badge"><Icon name="doc" size={24} /></span>
-        <span className="grow"><b>Documents</b><span className="meta block">Notes and drafts from you, {orchName()}, Claude and ChatGPT</span></span>
+        <span className="grow"><b>Documents</b><span className="meta block">{isOwner ? `Notes and drafts from you, ${orchName()}, Claude and ChatGPT`
+          : "Shared with your ventures, and your own notes"}</span></span>
         <Icon name="chevRight" size={16} />
-      </button>
-      <button className="more-entry narrow-only-flex" onClick={openChat}>
+      </button>}
+      {openChat && <button className="more-entry narrow-only-flex" onClick={openChat}>
         <span className="doc-empty-badge small-badge"><Icon name="chat" size={24} /></span>
         <span className="grow"><b>Chat</b><span className="meta block">Talk with Claude and ChatGPT on your own sign-ins</span></span>
         <Icon name="chevRight" size={16} />
-      </button>
+      </button>}
+      {!isOwner && <p className="small muted narrow-only-block more-note">Members have no {orchName()}, Tasks, Decisions, Mail or Chat.</p>}
       <header className="settings-head">
         <div className="grow">
           <h1>Settings</h1>
           <p className="muted small">{lead}</p>
         </div>
         <div className="panel-switches settings-sections" role="group" aria-label="Settings sections">
-          {SECTIONS.map((x) => (
+          {SECTIONS.filter((x) => sectionAllowed(x.id, { role: isOwner ? "owner" : "member" })).map((x) => (
             <button key={x.id} aria-pressed={section === x.id} className={section === x.id ? "active" : ""}
               onClick={() => setSection(x.id)}>{x.label}</button>
           ))}
@@ -434,10 +695,14 @@ export default function Settings({ onSignedOut, onRenamed, section, setSection, 
       {section === "notifications" && <NotificationSettings />}
       {section === "email" && <MailSettings />}
       {section === "automations" && <AutomationSettings integrations={integrations} openCard={(id) => openCard?.(id)} />}
-      {section === "memory" && <MemorySettings openPeople={() => setSection("account")} />}
+      {section === "ventures" && <VentureSettings integrations={integrations} />}
+      {section === "memory" && <MemorySettings openPeople={() => setSection("people")} />}
+      {section === "orch-feedback" && isOwner && <OrchFeedbackSettings />}
+      {section === "people" && isOwner && <People />}
       {section === "account" && <>
         <AppearanceCard />
-        <People onRenamed={onRenamed} />
+        <YourName key={displayName ?? ""} name={displayName ?? ""} onRenamed={onRenamed} />
+        {!isOwner && <MyVenturesCard outsideHosted={outsideHosted} />}
         <button className="danger" onClick={signOut}>Sign out</button>
       </>}
       {section === "devices" && <>

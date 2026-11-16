@@ -5,3 +5,20 @@
 ^user@claude\.ai$
 # A well-known public resolver, used only as an address the graph sandbox must NOT reach (egress probe and tests):
 ^1\.1\.1\.1$
+# Fictional CGNAT (tailnet-range) addresses used only as test inputs for the base-URL and address rules, and the
+# 100.64.0.0/10 range constant itself:
+^100\.101\.102\.103$
+^100\.64\.0\.0$
+^100\.64\.0\.1$
+^100\.64\.0\.9$
+^100\.64\.1\.1$
+^100\.128\.0\.1$
+# Free-mail addresses used as test inputs for the lead-candidate rule (free mail is never a company lead), and a
+# userinfo URL the connector catalog must refuse:
+^[a-z]+@(gmail\.com|yahoo\.com\.ph|yahoo\.co\.jp|outlook\.ph|hotmail\.co\.uk)$
+^user@api\.apollo\.io$
+# Public addresses used only as test inputs for the outbound address checks (example.com's documented address, a
+# public resolver, a reserved address) - never contacted:
+^93\.184\.216\.3[45]$
+^8\.8\.8\.8$
+^240\.0\.0\.1$

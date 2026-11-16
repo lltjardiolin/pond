@@ -641,7 +641,7 @@ async def test_pending_list_is_capped_newest_first(app, oauth, client, signed_in
 
 
 @pytest.mark.parametrize("change", ["update users set disabled_at = now() where id = %s",
-                                    "update users set role = 'read_only' where id = %s"])
+                                    "update users set role = 'member' where id = %s"])
 async def test_disabled_or_demoted_user_tokens_stop(app, oauth, client, signed_in, change):
     oc, tok, _ = await _connect(app, oauth, client)
     await _exec(app, change, signed_in["user_id"])
@@ -791,7 +791,7 @@ async def test_foreign_user_cannot_reapprove_see_or_revoke(app, oauth, client, s
 
 async def test_read_only_user_cannot_approve(app, oauth):
     _, _, wait, req = await _start(app, oauth)
-    _, token = await _session(app, role="read_only")
+    _, token = await _session(app, role="member")
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://localhost:9140",
                                  headers={"origin": "http://localhost:9140"}) as ro:
         ro.cookies.set("uacc_session", token)
@@ -844,7 +844,7 @@ async def test_concurrent_grace_uses_only_one_succeeds(app, oauth, client, signe
 
 
 @pytest.mark.parametrize("change", ["update users set disabled_at = now() where id = %s",
-                                    "update users set role = 'read_only' where id = %s"])
+                                    "update users set role = 'member' where id = %s"])
 async def test_code_exchange_refuses_disabled_or_demoted_owner(app, oauth, client, signed_in, change):
     from mcp.server.auth.provider import TokenError
     oc, _, wait, req = await _start(app, oauth)

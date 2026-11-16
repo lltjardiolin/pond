@@ -903,7 +903,7 @@ def same_message(a: dict, b: dict) -> bool:
 
 async def from_me_rule(conn, account: dict):
     """-> fn(message row) -> bool. The Sent folder is the signal that the owner wrote (plan: "Sent folder read to know
-    whether the owner replied"). An INBOX message with From = the account counts as his only when the same Message-ID is
+    whether the owner replied"). An INBOX message with From = the account counts as their only when the same Message-ID is
     in Sent as the same message (`same_message`: a self-Cc'd copy); a forged From: owner@..., or a replayed
     Message-ID of an older sent mail, is not. An account without any Sent folder falls
     back to From alone."""
@@ -1145,13 +1145,14 @@ async def purge(pool, now: datetime) -> int:
 
 
 async def sync_all(pool, now: datetime, *, settings) -> int | None:
-    """The 10-minute job: every account, one after another, then the 30-day purge. None when email is off."""
+    """The 10-minute job: every owner's account (Release 3.4: a member, a demoted owner included, has no mail), one
+    after another, then the 30-day purge. None when email is off."""
     if not settings.email_enabled:
         return None
     async with pool.connection() as conn:
         ids = [r["id"] for r in await (await conn.execute(
             """select a.id from mail_accounts a join users u on u.id = a.user_id
-               where u.disabled_at is null order by a.created_at""")).fetchall()]
+               where u.disabled_at is null and u.role = 'owner' order by a.created_at""")).fetchall()]
     for account_id in ids:
         try:
             await sync_account(pool, account_id, now)
@@ -1509,7 +1510,7 @@ def _fp(text: str) -> tuple[list[int], list[int]]:
 
 def fingerprint(body: str, folder: str) -> list[tuple[int, list[int], list[int]]]:
     """[(part, hashes, word_lens)]: a received message has two parts (0 what its sender wrote, 1 the quoted text and
-    the tail); the owner's Sent mail one (what he wrote), which is what may be subtracted as his own."""
+    the tail); the owner's Sent mail one (what they wrote), which is what may be subtracted as their own."""
     own, rest = split_own(body)
     if folder == "sent":
         return [(0, *_fp(own))]
@@ -1552,7 +1553,7 @@ def forwards_received(text: str, received: list[str], own: list[str] = ()) -> bo
     """Hard rule 1 (never forward an email): `text` (subject and body) carries a large part of one received
     message. Deterministic shingle check on normalised words (_norm_words_text): each received message is checked as
     two parts (split_own: what its sender wrote, and its quoted text and tail), and shingles that also occur in
-    the owner's own sent text (`own`: his signature, disclaimer, earlier mails) do not count. A part with at least 160
+    the owner's own sent text (`own`: their signature, disclaimer, earlier mails) do not count. A part with at least 160
     characters of such text is forwarded when >= 50 % of its 8-word shingles appear in `text`, or when consecutive
     shared shingles span >= 200 characters. A one-word or invisible edit, a dropped sentence or re-quoting does not
     escape it; quoting a line or two, a short question, or a paraphrase passes. (The stored-mail check,

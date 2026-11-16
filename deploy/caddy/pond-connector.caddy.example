@@ -25,6 +25,18 @@ pond.example.com {
         }
         reverse_proxy 127.0.0.1:9140
     }
+    # Only with a webhook agent that has "reply_public": true (README, Webhook agents): its replies. The backend serves
+    # this path on the public host only then (POST only, cookies dropped).
+    @agentreply {
+        path /hooks/agent-reply/*
+        method POST
+    }
+    handle @agentreply {
+        request_body {
+            max_size 64KiB
+        }
+        reverse_proxy 127.0.0.1:9140
+    }
     handle {
         respond 404
     }

@@ -87,6 +87,19 @@ import saveDoc from "./assets/glyphs/save-doc.svg";
 import upload from "./assets/glyphs/upload.svg";
 // 10 Release 3.2a Vault (Settings → Memory)
 import vaultLink from "./assets/glyphs/vault-link.svg";
+// 11 Release 3.3 Week (Weekly plan card, morning plan's weekly priorities)
+import calendar from "./assets/glyphs/calendar.svg";
+import flag from "./assets/glyphs/flag.svg";
+// 11 Release 3.3 Settings → Ventures (tokens, archive)
+import box from "./assets/glyphs/box.svg";
+import plusSm from "./assets/glyphs/plus-sm.svg";
+import x from "./assets/glyphs/x.svg";
+import link from "./assets/glyphs/link.svg";
+import leads from "./assets/glyphs/leads.svg";
+import idea from "./assets/glyphs/idea.svg";
+// 12 Release 3.4 Settings → Connections → Outside services (Icon / key 109:12387, Icon / lock 109:12396)
+import key from "./assets/glyphs/key.svg";
+import lockKey from "./assets/glyphs/lock-key.svg";
 
 const ICONS = {
   alert, archive, archiveSm, ban, checkOk, chev, chief, chiefTag, chipAlert, chipBubble, chipCheck, chipUser, ext, eyeOff,
@@ -97,6 +110,8 @@ const ICONS = {
   alertNote, alertWarn, bellPush, checkGold, clockSm, lockField, moonLg, paperclip, star, sunLg,
   download, quote, saveDoc, upload,
   vaultLink, vaultDoc: doc, vaultAlertBad: alertNote, vaultAlertWarn: alertNote,
+  calendar, flag, box, plusSm, x, xBad: x, link, extMuted: ext, backMuted: back, chevMuted: chevRight,
+  leads, idea, key, lockKey,
 };
 
 export type IconName = keyof typeof ICONS;
@@ -111,7 +126,8 @@ const TONE: Partial<Record<IconName, Tone>> = {
   circleDone: "ok", clockGold: "accent", decisionsGold: "accent", micDark: "on-accent", moon: "accent",
   sun: "accent", alertWarn: "warn", bellPush: "accent", checkGold: "accent", moonLg: "accent", sunLg: "accent",
   download: "text", quote: "accent", saveDoc: "text", upload: "accent", lock: "accent", doc: "accent",
-  playbook: "accent", star: "accent", vaultAlertBad: "bad", vaultAlertWarn: "warn"
+  playbook: "accent", star: "accent", vaultAlertBad: "bad", vaultAlertWarn: "warn",
+  calendar: "accent", flag: "accent", link: "accent", leads: "accent", idea: "accent", key: "accent", plusSm: "accent", xBad: "bad", backMuted: "text", chevMuted: "text",
 };
 const TOKEN: Record<Tone, string> = {
   muted: "var(--muted)", accent: "var(--accent-ink)", warn: "var(--warn)", text: "var(--text)", bad: "var(--bad)",

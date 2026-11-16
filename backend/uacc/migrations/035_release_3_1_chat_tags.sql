@@ -24,8 +24,8 @@ create unique index chat_messages_loki_turn on chat_messages (loki_turn_id) wher
 drop index if exists chat_messages_replies;
 create index chat_messages_replies on chat_messages (created_at) where role in ('claude', 'chatgpt');
 
--- Quote (the composer's context): what the owner quoted since his last message, [{"kind": "message"|"attachment", "id"}];
--- his next message is tainted by it and clears it.
+-- Quote (the composer's context): what the owner quoted since their last message, [{"kind": "message"|"attachment", "id"}];
+-- their next message is tainted by it and clears it.
 alter table chat_conversations add column pending_quotes jsonb not null default '[]';
 
 -- An instruction or card that came from a Chat message: the worker posts its reply back into that conversation.

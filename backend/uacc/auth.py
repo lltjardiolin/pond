@@ -149,13 +149,19 @@ async def _store_device(conn, ch: dict, verified, *, principal: Principal | None
             # Single use: the invite is consumed in the same statement that checks it.
             invite = await (await conn.execute(
                 """update invites set used_at = now() where token_hash = %s and used_at is null and revoked_at is null
-                   and expires_at > now() returning id, display_name, role, created_by""",
+                   and expires_at > now() returning id, display_name, role, created_by, venture_ids, outside_hosted""",
                 (_sha(invite_token),))).fetchone()
             if not invite:
                 raise HTTPException(403, "this invite is not valid: it was used, cancelled or has expired")
             user_id = (await (await conn.execute(
-                "insert into users (display_name, role) values (%s, %s) returning id",
-                (invite["display_name"], invite["role"]))).fetchone())["id"]
+                "insert into users (display_name, role, outside_hosted) values (%s, %s, %s) returning id",
+                (invite["display_name"], invite["role"],
+                 invite["outside_hosted"] and invite["role"] == "member"))).fetchone())["id"]
+            # Release 3.4: the ventures the invite named, those still active now
+            await conn.execute(
+                """insert into user_ventures (user_id, venture_id)
+                   select %s, v.id from ventures v where v.id = any(%s::uuid[]) and v.archived_at is null""",
+                (user_id, list(invite["venture_ids"] or [])))
             await conn.execute("update invites set used_by = %s where id = %s", (user_id, invite["id"]))
         else:
             used = await (await conn.execute(

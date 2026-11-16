@@ -199,7 +199,7 @@ async def _subscribe(app, user_id, device_id, browser):
 
 
 async def _person(app):
-    uid = (await _exec(app, "insert into users (display_name) values ('Push person') returning id"))[0]["id"]
+    uid = (await _exec(app, "insert into users (display_name, role) values ('Push person', 'owner') returning id"))[0]["id"]
     dev = (await _exec(app, "insert into devices (user_id, label, credential_id, public_key) values (%s, 'Phone', %s, %s)"
                             " returning id", uid, pysecrets.token_bytes(16), b"pk"))[0]["id"]
     return uid, dev

@@ -1,6 +1,7 @@
 """A second person joins with an invite code and their own passkey; owners manage who can sign in."""
 import hashlib
 from datetime import UTC, datetime, timedelta
+from uuid import uuid4
 
 import httpx
 import pytest
@@ -55,7 +56,7 @@ async def test_invited_person_gets_their_own_account(app, client, signed_in, fre
 
     assert (await _sign_in(fresh, key)).status_code == 200
     me = (await fresh.get("/api/v2/auth/status")).json()
-    assert me["authenticated"] and me["display_name"] == "Owner" and me["role"] == "owner"
+    assert me["authenticated"] and me["display_name"] == "Owner" and me["role"] == "member"  # the default role
 
     async with app.state.pool.connection() as conn:
         owner = await (await conn.execute(
@@ -70,7 +71,7 @@ async def test_invited_person_gets_their_own_account(app, client, signed_in, fre
     assert owner["approve_after"] > datetime.now(UTC) + timedelta(hours=23)  # same 24 h approval wait as a new device
     assert note["title"] == "Owner joined" and audit
 
-    # The inviter does not see Owner's devices; Owner sees only his own.
+    # The inviter does not see Owner's devices; Owner sees only their own.
     mine = (await fresh.get("/api/v2/devices")).json()["data"]
     assert [d["label"] for d in mine] == ["Owner's iPhone"]
 
@@ -119,8 +120,8 @@ async def test_disable_ends_access_and_enable_restores_it(client, signed_in, fre
     assert "code" not in str(people["invites"]) and "token" not in str(people)
 
     assert (await client.post(f"/api/v2/people/{owner['id']}/disable", headers=H)).status_code == 200
-    assert (await fresh.get("/api/v2/devices")).status_code == 401  # his open session died at once
-    assert (await _sign_in(fresh, key)).status_code == 401           # and he cannot sign in again
+    assert (await fresh.get("/api/v2/devices")).status_code == 401  # their open session died at once
+    assert (await _sign_in(fresh, key)).status_code == 401           # and they cannot sign in again
 
     assert (await client.post(f"/api/v2/people/{owner['id']}/enable", headers=H)).status_code == 200
     assert (await _sign_in(fresh, key)).status_code == 200
@@ -136,3 +137,135 @@ async def test_rename_myself(client, signed_in):
     assert (await client.post("/api/v2/people/me/name", headers=H, json={"display_name": " the owner "})).status_code == 200
     assert (await client.get("/api/v2/auth/status")).json()["display_name"] == "the owner"
     assert (await client.get("/api/v2/auth/status")).json()["user_id"]
+
+
+async def _role_of(app, user_id) -> str:
+    async with app.state.pool.connection() as conn:
+        return (await (await conn.execute("select role from users where id = %s", (user_id,))).fetchone())["role"]
+
+
+async def test_invite_role(app, client, signed_in, fresh):
+    """Release 3.4: an invite carries the role the new person gets; without one it is `member`."""
+    async def join(role):
+        body = {"display_name": f"Join {role}"} | ({"role": role} if role else {})
+        r = await client.post("/api/v2/people/invites", headers=H, json=body)
+        assert r.status_code == 200, r.text
+        async with app.state.pool.connection() as conn:
+            stored = (await (await conn.execute("select role from invites where id = %s",
+                                                (r.json()["id"],))).fetchone())["role"]
+        joined = await _join(fresh, r.json()["code"], SoftKey("localhost", ORIGIN))
+        assert joined.status_code == 200, joined.text
+        async with app.state.pool.connection() as conn:
+            user = (await (await conn.execute("select u.id, u.role from users u join devices d on d.user_id = u.id "
+                                              "where d.id = %s", (joined.json()["device_id"],))).fetchone())
+        return stored, user["role"]
+
+    assert await join(None) == ("member", "member")
+    assert await join("member") == ("member", "member")
+    assert await join("owner") == ("owner", "owner")
+    bad = await client.post("/api/v2/people/invites", headers=H, json={"display_name": "X", "role": "read_only"})
+    assert bad.status_code == 422
+    listed = (await client.get("/api/v2/people")).json()
+    assert all(i.get("role") in ("owner", "member") for i in listed["invites"])
+
+
+async def test_role_change_rules(app, client, signed_in):
+    """PATCH /people/{id} {role}: an owner, in the verified window, changes another person's role (audited with the
+    old and new role); never their own, and never the last enabled owner's."""
+    async with app.state.pool.connection() as conn:
+        other = (await (await conn.execute(
+            "insert into users (display_name, role) values ('Other Owner', 'owner') returning id")).fetchone())["id"]
+    me = signed_in["user_id"]
+
+    r = await client.patch(f"/api/v2/people/{me}", headers=H, json={"role": "member"})
+    assert r.status_code == 409 and r.json()["detail"] == "you cannot change your own role"
+    assert await _role_of(app, me) == "owner"
+
+    assert (await client.patch(f"/api/v2/people/{other}", headers=H, json={"role": "admin"})).status_code == 422
+    assert (await client.patch(f"/api/v2/people/{uuid4()}", headers=H, json={"role": "member"})).status_code == 404
+
+    r = await client.patch(f"/api/v2/people/{other}", headers=H, json={"role": "member"})
+    assert r.status_code == 200, r.text
+    assert r.json() == {"ok": True, "role": "member"}
+    assert await _role_of(app, other) == "member"
+    async with app.state.pool.connection() as conn:
+        row = await (await conn.execute(
+            "select actor_user_id, target, outcome, detail from audit_log where action = 'person.role' "
+            "and target = %s order by id desc limit 1", (str(other),))).fetchone()
+    assert row["actor_user_id"] == me and row["outcome"] == "ok"
+    assert row["detail"] == {"old_role": "owner", "new_role": "member"}
+    # the same role again changes nothing and is not audited again
+    assert (await client.patch(f"/api/v2/people/{other}", headers=H, json={"role": "member"})).status_code == 200
+    async with app.state.pool.connection() as conn:
+        n = (await (await conn.execute("select count(*) as n from audit_log where action = 'person.role' "
+                                       "and target = %s", (str(other),))).fetchone())["n"]
+    assert n == 1
+    assert (await client.patch(f"/api/v2/people/{other}", headers=H, json={"role": "owner"})).status_code == 200
+    assert await _role_of(app, other) == "owner"
+
+    # outside the verified window: step up first
+    async with app.state.pool.connection() as conn:
+        await conn.execute("update web_sessions set verified_until = null where token_hash = %s",
+                           (hashlib.sha256(signed_in["token"].encode()).digest(),))
+    r = await client.patch(f"/api/v2/people/{other}", headers=H, json={"role": "member"})
+    assert r.status_code == 401 and r.json()["detail"]["step_up_required"] is True
+    assert await _role_of(app, other) == "owner"
+
+
+async def test_last_enabled_owner_keeps_owner(app, signed_in):
+    """The guard behind the route: with every other owner disabled (as when the caller is disabled while the request
+    is in flight), the only enabled owner cannot be made a member."""
+    from types import SimpleNamespace
+
+    from fastapi import HTTPException
+
+    from uacc.api import people_routes
+    from uacc.auth import Principal
+
+    async with app.state.pool.connection() as conn:
+        target = (await (await conn.execute(
+            "insert into users (display_name, role) values ('Last Owner', 'owner') returning id")).fetchone())["id"]
+        others = [r["id"] for r in await (await conn.execute(
+            "update users set disabled_at = now() where role = 'owner' and disabled_at is null and id <> %s "
+            "returning id", (target,))).fetchall()]
+    try:
+        caller = Principal(signed_in["user_id"], signed_in["device_id"], "owner", True)
+        with pytest.raises(HTTPException) as exc:
+            await people_routes.change_person(target, people_routes.PersonIn(role="member"),
+                                              SimpleNamespace(app=app), caller)
+        assert exc.value.status_code == 409 and "last" in exc.value.detail
+        assert await _role_of(app, target) == "owner"
+    finally:
+        async with app.state.pool.connection() as conn:
+            await conn.execute("update users set disabled_at = null where id = any(%s)", (others,))
+
+
+async def test_demoted_owner_does_not_read_owner_notices(app, client, signed_in):
+    """Final review M-4: made a member, a former owner's agent-reply, card and failure notices are marked read and no
+    longer listed or counted; their member kinds (board_change, security) still are. An owner still sees all."""
+    from .test_scope import _as, _person
+    other = await _person(app, "owner", "Old Owner")
+    uid = other["user_id"]
+    async with app.state.pool.connection() as conn:
+        for kind, title in [("completion_reported", "Wren replied: the Stark pricing plan"),
+                            ("failure", "Send failed: offer to Metro"), ("board_change", "Wren has an update"),
+                            ("security", "New passkey added")]:
+            await conn.execute("insert into notifications (user_id, kind, title, body, link, dedupe_key) values "
+                               "(%s, %s, %s, '', '{}', %s)", (uid, kind, title, f"t-{uuid4()}"))
+    _as(client, other)
+    r = (await client.get("/api/v2/notifications")).json()
+    assert r["unread"] == 4 and len(r["data"]) == 4  # as an owner: everything
+    _as(client, signed_in)
+    assert (await client.patch(f"/api/v2/people/{uid}", headers=H, json={"role": "member"})).status_code == 200
+    async with app.state.pool.connection() as conn:
+        n = (await (await conn.execute("select count(*) as n from notifications where user_id = %s "
+                                       "and read_at is null", (uid,))).fetchone())["n"]
+        await conn.execute("insert into notifications (user_id, kind, title, body, link, dedupe_key) values "
+                           "(%s, 'board_change', 'Wren has an update', '', '{}', %s)", (uid, f"t-{uuid4()}"))
+    assert n == 0
+    _as(client, other)
+    r = (await client.get("/api/v2/notifications")).json()
+    assert sorted(x["kind"] for x in r["data"]) == ["board_change", "board_change", "security"]
+    assert "Stark" not in str(r) and "Metro" not in str(r)
+    assert r["unread"] == 1  # only the new member notice
+    _as(client, signed_in)

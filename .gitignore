@@ -27,6 +27,7 @@ frontend/.env.local
 # Agents, gateways and instance settings (see config/integrations.example.json).
 config/*
 !config/integrations.example.json
+!config/connectors.json
 !config/README.md
 # Secrets: keys, tokens, vault and database passwords, SSH keys, certificates.
 .secrets/
@@ -65,6 +66,8 @@ Caddyfile*
 mcp*.json
 .mcp.json
 connector*.json
+# ...but not the outside-service catalog (no secrets):
+!config/connectors.json
 
 # --- private notes and tooling ---
 .superpowers/

@@ -13,7 +13,7 @@ from uuid import UUID
 from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel, Field, StrictInt, ValidationError
 
-from .. import audit, mail, mail_presets
+from .. import audit, leads, mail, mail_presets
 from ..auth import Principal
 from .deps import owner
 
@@ -225,6 +225,8 @@ async def thread(key: str, request: Request, principal: Principal = Depends(owne
         raise HTTPException(404, "thread not found")
     async with request.app.state.pool.connection() as conn:
         t = await mail.thread_view(conn, principal.user_id, key)
+        if t is not None:  # Release 3.4: "Save as lead?" (spec 18.1), null when the thread offers none
+            t["lead_candidate"] = await leads.mail_candidate(conn, principal.user_id, UUID(t["account_id"]), key)
     if t is None:
         raise HTTPException(404, "thread not found")
     return t

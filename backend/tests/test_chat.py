@@ -110,7 +110,9 @@ async def _conv(client, **body) -> str:
 async def _idle(app, conv_id):
     task = app.state.chat.chains.get(uuid.UUID(conv_id))
     if task is not None:
-        await asyncio.wait({task}, timeout=5)
+        # Final review (flaky test_attachments::test_open_text_after_remove_file_on_a_sent_file): the stub engine turn
+        # plus the attachment text work can take over 5 s late in a full suite on a busy Postgres; 30 s is a hang bound.
+        await asyncio.wait({task}, timeout=30)
     assert not app.state.chat.busy(uuid.UUID(conv_id))
 
 
@@ -451,7 +453,7 @@ async def test_foreign_user_gets_404(app, client, claude_in, script):
     msg_id = (await _messages(client, cid))["messages"][1]["id"]
     token = pysecrets.token_urlsafe(32)
     async with app.state.pool.connection() as conn:
-        user = (await (await conn.execute("insert into users (display_name) values ('Other') returning id")).fetchone())["id"]
+        user = (await (await conn.execute("insert into users (display_name, role) values ('Other', 'owner') returning id")).fetchone())["id"]
         device = (await (await conn.execute(
             "insert into devices (user_id, label, credential_id, public_key) values (%s, 'T', %s, %s) returning id",
             (user, pysecrets.token_bytes(16), b"pk"))).fetchone())["id"]
@@ -470,7 +472,7 @@ async def test_foreign_user_gets_404(app, client, claude_in, script):
 
 async def test_read_only_role_is_refused(app, client, signed_in):
     async with app.state.pool.connection() as conn:
-        await conn.execute("update users set role = 'read_only' where id = %s", (signed_in["user_id"],))
+        await conn.execute("update users set role = 'member' where id = %s", (signed_in["user_id"],))
     assert (await client.get(f"{API}/conversations")).status_code == 403
     assert (await client.get(f"{API}/engines")).status_code == 403
 

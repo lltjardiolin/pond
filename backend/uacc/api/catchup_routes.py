@@ -8,15 +8,15 @@ from pydantic import BaseModel
 from .. import agent_tools, catchup, reminders
 from ..timeutil import LOCAL_TZ
 from ..auth import Principal
-from .deps import current_principal
+from .deps import owner
 from .proposal_routes import _out as card_out
-from .proposal_routes import expire_lazily
+from .proposal_routes import expire_lazily, with_venture_options
 
 router = APIRouter(prefix="/api/v2")
 
 
 @router.get("/catchup")
-async def get_catchup(request: Request, principal: Principal = Depends(current_principal)):
+async def get_catchup(request: Request, principal: Principal = Depends(owner)):
     now = reminders.now()
     async with request.app.state.pool.connection() as conn:
         await expire_lazily(conn, principal.user_id)
@@ -29,7 +29,7 @@ class SeenIn(BaseModel):
 
 @router.post("/catchup/seen")
 async def catchup_seen(request: Request, body: SeenIn | None = None,
-                       principal: Principal = Depends(current_principal)):
+                       principal: Principal = Depends(owner)):
     now = reminders.now()
     at = body.at if body and body.at else now
     if at.tzinfo is None:
@@ -50,7 +50,7 @@ def _decision(p: dict, now: datetime) -> dict:
 
 
 @router.get("/decisions/count")
-async def decisions_count(request: Request, principal: Principal = Depends(current_principal)):
+async def decisions_count(request: Request, principal: Principal = Depends(owner)):
     """Just the badge: how many open, unsnoozed cards wait for this person."""
     now = reminders.now()
     async with request.app.state.pool.connection() as conn:
@@ -59,7 +59,7 @@ async def decisions_count(request: Request, principal: Principal = Depends(curre
 
 
 @router.get("/decisions")
-async def decisions(request: Request, principal: Principal = Depends(current_principal)):
+async def decisions(request: Request, principal: Principal = Depends(owner)):
     """data: open cards of every kind that are not snoozed, oldest first (with the nonce, so the UI can approve);
     ask_again: cards snoozed past their expiry that came back ("Expired: ask again", never approvable);
     snoozed: open cards still inside their snooze (hidden from data until then), soonest back first."""
@@ -69,6 +69,8 @@ async def decisions(request: Request, principal: Principal = Depends(current_pri
         rows = await catchup.decision_rows(conn, principal.user_id, now)
         again = await catchup.ask_again_rows(conn, principal.user_id, now)
         snoozed = await catchup.snoozed_rows(conn, principal.user_id, now)
+        rows = await with_venture_options(conn, rows)
+        snoozed = await with_venture_options(conn, snoozed)
         count = await catchup.decision_count(conn, principal.user_id, now)
         # Release 3.1: a card whose agent cannot be sent to right now says so, from the same send_state as the board.
         states = {}

@@ -168,3 +168,48 @@ async def test_forged_or_altered_dispatch_is_refused(app, client, signed_in, onl
         refused = await (await conn.execute("select count(*) as n from audit_log where action = 'dispatch.refused'")).fetchone()
         alerts = await (await conn.execute("select count(*) as n from notifications where kind = 'security'")).fetchone()
     assert refused["n"] >= 2 and alerts["n"] >= 2
+
+
+# --- Release 3.3 Task 3: a weekly_scorecard task keeps its whole reply ---------------------------------------------
+
+async def test_full_reply_kept(app, signed_in, online):
+    from datetime import date
+
+    from uacc import agent_tools, policy
+    async with app.state.pool.connection() as conn:
+        await conn.execute("update integrations set send_verified = true where id = 'hermes-test'")
+    rows = [{"venture": "ORBIT", "delivered": 1, "replied": 0, "confirmed": 0, "emails_sent": None, "needs_reply": 0,
+             "items": []}]
+    long_reply = ("ORBIT: a fine week. " * 500)[:9000]
+    tasks = {}
+    for kind, message in (("weekly_scorecard", policy.render_request(
+            "weekly_scorecard", {"week": date(2026, 11, 9), "rows": rows})), (None, policy.render_request("status"))):
+        async with app.state.pool.connection() as conn:
+            tasks[kind] = await agent_tools.send_internal_instruction(
+                conn, app.state.registry, user_id=signed_in["user_id"], device_id=signed_in["device_id"],
+                thread_id=None, integration_id="hermes-test", profile_key="wren", title="t", message=message,
+                request_kind=kind)
+        run = f"run_{kind}"
+        with respx.mock:
+            respx.post("http://hermes.test/p/wren/v1/runs").respond(202, json={"run_id": run, "status": "started"})
+            respx.get(f"http://hermes.test/p/wren/v1/runs/{run}").respond(
+                json={"run_id": run, "status": "completed", "output": long_reply})
+            await _drain(app)
+            await _job_ready_now(app)
+            await _drain(app)
+    async with app.state.pool.connection() as conn:
+        got = {k: await (await conn.execute(
+            "select request_kind, full_reply, result_excerpt, execution_state from tasks where id = %s",
+            (tid,))).fetchone() for k, tid in tasks.items()}
+    w, n = got["weekly_scorecard"], got[None]
+    assert w["execution_state"] == n["execution_state"] == "completed_reported"
+    assert w["request_kind"] == "weekly_scorecard" and w["full_reply"] == long_reply
+    assert len(w["result_excerpt"]) == 1500 == len(n["result_excerpt"])
+    # Release 3.7 Task 1: every task keeps its whole reply now, not only the scorecard
+    assert n["request_kind"] is None and n["full_reply"] == long_reply
+    # Task 6 fix round 1 (M3): the planner's reply is announced by the weekly review's one push, not by its own notice
+    async with app.state.pool.connection() as conn:
+        notices = {k: (await (await conn.execute(
+            """select count(*) as n from notifications n join tasks t on n.dedupe_key like 'cmd:' || t.message_command_id || ':%%'
+               where t.id = %s""", (tid,))).fetchone())["n"] for k, tid in tasks.items()}
+    assert notices == {"weekly_scorecard": 0, None: 1}

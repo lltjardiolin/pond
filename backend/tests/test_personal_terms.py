@@ -34,7 +34,7 @@ async def test_terms_round_trip_encrypted(app, client, signed_in):
     assert (await client.get(URL)).json() == r.json()
 
     raw = bytes(await _raw(app, signed_in["user_id"]))
-    assert b"Maple" not in raw and b"John" not in raw and b"0917" not in raw
+    assert b"Maple" not in raw and b"John" not in raw and b"0900 000" not in raw
     async with app.state.pool.connection() as conn:
         assert await agent_tools.load_personal_terms(conn, signed_in["user_id"]) == r.json()["terms"]
         audit = await (await conn.execute(
@@ -65,7 +65,7 @@ async def test_terms_need_step_up(app, client, signed_in):
 async def test_terms_are_own_list_only(app, client, signed_in):
     async with app.state.pool.connection() as conn:
         other = (await (await conn.execute(
-            "insert into users (display_name, personal_terms_ciphertext) values ('Owner', %s) returning id",
+            "insert into users (display_name, personal_terms_ciphertext, role) values ('Owner', %s, 'owner') returning id",
             (vault.encrypt('["Owner Secret Address"]'),))).fetchone())["id"]
     assert (await client.get(URL)).json() == {"terms": [], "masked": False}
     assert (await client.put(URL, headers=H, json={"terms": ["12 Maple St"]})).status_code == 200

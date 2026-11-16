@@ -2,8 +2,8 @@
 only by the app from Postgres, plus its index (vault_notes, tsvector) and link graph (vault_links) in Postgres.
 
 Postgres stays the source of truth; the folder and the index are a projection that `rebuild` recreates byte for byte.
-- Who: only a person with users.vault_enabled (and not disabled). For anyone else nothing is written, and the hourly
-  reconcile removes what is there.
+- Who: only an owner with users.vault_enabled (and not disabled; Release 3.4: never a member). For anyone else
+  nothing is written, and the hourly reconcile removes what is there.
 - What (code, not policy): the kinds in KINDS only. Active memory notes, live Documents, active playbooks, approved
   morning plans and posted evening reports (while their Daily conversation is not archived), tracker reply excerpts
   (agent reports), and link targets: the registry's main agents, the ventures (channels) and people named in the
@@ -35,7 +35,7 @@ import stat
 import tempfile
 import unicodedata
 import uuid
-from collections import defaultdict
+from collections import Counter, defaultdict
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, time, timedelta
 from pathlib import Path
@@ -627,6 +627,9 @@ def _id_filter(col: str, db_id, *, as_uuid: bool = True) -> tuple[str, dict]:
 
 
 _ITEM_BY = {"owner": f"confirmed by {instance.owner()}", "agent": "reported by the agent"}
+# Release 3.4 Task 6 fix round 3 (N2-b): a marked instruction or plan item in the evening report note, as in the
+# starting context (orchestrator.MARKED_PLACEHOLDER)
+MARKED = "an item from a mail- or Apollo-reading turn \u2014 open it to see"
 
 
 async def _day_summary(conn, ctx: _Ctx, day: date, posted: datetime) -> dict:
@@ -637,10 +640,12 @@ async def _day_summary(conn, ctx: _Ctx, day: date, posted: datetime) -> dict:
     since = at_local(day, time.min)
     until = at_local(day + timedelta(days=1), time.min)
     plans = await (await conn.execute(
-        """select integration_id, profile_key, items, updated_at from tasks where owner_user_id = %s and items is not null
+        """select integration_id, profile_key, items, updated_at, outside_sources from tasks
+           where owner_user_id = %s and items is not null
            and plan_date = %s and nudge_of is null order by created_at, id""", (ctx.user_id, day))).fetchall()
     tasks = await (await conn.execute(
-        """select integration_id, profile_key, title, coalesce(tracker_state, 'queued') as state, done_by, updated_at
+        """select integration_id, profile_key, title, coalesce(tracker_state, 'queued') as state, done_by, updated_at,
+                  outside_sources
            from tasks
            where owner_user_id = %s and origin = 'orchestrator' and items is null and nudge_of is null
              and created_at >= %s and created_at < %s order by created_at, id""",
@@ -657,7 +662,8 @@ async def _day_summary(conn, ctx: _Ctx, day: date, posted: datetime) -> dict:
         for i in t["items"] if isinstance(t["items"], list) else []:
             status = str(i.get("status") or "open")
             by = _ITEM_BY.get(i.get("by"))
-            lines.append(f"{i.get('n')}. {i.get('text') or ''} ({status.replace('_', ' ')}{', ' + by if by else ''})")
+            text = MARKED if t["outside_sources"] else (i.get("text") or "")  # Task 6 fix round 3, N2-b
+            lines.append(f"{i.get('n')}. {text} ({status.replace('_', ' ')}{', ' + by if by else ''})")
             key = {"done": "done", "blocked": "stuck"}.get(status, "open")
             counts[key] += 1
             counts["confirmed"] += status == "done" and i.get("by") == "owner"
@@ -667,7 +673,7 @@ async def _day_summary(conn, ctx: _Ctx, day: date, posted: datetime) -> dict:
         name = _agent_name(ctx, t["integration_id"], t["profile_key"])
         agents.add(name)
         who = f" (confirmed by {instance.owner()})" if t["done_by"] == "owner" else ""
-        lines.append(f"- {name}: {t['title']} ({t['state']}{who})")
+        lines.append(f"- {name}: {MARKED if t['outside_sources'] else t['title']} ({t['state']}{who})")
         key = {"done": "done", "stuck": "stuck", "failed": "stuck"}.get(t["state"], "open")
         counts[key] += 1
         counts["confirmed"] += t["state"] == "done" and t["done_by"] == "owner"
@@ -708,8 +714,9 @@ async def _load(conn, ctx: _Ctx, kind: str, db_id=None) -> list[dict]:
                 where p.user_id = %(u)s and p.kind = 'morning_plan' and p.status = 'approved'
                   and th.archived_at is null{f} order by p.created_at, p.id""", {**u, **p})).fetchall()
         tasks = await (await conn.execute(
-            """select proposal_id, integration_id, profile_key, items from tasks
-               where proposal_id = any(%s) and items is not null order by created_at, id""",
+            """select t.proposal_id, t.integration_id, t.profile_key, t.items, v.title as venture from tasks t
+               left join ventures v on v.id = t.venture_id
+               where t.proposal_id = any(%s) and t.items is not null order by t.created_at, t.id""",
             ([r["id"] for r in rows],))).fetchall() if rows else []
         out = []
         for r in rows:
@@ -717,12 +724,16 @@ async def _load(conn, ctx: _Ctx, kind: str, db_id=None) -> list[dict]:
                 day = date.fromisoformat(str((r["payload"] or {}).get("date"))).isoformat()
             except ValueError:
                 continue
-            plan = [(_agent_name(ctx, t["integration_id"], t["profile_key"]),
+            mine = [t for t in tasks if t["proposal_id"] == r["id"]]
+            # Release 3.7 Task 5: a shared agent's per-venture plans are told apart by their venture
+            plans_of = Counter((t["integration_id"], t["profile_key"]) for t in mine)
+            plan = [(_agent_name(ctx, t["integration_id"], t["profile_key"])
+                     + (f" ({t['venture'] or 'Shared'})" if plans_of[(t["integration_id"], t["profile_key"])] > 1
+                        else ""),
                      [(int(i.get("n") or 0), str(i.get("text") or "")) for i in t["items"] if isinstance(i, dict)])
-                    for t in tasks if t["proposal_id"] == r["id"]]
+                    for t in mine]
             out.append({**r, "day": day, "plan": plan,
-                        "agent_keys": [f"{t['integration_id']}:{t['profile_key']}" for t in tasks
-                                       if t["proposal_id"] == r["id"]]})
+                        "agent_keys": list(dict.fromkeys(f"{t['integration_id']}:{t['profile_key']}" for t in mine))})
         rows = out
     elif kind == "report":
         f, p = _id_filter("t.id", db_id)
@@ -998,8 +1009,10 @@ async def reset_dirty(conn, user_id) -> None:
 
 
 async def enabled(conn, user_id) -> bool:
-    row = await (await conn.execute("select vault_enabled and disabled_at is null as on from users where id = %s",
-                                    (user_id,))).fetchone()
+    # Release 3.4: the vault is the orchestrator's memory, so owners only; a demoted owner's vault is purged by the reconcile
+    row = await (await conn.execute(
+        "select vault_enabled and disabled_at is null and role = 'owner' as on from users where id = %s",
+        (user_id,))).fetchone()
     return bool(row and row["on"])
 
 
@@ -1195,7 +1208,7 @@ async def reconcile_all(pool, now: datetime | None = None) -> None:
     """The hourly job: reconcile every person with the vault on; purge anyone else who still has a vault."""
     async with pool.connection() as conn:
         rows = await (await conn.execute(
-            """select u.id, (u.vault_enabled and u.disabled_at is null) as on,
+            """select u.id, (u.vault_enabled and u.disabled_at is null and u.role = 'owner') as on,
                       exists (select 1 from vault_notes n where n.user_id = u.id) as has
                from users u order by u.created_at""")).fetchall()
     for r in rows:
@@ -2051,7 +2064,7 @@ async def hook_stubs(pool) -> None:
     try:
         async with pool.connection() as conn:
             rows = await (await conn.execute(
-                "select id from users where vault_enabled and disabled_at is null")).fetchall()
+                "select id from users where vault_enabled and disabled_at is null and role = 'owner'")).fetchall()
         for r in rows:
             async with pool.connection() as conn:
                 uid = r["id"]

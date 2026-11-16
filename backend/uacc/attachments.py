@@ -11,7 +11,7 @@ not stored); any other failure of the child makes the attachment 'unreadable' wi
 message still sends.
 
 The original is encrypted with the vault master key and stored in the row; it stays until Delete conversation,
-Remove file or the owner's account goes (spec 15.1, owner decision 2026-11-10: no time-based purge). The extracted text is
+Remove file or the owner's account goes (spec 15.1, owner decision: no time-based purge). The extracted text is
 stored plain and is untrusted content: text_for_prompt wraps it as <attachment ... untrusted="yes">.
 """
 import asyncio
@@ -268,7 +268,7 @@ async def store(conn, user_id, conv_id, upload: Upload) -> dict:
         await _open_conversation(conn, user_id, conv_id)
         await _check_caps(conn, user_id, conv_id, len(data))
     result = await extract_child(kind, data)
-    if result["error"] == extract.MACROS:  # refused whole and not stored (owner decision 2026-11-10)
+    if result["error"] == extract.MACROS:  # refused whole and not stored (owner decision)
         raise Refused(415, extract.MACROS)
     ciphertext = await asyncio.to_thread(vault.encrypt_bytes, data)
     try:

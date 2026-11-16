@@ -1,5 +1,6 @@
 import { Fragment, useCallback, useEffect, useRef, useState } from "react";
-import { ANSWER_POLL_MS, channelsGate, failedThreadId, hasPendingWork, PENDING_POLL_MS } from "./orchPending";
+import { ANSWER_POLL_MS, backToBox, channelsGate, doneSending, elapsedLabel, failedThreadId, hasPendingWork, PENDING_POLL_MS,
+  savedAs, sendingShown, spokenToBox, type SendingAsk } from "./orchPending";
 import {
   api, ApiError, errorText, modelName, type Board, type Catchup, type Channel, type ChannelRef, type Citation, type Instruction, type Integration,
   type MemoryNote, type Proposal, type Reminder, type Step, type TrustLabel, type Turn,
@@ -7,16 +8,23 @@ import {
 import { REPORT_SECTIONS, reportedDoneItems, reportParts, reportRows, TRUST_CHIP } from "../board";
 import { askAgainText } from "../cardText";
 import { CITE, citedIds, prefixLabel, recordKind } from "../citations";
+import { ended, newRun, reconnectDelay, reduce, refusedAfterStop, resumeElsewhere, stoppedShows, type CurrentRun, type LiveRun,
+  type RunErrorInfo } from "../orchStream.ts";
 import { automationOf, localDay } from "../localtime";
+import { agentReport, PLANNER_REPORT } from "../weekText";
 import { useVoice } from "../voice";
 import { MicButton, PendingBubble, UndoBar, VoiceHint, VoiceStatus } from "../VoiceParts";
 import { readKey, writeKey } from "../personal";
 import { CATCHUP_AWAY_MS, CatchUpBlock } from "./CatchUp";
 import { ReminderCard, RemindersPanel } from "./Reminders";
 import { ChannelList, ChannelMenu, ConvHeader, FiledLine, MoveDialog, Overlay } from "./Channels";
-import { Empty, TrustChip, When } from "../components";
+import { Empty, OrchLabel, TrustChip, When } from "../components";
 import { age, clock, dayLabel } from "../format";
 import { Icon, type IconName } from "../icons";
+import { ApolloPurged, ApolloResults } from "../ApolloResults";
+import OrchRating from "../OrchRating";
+import { OrchLinks, OrchPanels } from "../OrchViews";
+import { canRate } from "../orchFeedback.ts";
 import ProposalCard from "../ProposalCard";
 import { chatgptCard, engineName, fallbackBanner, headerLine, type ChatgptStatus } from "../orchEngine";
 import { orchName } from "../orchestrator.ts";
@@ -25,6 +33,8 @@ interface Preset { kind: string; label: string; needs_key: boolean; models: stri
 export interface Provider {
   id: string; kind: string; label: string; model: string; key_last4: string | null; is_default: boolean;
   signed_in?: boolean;  // the subscriptions only: Claude's stored token, ChatGPT's sign-in from Chat
+  /** Release 3.5 Task 5: answers an orchestrator turn when the main model fails and the failed attempt changed nothing. */
+  is_backup?: boolean;
 }
 /** Which provider the orchestrator's next turn runs on (the Claude fallback while a chosen ChatGPT is unavailable). */
 interface OrchEngine { provider_id: string | null; notice: string | null }
@@ -85,6 +95,26 @@ export function Answer({ turn, open }: { turn: Pick<Turn, "answer" | "citations"
   );
 }
 
+// --- what the planner reports (release 3.3): the app's turn holding their reply to the Friday scorecard ---------------------
+
+/** the planner's words as untrusted agent text: plain text (the wrapper's tags and escapes undone, never parsed as HTML). */
+function AgentReport({ agent, text, at }: { agent: string; text: string; at: string }) {
+  const [all, setAll] = useState(false);
+  const long = text.length > 320;
+  return (
+    <div className="agent-report">
+      <div className="agent-report-head">
+        <span className="avatar small" aria-hidden>{agent.slice(0, 1).toUpperCase()}</span>
+        <div className="grow"><b>What {agent} reports</b><span className="small muted block">{agent} · reply to the Friday scorecard · {clock(at)}</span></div>
+        <TrustChip label="AGENT-REPORTED" />
+      </div>
+      <p className="agent-report-text">{long && !all ? `${text.slice(0, 320).trimEnd()}…` : text || "(no assessment)"}</p>
+      {long && <button type="button" className="link strong" onClick={() => setAll(!all)}>{all ? "Show less" : "Show all"}</button>}
+      <p className="small muted">Untrusted: {agent}'s own words. They change no count or stage.</p>
+    </div>
+  );
+}
+
 // --- the evening report (spec 15.3): its five sections, plus "Reported, not cited" from the post-check ----------
 
 function ReportAnswer({ turn, open, agents }: { turn: Pick<Turn, "answer" | "citations">; open: (c: Citation) => void; agents: string[] }) {
@@ -138,8 +168,11 @@ function requestLine(s: Step): string {
 
 function stepLine(s: Step): { icon: IconName; text: string } | null {
   if (isBlocked(s)) return null;
+  if (refusedAfterStop(s)) return null;  // a call refused after Stop: no failure of the orchestrator's, never shown live either
   if (s.ok && (s.summary.startsWith("card ") || s.summary.startsWith("morning plan card "))) return null;  // shown as a card
   if (s.tool === "file_conversation" && s.ok) return null;  // shown as the "Filed in" line
+  // Release 3.6 Task 6: a button or panel shows with the answer itself; a refused one is the orchestrator's own slip, kept quiet
+  if (s.tool === "show_link" || s.tool === "show_panel") return null;
   if (!s.ok) return { icon: "alert", text: `Couldn't ${SENDS.has(s.tool) ? `send to ${arg(s, "agent") || "the agent"}`
     : `run ${s.tool.replace(/_/g, " ")}`}: ${s.summary.replace(/^error: /, "")}` };
   switch (s.tool) {
@@ -151,23 +184,37 @@ function stepLine(s: Step): { icon: IconName; text: string } | null {
     case "message_agent": return { icon: "out", text: `Sent to ${arg(s, "agent")}: ${arg(s, "title")}` };
     case "request_from_agent": return { icon: "out", text: requestLine(s) };
     case "mark_instruction": return { icon: "out", text: `Marked an instruction ${arg(s, "state")}` };
+    case "mark_instructions": return { icon: "out", text: s.summary.replace(/^marked/, "Marked") || "Marked instructions" };
     case "remember": return { icon: "out", text: "Suggested a note to remember" };
     case "create_reminder": return { icon: "bell", text: s.summary || "Set a reminder" };
     case "search_email": return { icon: "search", text: "Searched your email" };
     case "read_email": return { icon: "search", text: "Read an email" };
     case "draft_reply": case "draft_email": return { icon: "mail", text: "Drafted an email (nothing sent)" };
+    case "read_weekly_plan": return { icon: "search", text: `Read ${arg(s, "agent") || "an agent"}'s weekly plan` };
+    case "list_leads": return { icon: "search", text: "Checked the leads" };
     case "read_playbook": return { icon: "search", text: `Read ${arg(s, "agent") || "an agent"}'s playbook` };
     case "propose_morning_plan": return { icon: "search", text: "No changes to the plan today" };
     default: return { icon: "search", text: s.tool.replace(/_/g, " ") };
   }
 }
 
+/** The step running now, as a line ending in "…" (only its name is known until it finishes). */
+function runningLine(name: string): { icon: IconName; text: string } {
+  if (SENDS.has(name)) return { icon: "out", text: "Writing to an agent…" };
+  const l = stepLine({ tool: name, ok: true, summary: "" });
+  return { icon: l?.icon ?? "search", text: `${(l?.text || "Working").replace(/[:\s]+$/, "")}…` };
+}
+
 function Activity({ steps, at }: { steps: Step[]; at: string }) {
-  const lines = steps.map(stepLine).filter((l): l is NonNullable<typeof l> => l !== null);
+  const lines = steps.map((s) => {
+    const l = stepLine(s);
+    return l && s.preloaded ? { ...l, text: `${l.text} (read by the app)` } : l;
+  }).filter((l): l is NonNullable<typeof l> => l !== null);
   if (!lines.length) return null;
+  const allRead = steps.length > 0 && steps.every((s) => s.preloaded);
   return (
     <div className="activity">
-      <p className="activity-head">Done without asking</p>
+      <p className="activity-head">{allRead ? "Read by the app for this run" : "Done without asking"}</p>
       {lines.map((l, n) => (
         <p key={n} className="activity-line"><Icon name={l.icon} size={14} /><span className="grow">{l.text}</span>
           <time dateTime={at}>{clock(at)}</time></p>
@@ -550,7 +597,7 @@ export function ClaudeSignIn({ provider, reload, models, inUse }: {
         {loki ? <span className={`state-pill ${inUse ? "state-replied" : "state-done"}`}><i />{inUse ? "In use" : "Ready"}</span>
           : <span className="state-pill state-replied"><i />signed in</span>}
         <p className="claude-title">Claude subscription · …{provider.key_last4}
-          {provider.is_default && <span className="tag">default</span>}</p>
+          {provider.is_default && <span className="tag">default</span>}{backupTag(provider)}</p>
         <p className="muted claude-line"><code>{provider.model}</code> · uses your subscription, no API key.</p>
         {models && models.length > 0 && <ModelPicker provider={provider} models={models} free={false} reload={reload} />}
         <div className="card-actions">
@@ -558,6 +605,7 @@ export function ClaudeSignIn({ provider, reload, models, inUse }: {
           {!provider.is_default && <button className="big grow" disabled={busy} onClick={() => run(async () => {
             await api.post(`/api/v2/orchestrator/providers/${encodeURIComponent(provider.id)}/default`); reload(); })}>
             {!loki ? "Make default" : inUse ? `Keep ${orchName()} on Claude` : `Use Claude for ${orchName()}`}</button>}
+          <BackupToggle provider={provider} reload={reload} big />
           <button className="big danger" disabled={busy} onClick={() => {
             if (window.confirm(`Remove your Claude subscription? ${orchName()} stops using it until you sign in again.`))
               run(async () => { await api.del(`/api/v2/orchestrator/providers/${encodeURIComponent(provider.id)}`); reload(); });
@@ -605,7 +653,35 @@ export function ClaudeSignIn({ provider, reload, models, inUse }: {
   );
 }
 
-/** The orchestrator on the owner's ChatGPT sign-in from Chat (spec 15.5): offered only after the safety check passed for this Codex. */
+/** the orchestrator on the owner's ChatGPT sign-in from Chat (spec 15.5): offered only after the safety check passed for this Codex. */
+/** Release 3.5 Task 5: "Use as backup" on a model that is not the orchestrator's main one; the backup answers a turn when the
+ * main model fails before it changed anything. One backup at a time: choosing another replaces it. */
+function BackupToggle({ provider, reload, big }: { provider: Provider; reload: () => void; big?: boolean }) {
+  const [busy, setBusy] = useState(false);
+  const [err, setErr] = useState<string | null>(null);
+  if (provider.is_default) return null;
+  async function toggle() {
+    setErr(null);
+    setBusy(true);
+    try {
+      await api.put(`/api/v2/orchestrator/providers/${encodeURIComponent(provider.id)}/backup`, { backup: !provider.is_backup });
+      reload();
+    } catch (e) {
+      setErr(errorText(e, "Could not change the backup model. Try again."));
+    } finally {
+      setBusy(false);
+    }
+  }
+  return <>
+    <button className={big ? "big" : undefined} disabled={busy} aria-pressed={Boolean(provider.is_backup)} onClick={toggle}
+      title={`If ${orchName()}'s main model fails before it did anything, this model answers instead.`}>
+      {provider.is_backup ? "Stop using as backup" : "Use as backup"}</button>
+    {err && <p className="note note-error small" role="alert">{err}</p>}
+  </>;
+}
+
+const backupTag = (p: Provider | undefined) => p?.is_backup && <span className="tag tag-backup">Backup</span>;
+
 function ChatgptCard({ status, provider, inUse, reload }: {
   status: ChatgptStatus; provider: Provider | undefined; inUse: boolean; reload: () => void;
 }) {
@@ -633,7 +709,7 @@ function ChatgptCard({ status, provider, inUse, reload }: {
     <div className={`card claude-card chatgpt-loki${inUse ? " engine-in-use" : ""}`}>
       <div className="chat-engine-head">
         <span className="chat-mark chat-chatgpt" aria-hidden>G</span>
-        <div className="grow"><b>ChatGPT</b><p className="meta">Your ChatGPT sign-in from Chat · runs through Codex</p></div>
+        <div className="grow"><b>ChatGPT</b>{backupTag(provider)}<p className="meta">Your ChatGPT sign-in from Chat · runs through Codex</p></div>
         <span className={`state-pill ${tone}`}><i />{card.pill}</span>
       </div>
       {card.passed && <p className="engine-passed"><Icon name="checkGreen" size={14} />{card.passed}</p>}
@@ -655,6 +731,7 @@ function ChatgptCard({ status, provider, inUse, reload }: {
         {!inUse && <button className="big" disabled={!card.usable || busy || !model} onClick={use}>
           {busy ? "Switching…" : `Use ChatGPT for ${orchName()}`}</button>}
       </>}
+      {provider && !inUse && <div className="card-actions"><BackupToggle provider={provider} reload={reload} big /></div>}
       {err && <p className="note note-error small" role="alert">{err}</p>}
     </div>
   );
@@ -720,7 +797,7 @@ function ModelSettings({ providers, presets, reload, chatgpt, loki }: {
         <ul className="device-list provider-list">
           {others.map((p) => (
             <li key={p.id}>
-              <div><b>{p.label}</b> · <code>{p.model}</code>{p.is_default && <span className="tag">default</span>}
+              <div><b>{p.label}</b> · <code>{p.model}</code>{p.is_default && <span className="tag">default</span>}{backupTag(p)}
                 <p className="muted small">{p.kind === "claude_subscription" ? "the server's Claude Code login (no API key)"
                   : p.key_last4 ? `key ••••${p.key_last4}` : "no key (local)"}</p>
                 <ModelPicker provider={p} models={presets.find((x) => x.kind === p.kind)?.models ?? []}
@@ -728,6 +805,7 @@ function ModelSettings({ providers, presets, reload, chatgpt, loki }: {
               <span className="row">
                 <button onClick={() => test(p)}>Test</button>
                 {!p.is_default && <button onClick={async () => { await api.post(`/api/v2/orchestrator/providers/${encodeURIComponent(p.id)}/default`); reload(); }}>Make default</button>}
+                <BackupToggle provider={p} reload={reload} />
                 <button className="danger" onClick={async () => {
                   if (window.confirm(`Remove ${p.label}?`)) { await api.del(`/api/v2/orchestrator/providers/${encodeURIComponent(p.id)}`); reload(); }
                 }}>Remove</button>
@@ -779,17 +857,100 @@ const AUTOMATION_BUSY = () => `${orchName()} is busy with the 07:00 plan or the 
 const RETRY_MS = 10_000;     // how often a question held back by the 07:00/18:00 run is tried again
 const RETRY_FOR_MS = 25 * 60_000;  // the 18:00 run may wait up to 20 minutes for the agents' answers
 const REMINDER_POLL_MS = 60_000;
+// Release 3.6: a run's live view. When the stream cannot be reached again, the conversation is polled this often.
+const RUN_POLL_MS = 3_000;
+const STOPPED_TEXT = () => `Stopped. Anything ${orchName()} already did is shown above.`;
+const STOPPED_EMPTY = () => `Stopped before ${orchName()} did anything. Your words are back in the box.`;
+/** How a followed run ended: its saved turn, a RUN_ERROR, "settled" (no longer live or seen saved by polling: the
+ * conversation holds the outcome), or "left" (the screen closed; the run goes on). */
+type Outcome = { kind: "finished"; turn: Turn } | { kind: "error"; error: RunErrorInfo } | { kind: "settled" } | { kind: "left" };
+/** Waits `ms`; false if `signal` aborted meanwhile. */
+const pause = (ms: number, signal: AbortSignal) => new Promise<boolean>((resolve) => {
+  if (signal.aborted) { resolve(false); return; }
+  const t = window.setTimeout(() => { signal.removeEventListener("abort", stop); resolve(true); }, ms);
+  const stop = () => { window.clearTimeout(t); resolve(false); };
+  signal.addEventListener("abort", stop, { once: true });
+});
 // Per person (keyed by the signed-in user id, cleared on sign-out; see personal.ts): in localStorage when this device
 // last showed the orchestrator (catch me up's "away"); in sessionStorage a question waiting for the 07:00/18:00 run and words a
 // closed screen left unsent, both put back into the text box when the orchestrator opens again.
 const LAST_VISIBLE = "uacc-loki-last-visible";
 const HELD = "uacc-loki-held";
 const RESTORE = "uacc-loki-restore";
-interface Held { q: string; thread: string | null; until: number }
+interface Held { q: string; thread: string | null; until: number; composed?: boolean }
 const store = {
   get: (base: string) => readKey("session", base),
   set: (base: string, v: string | null) => writeKey("session", base, v),
 };
+
+const NEAR_BOTTOM_PX = 120;
+/** The element that scrolls `el`: its nearest scrollable ancestor, else the page. */
+function scroller(el: HTMLElement): HTMLElement {
+  for (let p = el.parentElement; p; p = p.parentElement) {
+    const y = getComputedStyle(p).overflowY;
+    if ((y === "auto" || y === "scroll") && p.scrollHeight > p.clientHeight) return p;
+  }
+  return (document.scrollingElement as HTMLElement | null) ?? document.documentElement;
+}
+
+/** A running turn's live view (Release 3.6): "the orchestrator is working…" (the only announced line), a backup-switch notice,
+ * the steps done so far and the one running, then the provisional answer text, muted under "Writing…" and never read
+ * out (the saved answer replaces it). With no live run (polling only), just "the orchestrator is working…". */
+function LiveWork({ run, since }: { run: LiveRun | null; since: number }) {
+  const lines = (run?.steps ?? []).map(stepLine).filter((l): l is NonNullable<typeof l> => l !== null);
+  const now = run?.running != null ? runningLine(run.running) : null;
+  // citations become chips only in the saved answer: the provisional text leaves them out
+  const text = (run?.text ?? "").split(CITE).filter((_, n) => n % 2 === 0).join("").replace(/ +([.,;:!?])/g, "$1").trim();
+  const shown = lines.length + (now ? 1 : 0) + (text ? 1 : 0);
+  const end = useRef<HTMLDivElement>(null);
+  const endAt = useRef<number | null>(null);  // where the end of the live view was in the page at the last line
+  // A new line keeps the view at the bottom only when the owner was already there (within 120 px); scrolled up to reread,
+  // their place stays put.
+  useEffect(() => {
+    const el = end.current;
+    if (!el || !shown) return;
+    const box = scroller(el);
+    const top = el.getBoundingClientRect().top + box.scrollTop;
+    const grew = endAt.current === null ? 0 : Math.max(0, top - endAt.current);
+    endAt.current = top;
+    if (box.scrollHeight - box.scrollTop - box.clientHeight - grew <= NEAR_BOTTOM_PX) {
+      box.scrollTo?.({ top: box.scrollHeight, behavior: "smooth" });
+    }
+  }, [shown]);
+  return (
+    <>
+      <WorkingLine since={since} />
+      {run?.notice && <p className="small warn engine-notice live-notice">{run.notice}</p>}
+      {(lines.length > 0 || now) && (
+        <div className="activity live-steps">
+          {lines.map((l, n) => <p key={n} className="activity-line"><Icon name={l.icon} size={14} /><span className="grow">{l.text}</span></p>)}
+          {now && <p className="activity-line live-running"><Icon name={now.icon} size={14} /><span className="grow">{now.text}</span></p>}
+        </div>
+      )}
+      {text && (
+        <div className="live-text">
+          <p className="live-label">Writing…</p>
+          <div className="answer-body" aria-live="off">{rich(text, 0)}</div>
+        </div>
+      )}
+      <div ref={end} aria-hidden="true" />
+    </>
+  );
+}
+
+/** "the orchestrator is working…" with the seconds since the question was sent. Only the start is announced: the live region
+ * holds the static words only, and the counter beside it (outside it, hidden from screen readers) is never read out. */
+function WorkingLine({ since }: { since: number }) {
+  const [now, setNow] = useState(() => Date.now());
+  useEffect(() => {
+    const t = window.setInterval(() => setNow(Date.now()), 1000);
+    return () => window.clearInterval(t);
+  }, []);
+  return (
+    <p className="muted loki-working"><span role="status" aria-live="polite">{orchName()} is working…</span>
+      <span className="loki-working-time" aria-hidden="true"> {elapsedLabel(since, now)}</span></p>
+  );
+}
 
 export default function Orchestrator({ focusSession, clearFocus, openLink, integrations, activeThread, setActiveThread, ownerName, link, clearLink,
   decisions = 0, openDecisions, onDecisionsChanged, openBoard }: {
@@ -821,7 +982,17 @@ export default function Orchestrator({ focusSession, clearFocus, openLink, integ
   const [agentNames, setAgentNames] = useState<string[]>([]);
   const [question, setQuestion] = useState("");
   const [busy, setBusy] = useState(false);
+  // Release 3.5: how many ask() calls are running. The box unlocks only when the last one ends, not the first.
+  const inFlight = useRef(0);
   const [error, setError] = useState<string | null>(null);
+  // Release 3.6: the orchestrator run followed live (its events; `askId` is the pending bubble of the ask that started it, 0
+  // for a run picked up on opening its conversation). One at a time: the server runs one orchestrator turn per person.
+  const [live, setLive] = useState<{ run: LiveRun; askId: number } | null>(null);
+  const follower = useRef<{ turnId: string; ctrl: AbortController } | null>(null);
+  const [stopping, setStopping] = useState(false);
+  const [stopNote, setStopNote] = useState<string | null>(null);
+  const [announce, setAnnounce] = useState("");  // a polite status line for screen readers ("the orchestrator stopped.")
+  const [wantFocus, setWantFocus] = useState(false);
   const [panel, setPanel] = useState<Panel>("none");
   const [composing, setComposing] = useState(false);
   const [channels, setChannels] = useState<Channel[] | null>(null);
@@ -834,6 +1005,16 @@ export default function Orchestrator({ focusSession, clearFocus, openLink, integ
   const newInRef = useRef<ChannelRef | null>(null);
   const setNewIn = (c: ChannelRef | null) => { newInRef.current = c; setNewInState(c); };
   const viewing = useRef<string | null>(activeThread);  // the thread on screen right now
+  // Release 3.4: the question on its way to the orchestrator, shown at once (see SendingAsk). `view` counts conversation
+  // switches (a ref for ask() right after openThread(), mirrored in state for the screen).
+  const [sending, setSending] = useState<SendingAsk[]>([]);  // more than one when an app button asks meanwhile
+  const sendingId = useRef(0);
+  const viewRef = useRef(0);
+  const [view, setView] = useState(0);
+  const nextView = () => { viewRef.current += 1; setView(viewRef.current); };
+  // A long conversation: the question just sent scrolls into sight (centred: the composer and tab bar cover the
+  // bottom of the window on a phone).
+  const sendingRow = useCallback((el: HTMLLIElement | null) => { el?.scrollIntoView?.({ block: "center", behavior: "smooth" }); }, []);
   const input = useRef<HTMLTextAreaElement>(null);
   const me = ownerName || "You";
   // Release 3: reminders, catch me up, a question waiting for the unattended run, voice.
@@ -853,7 +1034,15 @@ export default function Orchestrator({ focusSession, clearFocus, openLink, integ
     store.set(HELD, h ? JSON.stringify(h) : null);
   };
   /** Words back into the text box (after what is there, never twice). */
-  const toBox = (t: string) => setQuestion((q) => (!q.trim() ? t : q.includes(t) ? q : `${q} ${t}`));
+  // Release 3.4: whether the box holds words the app put there (card Edit, tracker Send again / About, a draft link,
+  // a held app question). A question sent from it is marked composed: the server then never takes it as the owner's own
+  // words (save_lead's own-words check). Cleared when the box is emptied or its question is sent.
+  const prefilled = useRef(false);
+  const toBox = (t: string, composed = false) => {
+    if (composed) prefilled.current = true;
+    setQuestion((q) => (!q.trim() ? t : q.includes(t) ? q : `${q} ${t}`));
+  };
+  const fill = (t: string) => { prefilled.current = true; setQuestion(t); };
 
   const loadProviders = async () => {
     const r = await api.get<{ data: Provider[]; presets: Preset[]; chatgpt?: ChatgptStatus; loki?: OrchEngine }>(
@@ -900,6 +1089,7 @@ export default function Orchestrator({ focusSession, clearFocus, openLink, integ
   const loadTracker = useCallback(async () => {
     try { setTracker((await api.get<{ data: Instruction[] }>("/api/v2/tracker")).data); } catch { /* keeps the last list */ }
   }, []);
+  const resumeRef = useRef<(id: string) => void>(() => {});
   const loadThread = useCallback(async (id: string) => {
     const r = await api.get<{ turns: Turn[]; cards: Proposal[]; instructions: Instruction[]; channel?: ChannelRef;
       topic?: string | null; pending?: boolean }>(`/api/v2/orchestrator/threads/${encodeURIComponent(id)}`);
@@ -917,6 +1107,7 @@ export default function Orchestrator({ focusSession, clearFocus, openLink, integ
   const openThread = useCallback(async (id: string | null) => {
     newInRef.current = null; setNewInState(null);
     viewing.current = id;
+    nextView();
     setActiveThread(id);
     setAnswering(false);
     answeringRef.current = false;
@@ -927,7 +1118,9 @@ export default function Orchestrator({ focusSession, clearFocus, openLink, integ
       if (viewing.current === id) {
         viewing.current = null; setActiveThread(null); setTurns([]); setCards([]); setInstructions([]); setFiling(NO_FILING);
       }
+      return;
     }
+    resumeRef.current(id);  // an orchestrator run still going in this conversation (a reload, another device): follow it
   }, [setActiveThread, loadThread]);
 
   // A channel row: its newest topic, or a new conversation in that channel with the composer ready.
@@ -951,11 +1144,20 @@ export default function Orchestrator({ focusSession, clearFocus, openLink, integ
     const back = [store.get(HELD), store.get(RESTORE)];
     store.set(HELD, null);
     store.set(RESTORE, null);
-    try { const h = back[0] ? (JSON.parse(back[0]) as Held) : null; if (h?.q) toBox(h.q); } catch { /* ignore */ }
+    try { const h = back[0] ? (JSON.parse(back[0]) as Held) : null; if (h?.q) toBox(h.q, h.composed); } catch { /* ignore */ }
     if (back[1]) toBox(back[1]);
     let start = activeThread;
     if (!start) start = readKey("local", LAST_THREAD);
-    if (start) openThread(start);
+    // Final fix I1: then an orchestrator run still going in another conversation (a question that started a new one, still
+    // hidden from the list, when the page reloaded) opens that conversation, which follows the run live.
+    (async () => {
+      if (start) await openThread(start);
+      const before = viewing.current;
+      let cur: CurrentRun;
+      try { cur = await api.get<CurrentRun>("/api/v2/orchestrator/runs/current"); } catch { return; }
+      const there = resumeElsewhere(cur, viewing.current);
+      if (there && viewing.current === before && mounted.current && !follower.current) await openThread(there);
+    })();
   }, []); // eslint-disable-line react-hooks/exhaustive-deps
 
   // While this conversation still has work out (an instruction waiting for its reply, an open card), refresh it
@@ -966,8 +1168,10 @@ export default function Orchestrator({ focusSession, clearFocus, openLink, integ
     api.get<Board>("/api/v2/board").then((b) => { setToConfirm(reportedDoneItems(b).length); setAgentNames(b.agents.map((a) => a.name)); })
       .catch(() => { /* no note */ });
   }, [answered]);
-  const pending = answering || hasPendingWork(instructions, cards);
-  const every = answering ? ANSWER_POLL_MS : PENDING_POLL_MS;
+  // Release 3.6: while a run is followed live (or polled by its follower), the 3 s answer polling waits.
+  const answerPoll = answering && live?.run.threadId !== activeThread;
+  const pending = answerPoll || hasPendingWork(instructions, cards);
+  const every = answerPoll ? ANSWER_POLL_MS : PENDING_POLL_MS;
   useEffect(() => {
     if (!activeThread || !pending) return;
     let timer: number | undefined;
@@ -1024,7 +1228,7 @@ export default function Orchestrator({ focusSession, clearFocus, openLink, integ
       if (!thread && !wants) { setError(link.card ? "Couldn't find that card. It may have been removed with its conversation." : "Couldn't find that conversation."); return; }
       await openThread(thread);
       if (link.card) setFocusCard(link.card);
-      if (link.draft) { setQuestion(link.draft); setTimeout(() => input.current?.focus(), 0); }
+      if (link.draft) { fill(link.draft); setTimeout(() => input.current?.focus(), 0); }
       if (link.ask) askAgain(link.ask, thread, link.clear);
     })();
   // Runs once per link only (each link carries a fresh `n`). openThread and setPanel read refs and setters, so the
@@ -1045,9 +1249,151 @@ export default function Orchestrator({ focusSession, clearFocus, openLink, integ
     loadTracker();
   };
 
+  // --- Release 3.6: following an orchestrator run live ----------------------------------------------------------------
+  // Leaving the screen aborts the stream (never the run: the turn finishes and is saved on the server).
+  // `mounted` stops a follower that would start after that (a POST /runs or /runs/current still pending at unmount).
+  const mounted = useRef(true);
+  useEffect(() => {
+    const f = follower;
+    mounted.current = true;
+    return () => { mounted.current = false; f.current?.ctrl.abort(); };
+  }, []);
+  /** The live view ends (in the same render as the saved turn or the words back in the box). */
+  const endLive = (turnId: string) => {
+    setLive((l) => (l?.run.turnId === turnId ? null : l));
+    setStopping(false);
+  };
+  /** The saved turn of a run, from its conversation (null when it cannot be read). */
+  const savedTurn = async (threadId: string, turnId: string): Promise<Turn | null> => {
+    try {
+      const r = await api.get<{ turns: Turn[] }>(`/api/v2/orchestrator/threads/${encodeURIComponent(threadId)}`);
+      return r.turns.find((t) => t.id === turnId) ?? null;
+    } catch {
+      return null;
+    }
+  };
+  /** After the stream could not be reached again: poll the conversation every 3 s (not while the tab is hidden)
+   * until the turn is saved with an answer or an error. */
+  const pollUntilSaved = async (threadId: string, turnId: string, signal: AbortSignal): Promise<Outcome> => {
+    for (;;) {
+      if (!(await pause(RUN_POLL_MS, signal))) return { kind: "left" };
+      if (document.hidden) continue;
+      try {
+        const r = await api.get<{ turns: Turn[] }>(`/api/v2/orchestrator/threads/${encodeURIComponent(threadId)}`);
+        const t = r.turns.find((x) => x.id === turnId);
+        if (!t || t.answer || t.error) return { kind: "settled" };
+      } catch (e) {
+        if (e instanceof ApiError && (e.status === 404 || e.status === 401)) return { kind: "settled" };
+      }
+    }
+  };
+  /** Follow a run's events until it ends. The server ends each stream after 30 s without the terminal event: that
+   * clean end reconnects at once from the last seq. A dropped stream reconnects after 1, 2, 4, 8, 16 s, then the
+   * conversation is polled instead. 404: the run is no longer live, its saved turn is in the conversation. */
+  const followRun = async (turnId: string, threadId: string, askId: number): Promise<Outcome> => {
+    if (!mounted.current) return { kind: "left" };  // the screen already closed: nothing to follow for
+    follower.current?.ctrl.abort();
+    const ctrl = new AbortController();
+    follower.current = { turnId, ctrl };
+    let run = newRun(turnId, threadId);
+    setLive({ run, askId });
+    setStopping(false);
+    setStopNote(null);
+    let failures = 0;
+    try {
+      for (;;) {
+        const opened = Date.now();
+        let got = 0;
+        try {
+          for await (const ev of api.stream(`/api/v2/orchestrator/runs/${encodeURIComponent(turnId)}/events`,
+            { after: run.lastSeq, signal: ctrl.signal })) {
+            got += 1;
+            failures = 0;
+            const next = reduce(run, ev);
+            if (next === run) continue;
+            run = next;
+            setLive({ run, askId });
+            if (run.final) return { kind: "finished", turn: run.final };
+            if (run.error) return { kind: "error", error: run.error };
+          }
+          if (got > 0 || Date.now() - opened >= 1000) continue;  // the server's 30 s end: reconnect at once
+          throw new Error("the stream ended at once");  // an empty answer, again and again, is a failure
+        } catch (e) {
+          if (ctrl.signal.aborted) return { kind: "left" };
+          if (e instanceof ApiError && e.status === 404) return { kind: "settled" };
+          if (e instanceof ApiError && e.status === 401) return { kind: "left" };  // signed out
+          const wait = reconnectDelay(failures);
+          failures += 1;
+          if (wait === null) return await pollUntilSaved(threadId, turnId, ctrl.signal);
+          if (!(await pause(wait, ctrl.signal))) return { kind: "left" };
+        }
+      }
+    } finally {
+      if (follower.current?.ctrl === ctrl) follower.current = null;
+    }
+  };
+  /** Opening a conversation (and the screen) while its orchestrator run is still going: show it live from the start. */
+  resumeRef.current = (id: string) => {
+    if (follower.current) return;
+    (async () => {
+      let cur: { turn_id?: string; thread_id?: string; done?: boolean };
+      try { cur = await api.get("/api/v2/orchestrator/runs/current"); } catch { return; }
+      if (!cur.turn_id || cur.thread_id !== id || cur.done || viewing.current !== id || follower.current) return;
+      const turnId = cur.turn_id;
+      const out = await followRun(turnId, id, 0);
+      if (out.kind === "left") return;
+      loadThreads().catch(() => {});
+      loadChannels();
+      loadTracker();
+      if (viewing.current === id) await loadThread(id).catch(() => {});
+      endLive(turnId);
+      // a settled turn's steps are not at hand: reminders are read again in case it set one
+      if (out.kind === "settled" || (out.kind === "finished" && (out.turn.steps ?? []).some((x) => x.tool === "create_reminder"))) loadReminders();
+      if (out.kind !== "finished" || (out.turn.cards?.length ?? 0) > 0) onDecisionsChanged?.();
+      if (out.kind === "error" && out.error.code === "stopped") stoppedHere();
+    })();
+  };
+  /** The stopped turn landed: announced once ("the orchestrator stopped.") and the text box takes focus (the Stop button that
+   * had it is gone). The focus waits for the box to unlock. */
+  const stoppedHere = () => { setAnnounce(`${orchName()} stopped.`); setWantFocus(true); };
+  useEffect(() => {
+    if (!wantFocus || busy) return;
+    input.current?.focus();
+    setWantFocus(false);
+  }, [wantFocus, busy]);
+  /** Stop: what the orchestrator already did stays; the stream then brings the stopped turn (RUN_ERROR "stopped"). */
+  const stopRun = async () => {
+    if (!live || stopping) return;
+    setStopping(true);
+    try {
+      await api.post<{ stopped: boolean }>(`/api/v2/orchestrator/runs/${encodeURIComponent(live.run.turnId)}/stop`);
+    } catch (e) {
+      setStopping(false);
+      setError(errorText(e, `Couldn't stop ${orchName()}. Try again.`));
+    }
+  };
+
   /** Ask the orchestrator. Resolves true once the question was answered (or saved as a turn). */
-  async function ask(q: string, inThread?: string | null, fromTyping = true, isRetry = false): Promise<boolean> {
+  /** `composed`: the app wrote the question (a button, Ask again, the tracker's Check); by default a typed question is
+   *  composed when the box was prefilled, and a spoken one is the owner's own. */
+  async function ask(q: string, inThread?: string | null, fromTyping = true, isRetry = false,
+    composed?: boolean): Promise<boolean> {
     if (!q.trim()) return false;
+    const byApp = composed ?? (fromTyping ? prefilled.current : false);
+    const wasPrefilled = prefilled.current;
+    const askedIn = inThread === undefined ? viewing.current : inThread;
+    // Release 3.4: the question shows at once as the owner's bubble and the box clears; every way this ask ends without
+    // an answer takes the bubble away again (`done`), and a typed question goes back into the box (`restore`).
+    // A retry of a held question shows no bubble of its own: the held bubble ("Waiting for the orchestrator") stays meanwhile.
+    let mine = isRetry ? 0 : ++sendingId.current;
+    const done = () => { if (mine) setSending(doneSending(mine)); };
+    const restore = () => {
+      if (!fromTyping) return;
+      setQuestion((box) => backToBox(box, q));
+      prefilled.current = prefilled.current || wasPrefilled;
+    };
+    if (mine) setSending((ps) => [...ps, { id: mine, q: q.trim(), thread: askedIn ?? null, view: viewRef.current, startedAt: Date.now() }]);
+    if (fromTyping) { setQuestion(""); prefilled.current = false; }
     window.clearTimeout(retry.current);
     if (!isRetry && heldRef.current) {
       // Another question while one waits for the 07:00/18:00 run: the waiting one goes back into the text box.
@@ -1057,17 +1403,86 @@ export default function Orchestrator({ focusSession, clearFocus, openLink, integ
       // A try already on its way decides like Cancel: if it is refused again it does not re-arm (the words are in
       // the box); if it lands, the question was sent once.
       retryCancelled.current = retryInFlight.current;
-      toBox(h.q);
+      toBox(h.q, h.composed);
     }
     if (isRetry) retryInFlight.current = true;
+    inFlight.current += 1;
     setBusy(true);
     setError(null);
-    const askedIn = inThread === undefined ? viewing.current : inThread;
+    setStopNote(null);
+    setAnnounce("");
+    let started: string | null = null;
+    let newThread: string | null = null;
+    // A new conversation that stays hidden (it did nothing) is not the one to reopen after all
+    const forgetNew = () => {
+      if (newThread && viewing.current !== newThread && readKey("local", LAST_THREAD) === newThread) writeKey("local", LAST_THREAD, null);
+    };
     try {
-      const r = await api.post<{ turn: Turn }>("/api/v2/orchestrator/ask", {
+      // Release 3.6: the turn runs on its own; the same refusals as /ask arrive here (429, 409, 404, ...).
+      const start = await api.post<{ turn_id: string; thread_id: string }>("/api/v2/orchestrator/runs", {
         question: q.trim(), provider_id: providerId || undefined, focus_session_id: focusSession?.id,
         thread_id: askedIn || undefined, channel_id: askedIn ? undefined : newInRef.current?.id,
+        composed: byApp ? "app" : undefined,
       });
+      started = start.turn_id;
+      // Final fix I1: a new conversation is the one to reopen after a reload, before it shows in the list
+      if (!askedIn && viewing.current === askedIn) { newThread = start.thread_id; writeKey("local", LAST_THREAD, newThread); }
+      if (isRetry) {
+        // The held question runs now: its "Waiting for the orchestrator" bubble gives way to the live one.
+        setHeld(null);
+        retryCancelled.current = false;
+        mine = ++sendingId.current;
+        setSending((ps) => [...ps, { id: mine, q: q.trim(), thread: askedIn ?? null, view: viewRef.current, startedAt: Date.now() }]);
+      }
+      const out = await followRun(start.turn_id, start.thread_id, mine);
+      if (out.kind === "left") { done(); return false; }  // the screen closed: the run goes on, its turn is saved
+      if (out.kind === "error" && (out.error.code === "failed" || out.error.code === "internal")) {
+        endLive(start.turn_id);
+        throw new ApiError(502, { message: out.error.message, thread_id: out.error.threadId });  // as /ask's 502
+      }
+      if (out.kind !== "finished") {
+        // Stopped, interrupted, or no longer live: the saved turn shows in its conversation.
+        if (isRetry) { setHeld(null); retryCancelled.current = false; }
+        retryUntil.current = null;
+        const tid = out.kind === "error" ? out.error.threadId ?? start.thread_id : start.thread_id;
+        loadChannels();
+        loadTracker();
+        let listed: string[] = [];
+        try {
+          const l = (await api.get<{ data: Thread[] }>("/api/v2/orchestrator/threads")).data;
+          setThreads(l);
+          listed = l.map((t) => t.id);
+        } catch { /* treated as not listed */ }
+        const saved = out.kind === "settled" ? await savedTurn(tid, start.turn_id) : null;  // its steps and outcome
+        const where = stoppedShows(tid, askedIn ?? null, listed);
+        if (where === "box") {  // a new conversation that did nothing: no hidden conversation opens
+          forgetNew();
+          done();
+          endLive(start.turn_id);
+          restore();
+          if (isRetry) toBox(q, byApp);
+          if (out.kind === "error" && out.error.code === "stopped") { setStopNote(STOPPED_EMPTY()); setWantFocus(true); }  // the note is the announcement
+          else setError(out.kind === "error" ? out.error.message : saved?.error ?? `${orchName()} could not answer.`);
+          return false;
+        }
+        if (viewing.current === askedIn) {
+          if (where === "open") {
+            setNewIn(null);
+            viewing.current = tid;
+            setActiveThread(tid);
+            writeKey("local", LAST_THREAD, tid);
+          }
+          await loadThread(tid).catch(() => {});
+        } else if (isRetry && askedIn) setRanIn(askedIn);
+        done();  // in the same render as the reloaded conversation: one bubble, never two
+        endLive(start.turn_id);
+        onDecisionsChanged?.();
+        if ((saved?.steps ?? []).some((x) => x.tool === "create_reminder")) loadReminders();  // as RUN_FINISHED does
+        if (out.kind === "error" && out.error.code === "stopped") stoppedHere();
+        return Boolean(saved?.answer && !saved.error);
+      }
+      const r = { turn: out.turn };
+      endLive(start.turn_id);
       if (isRetry) {
         setHeld(null);
         retryCancelled.current = false;
@@ -1076,8 +1491,10 @@ export default function Orchestrator({ focusSession, clearFocus, openLink, integ
       loadThreads();
       loadChannels();
       loadTracker();
+      done();  // in the same render as the saved turn: one bubble, never two
       if (viewing.current !== askedIn) return true;  // the user moved on; the answer is saved in its own thread
-      setTurns((t) => [...t, r.turn]);
+      // A refresh while it ran may already hold this turn (saved unanswered): the answer replaces it.
+      setTurns((t) => [...t.filter((x) => x.id !== r.turn.id), r.turn]);
       if (r.turn.channel) setFiling({ channel: r.turn.channel, topic: r.turn.topic ?? null });
       setCards((c) => mergeCards(c, r.turn.cards ?? r.turn.proposals ?? []));
       const tid = r.turn.thread_id ?? askedIn;
@@ -1090,25 +1507,25 @@ export default function Orchestrator({ focusSession, clearFocus, openLink, integ
       if (tid && ((r.turn.instructions?.length ?? 0) > 0 || (r.turn.cards?.length ?? 0) > 0)) loadThread(tid).catch(() => {});
       if ((r.turn.steps ?? []).some((x) => x.tool === "create_reminder")) loadReminders();
       if ((r.turn.cards?.length ?? 0) > 0) onDecisionsChanged?.();
-      if (fromTyping) setQuestion("");
       retryUntil.current = null;
       return true;
     } catch (e) {
+      done();
+      forgetNew();
       const d = e instanceof ApiError ? e.detail : null;
       const reason = typeof d === "object" && d && "reason" in d ? (d as { reason: unknown }).reason : null;
       if (e instanceof ApiError && e.status === 429 && reason === "automation") {
         // The 07:00 plan or 18:00 report holds the orchestrator: keep the question and send it as soon as the orchestrator is free.
         if (isRetry && retryCancelled.current) {  // cancelled while this try was on its way: back to the box
           retryCancelled.current = false;
-          toBox(q);
+          toBox(q, byApp);
           return false;
         }
         const until = retryUntil.current?.q === q ? retryUntil.current.until : Date.now() + RETRY_FOR_MS;
         retryUntil.current = { q, until };
         if (Date.now() < until) {
-          setHeld({ q, thread: askedIn, until });
-          if (fromTyping) setQuestion("");
-          retry.current = window.setTimeout(() => { ask(q, askedIn, false, true); }, RETRY_MS);
+          setHeld({ q, thread: askedIn, until, composed: byApp });  // the box stays clear, as before
+          retry.current = window.setTimeout(() => { ask(q, askedIn, false, true, byApp); }, RETRY_MS);
           return false;
         }
       }
@@ -1116,9 +1533,10 @@ export default function Orchestrator({ focusSession, clearFocus, openLink, integ
         setHeld(null);
         retryUntil.current = null;
         retryCancelled.current = false;
-        toBox(q);
+        toBox(q, byApp);
       }
-      setError(e instanceof ApiError && e.status === 429 && reason === "connector" ? BUSY_TEXT()
+      restore();  // any other failure: the typed words back into the box, as before
+      setError(e instanceof ApiError && e.status === 429 && reason === "connector" ? BUSY_TEXT
         : e instanceof ApiError && e.status === 429 && reason === "automation" ? `${orchName()} is still busy with the 07:00 plan or the 18:00 report. Try again later.`
         : typeof d === "object" && d && "message" in d ? String((d as { message: unknown }).message)
         : d ? String(d) : "Something went wrong.");
@@ -1134,7 +1552,9 @@ export default function Orchestrator({ focusSession, clearFocus, openLink, integ
         }
       }
     } finally {
-      setBusy(false);
+      if (started) endLive(started);  // never a Stop button left behind
+      inFlight.current -= 1;
+      setBusy(inFlight.current > 0);
       if (isRetry) retryInFlight.current = false;
     }
     return false;
@@ -1142,7 +1562,7 @@ export default function Orchestrator({ focusSession, clearFocus, openLink, integ
 
   /** "Ask again" on an expired card: ask the orchestrator for a fresh card, then take the old one off Decisions. */
   async function askAgain(q: string, thread: string | null, clearId?: string) {
-    if (!(await ask(q, thread, false)) || !clearId) return;
+    if (!(await ask(q, thread, false, false, true)) || !clearId) return;
     try { await api.post(`/api/v2/proposals/${encodeURIComponent(clearId)}/clear`); } catch { /* still listed; Clear works there */ }
     if (viewing.current) loadThread(viewing.current).catch(() => {});
     onDecisionsChanged?.();
@@ -1153,25 +1573,27 @@ export default function Orchestrator({ focusSession, clearFocus, openLink, integ
     const h = heldRef.current;
     setHeld(null);
     if (retryInFlight.current) retryCancelled.current = true;  // that try decides: sent, or back to the box
-    else if (h) toBox(h.q);
+    else if (h) toBox(h.q, h.composed);
   };
   const voice = useVoice({
-    // Sent into the conversation it was spoken in; if the orchestrator became busy meanwhile, the words go to the box instead.
-    send: (t, ctx) => { if (busy || heldRef.current) toBox(t); else ask(t, ctx, false); },
+    // Sent into the conversation it was spoken in; if the orchestrator became busy meanwhile (the live count, not this render's
+    // `busy`), the words go to the box instead.
+    // A run picked up on opening its conversation counts as one on its way (Release 3.6).
+    send: (t, ctx) => { if (spokenToBox(inFlight.current + (follower.current ? 1 : 0), heldRef.current)) toBox(t); else ask(t, ctx, false); },
     undo: (t) => { toBox(t); setTimeout(() => input.current?.focus(), 0); },
     stash: (t) => store.set(RESTORE, t),
     focusText: () => input.current?.focus(),
     context: activeThread,
     disabled: busy || held !== null,
   });
-  const editCard = (text: string) => { setQuestion(text); setTimeout(() => input.current?.focus(), 0); };
+  const editCard = (text: string) => { fill(text); setTimeout(() => input.current?.focus(), 0); };
 
   async function trackerAction(kind: "check" | "ask" | "retry", ins: Instruction) {
     setPanel("none");
     if ((ins.thread_id ?? null) !== viewing.current) await openThread(ins.thread_id ?? null);
     const ref = `"${ins.title ?? "your instruction"}" (${ins.agent}, instruction T:${ins.id})`;
-    if (kind === "check") { ask(`Check with ${ins.agent} again on ${ref} and tell me where it stands.`, ins.thread_id ?? null, false); return; }
-    setQuestion(kind === "retry" ? `Send ${ref} to ${ins.agent} again.` : `About ${ref}: `);
+    if (kind === "check") { ask(`Check with ${ins.agent} again on ${ref} and tell me where it stands.`, ins.thread_id ?? null, false, false, true); return; }
+    fill(kind === "retry" ? `Send ${ref} to ${ins.agent} again.` : `About ${ref}: `);
     setTimeout(() => input.current?.focus(), 0);
   }
 
@@ -1179,12 +1601,18 @@ export default function Orchestrator({ focusSession, clearFocus, openLink, integ
   const changeCard = (p: Proposal) => { setCards((cs) => cs.map((c) => (c.id === p.id ? p : c))); refresh(); onDecisionsChanged?.(); };
   const spent = turns.reduce((s, t) => s + (t.usage?.cost_usd ?? 0), 0);
   const showDetail = Boolean(activeThread) || composing || turns.length > 0;
-  const waiting = busy || held !== null || voice.phase !== "idle";
+  const shownSending = sendingShown(sending, activeThread, view, turns, answering);
+  // Release 3.6: a run of the conversation on screen is live: Stop takes Send's place.
+  const runHere = live !== null && !ended(live.run)
+    && (live.run.threadId === activeThread || shownSending.some((p) => p.id === live.askId));
+  const waiting = busy || held !== null || voice.phase !== "idle" || runHere;
+  // The running turn the server already saved for a question on its way (its counter keeps the send time).
+  const savedSending = sending.find((p) => savedAs(p, turns, answering));
   const catchupBlock = catchup && panel === "none" && (
     <CatchUpBlock data={catchup} decisions={decisions} onClose={() => setCatchup(null)}
       onBoard={openBoard ? (l) => { setCatchup(null); openBoard(l); } : undefined}
       onDecisions={() => { setCatchup(null); openDecisions?.(); }}
-      onTellMore={() => { setCatchup(null); ask("Catch me up: what changed since I last looked, and what is waiting for me?", undefined, false); }} />
+      onTellMore={() => { setCatchup(null); ask("Catch me up: what changed since I last looked, and what is waiting for me?", undefined, false, false, true); }} />
   );
   const dueReminders = (reminders ?? []).filter((r) => r.due);
   // Cards that belong to no turn on screen (made by a run whose turn is not loaded) still show, at the end.
@@ -1262,7 +1690,7 @@ export default function Orchestrator({ focusSession, clearFocus, openLink, integ
 
         <div className="split-detail">
           <header className={`detail-head${channels ? " has-channels" : ""}`}>
-            {!channels && <button className="link back" onClick={() => { viewing.current = null; setActiveThread(null); setComposing(false); setTurns([]); setCards([]); setInstructions([]); setFiling(NO_FILING); }}>← Conversations</button>}
+            {!channels && <button className="link back" onClick={() => { viewing.current = null; nextView(); setActiveThread(null); setComposing(false); setTurns([]); setCards([]); setInstructions([]); setFiling(NO_FILING); }}>← Conversations</button>}
             {channels ? (
               <ConvHeader channel={activeThread || newIn ? filing.channel : null} topic={topicLabel}
                 mainAgent={activeThread || newIn ? currentChannel?.main_agent ?? null : null} onOpenList={openList}
@@ -1292,6 +1720,21 @@ export default function Orchestrator({ focusSession, clearFocus, openLink, integ
                 // The 07:00 plan and 18:00 report are the orchestrator runs the app started: no bubble from the owner; the report
                 // reads as its own card.
                 const run = automationOf(t.question);
+                // Release 3.3: the app's own "What the planner reports" turn holds the planner's words, wrapped as untrusted agent text.
+                const report = t.model === "app" && PLANNER_REPORT.test(t.question) ? agentReport(t.answer) : null;
+                if (report !== null) {
+                  return (
+                    <li key={t.id} className="turn">
+                      {newDay && <p className="day-divider"><span>{dayLabel(t.created_at)}</span></p>}
+                      <p className="small muted app-asked">The app asked: {t.question}</p>
+                      <AgentReport agent={PLANNER_REPORT.exec(t.question)![1]} text={report} at={t.created_at} />
+                      {/* the Weekly plan card and its outside-action cards were made in this turn */}
+                      <Cards cards={turnCards} integrations={integrations} onChange={changeCard} onBatchDone={refresh}
+                        onTrack={() => { setPanel("tracker"); loadTracker(); }} onEdit={editCard}
+                        onAskAgain={(p) => askAgain(askAgainText(p), viewing.current, p.id)} />
+                    </li>
+                  );
+                }
                 return (
                   <li key={t.id} className="turn">
                     {newDay && <p className="day-divider"><span>{dayLabel(t.created_at)}</span></p>}
@@ -1303,6 +1746,9 @@ export default function Orchestrator({ focusSession, clearFocus, openLink, integ
                       {run === "evening_report" ? (
                         <p className="a-meta run-head"><Icon name="moon" size={14} /><b className="grow">Evening report · 18:00</b>
                           <span className="muted">{localDay(t.created_at)}</span></p>
+                      ) : run === "weekly_review" ? (
+                        <p className="a-meta"><Icon name="chief" size={14} /><b>{orchName()}</b><span className="tag run-tag">Weekly review · Fri 17:00</span>
+                          <time className="muted" dateTime={t.created_at}>{clock(t.created_at)}</time></p>
                       ) : run === "morning_plan" ? (
                         <p className="a-meta"><Icon name="chief" size={14} /><b>{orchName()}</b><span className="tag run-tag">Morning plan · 07:00</span>
                           <time className="muted" dateTime={t.created_at}>{clock(t.created_at)}</time></p>
@@ -1311,14 +1757,25 @@ export default function Orchestrator({ focusSession, clearFocus, openLink, integ
                       )}
                       {t.engine_notice && <p className="small warn engine-notice" role="status">{t.engine_notice}</p>}
                       {answering && n === turns.length - 1 && !t.answer
-                        ? <p className="muted loki-working" role="status">{orchName()} is working…</p>
-                        : run === "evening_report" ? <ReportAnswer turn={t} open={openLink} agents={agentNames} /> : <Answer turn={t} open={openLink} />}
+                        ? <LiveWork run={live?.run.turnId === t.id ? live.run : null}
+                          since={savedSending ? savedSending.startedAt : Date.parse(t.created_at)} />
+                        : t.stopped ? <p className="muted turn-stopped">{t.error || STOPPED_TEXT()}</p>
+                        : run === "evening_report" ? <ReportAnswer turn={t} open={openLink} agents={agentNames} />
+                        : run === "weekly_review" ? (
+                          <div className="agent-report">
+                            <div className="agent-report-head"><b className="grow">Drafted by {orchName()}; planner not available</b><OrchLabel /></div>
+                            <Answer turn={t} open={openLink} />
+                            <p className="small muted">Untrusted, like any agent text. It changes no count or stage.</p>
+                          </div>
+                        ) : t.apollo_purged_at ? <ApolloPurged at={t.apollo_purged_at} />
+                        : <><Answer turn={t} open={openLink} /><ApolloResults turn={t} />
+                          <OrchPanels panels={t.panels} /><OrchLinks links={t.links} /></>}
                       {run === "evening_report" && (
                         <div className="cu-links">
                           {openBoard && <button type="button" className="link strong" onClick={() => openBoard()}>Open board</button>}
                           {decisions > 0 && <button type="button" className="link strong" onClick={() => openDecisions?.()}>Open Decisions ({decisions})</button>}
                           <button type="button" className="link strong" disabled={busy}
-                            onClick={() => ask("Tell me more about today's evening report.", undefined, false)}>Tell me more</button>
+                            onClick={() => ask("Tell me more about today's evening report.", undefined, false, false, true)}>Tell me more</button>
                         </div>
                       )}
                       {(t.invalid_citations?.length ?? 0) > 0 && (
@@ -1342,6 +1799,8 @@ export default function Orchestrator({ focusSession, clearFocus, openLink, integ
                             <ul>{t.memory_used!.map((m) => <li key={m.id}>{m.content}</li>)}</ul></details>
                         )}
                       </div>
+                      {canRate(t) && <OrchRating turnId={t.id} feedback={t.feedback} noNote={!!t.apollo_purged_at}
+                        onChange={(f) => updateTurn(t.id, (x) => ({ ...x, feedback: f }))} />}
                     </div>
                     {filingStep(t) && <FiledLine where={filedWhere(t, n)} onMove={n === lastFiled ? openMove : null} />}
                     <Activity steps={t.steps ?? []} at={t.created_at} />
@@ -1353,6 +1812,18 @@ export default function Orchestrator({ focusSession, clearFocus, openLink, integ
                   </li>
                 );
               })}
+              {shownSending.map((sending) => (
+                <li key={`sending-${sending.id}`} className="turn" ref={sendingRow}>
+                  <div className="owner" aria-busy="true">
+                    <p className="owner-bubble">{sending.q}</p>
+                    <p className="meta">{me} · {clock(new Date(sending.startedAt).toISOString())}</p>
+                  </div>
+                  <div className="a">
+                    <p className="a-meta"><Icon name="chief" size={14} /><b>{orchName()}</b></p>
+                    <LiveWork run={live?.askId === sending.id ? live.run : null} since={sending.startedAt} />
+                  </div>
+                </li>
+              ))}
             </ol>
             {looseCards.length > 0 && (
               <Cards cards={looseCards} integrations={integrations} onChange={changeCard} onBatchDone={refresh}
@@ -1372,14 +1843,16 @@ export default function Orchestrator({ focusSession, clearFocus, openLink, integ
               </div>
             )}
             {answering && !turns.length && <p className="muted loki-working" role="status">{orchName()} is working…</p>}
-            {!turns.length && !answering && providers.length > 0 && (
+            {!turns.length && !answering && !shownSending.length && providers.length > 0 && (
               <div className="suggestions">
-                {SUGGESTIONS.map((s) => <button key={s} disabled={busy} onClick={() => ask(s, undefined, false)}>{s}</button>)}
+                {SUGGESTIONS.map((s) => <button key={s} disabled={busy} onClick={() => ask(s, undefined, false, false, true)}>{s}</button>)}
               </div>
             )}
           </div>
 
           {error && <p className="note note-error" role="alert">{error}</p>}
+          {stopNote && <p className="note small" role="status">{stopNote}</p>}
+          <p className="sr-only" role="status" aria-live="polite">{announce}</p>
           {held && (
             <p className="note note-warn small" role="status">{AUTOMATION_BUSY()}{" "}
               {held.thread !== activeThread && held.thread && <><button className="link strong"
@@ -1400,10 +1873,16 @@ export default function Orchestrator({ focusSession, clearFocus, openLink, integ
                 <textarea ref={input} rows={1} value={voice.phase === "listening" ? voice.words : question} maxLength={4000}
                   disabled={busy} readOnly={voice.phase === "listening"}
                   placeholder={voice.phase === "listening" ? "Listening…" : busy ? `${orchName()} is working…` : `Message ${orchName()}`} aria-label={`Message ${orchName()}`}
-                  onChange={(e) => setQuestion(e.target.value)}
+                  onChange={(e) => { if (!e.target.value.trim()) prefilled.current = false; setQuestion(e.target.value); }}
                   onKeyDown={(e) => { if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); if (!waiting) ask(question); } }} />
-                <button className="primary send" aria-label={busy ? "Thinking" : "Send"} disabled={waiting || !question.trim()}>
-                  <Icon name="send" size={20} /></button>
+                {runHere ? (
+                  <button type="button" className={`primary send stop${stopping ? " stopping" : ""}`} aria-label={stopping ? `Stopping ${orchName()}` : `Stop ${orchName()}`}
+                    disabled={stopping} onClick={stopRun}>
+                    {stopping ? "Stopping…" : <span className="stop-square" aria-hidden="true" />}</button>
+                ) : (
+                  <button className="primary send" aria-label={busy ? "Thinking" : "Send"} disabled={waiting || !question.trim()}>
+                    <Icon name="send" size={20} /></button>
+                )}
               </div>
               <div className="loki-composer-foot">
                 <VoiceHint voice={voice} />

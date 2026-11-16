@@ -46,6 +46,7 @@ assert.deepEqual(lineDiff("", "x").filter((l) => l.op !== "same").map((l) => l.o
 assert.equal(automationOf("This is the unattended 18:00 evening report run (quiet day)"), "evening_report");
 assert.equal(automationOf("This is the unattended 07:00 morning plan run on Tue"), "morning_plan");
 assert.equal(automationOf("What changed?"), null);
+assert.equal(automationOf("This is the unattended Friday 17:00 weekly review run for the week of Mon 9 Nov 2026; Owner"), "weekly_review");
 // local calendar day words: 23:30 UTC on the 10th is already the 11th in local.
 assert.equal(localDayWord(M(11, 11, 7, 30), M(11, 11, 9)), "today");
 assert.equal(localDayWord(M(11, 10, 23, 59), M(11, 11, 0, 30)), "yesterday");

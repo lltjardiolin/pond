@@ -1,7 +1,9 @@
 """Documents (release 2): a person's titled markdown documents, with append-only version history and full-text search.
 
 Every function takes a connection and the person's user id first and only ever sees that person's documents; a
-document of someone else, a deleted one or an unknown id is DocumentNotFound. Documents written through the
+document of someone else, a deleted one or an unknown id is DocumentNotFound. Release 3.4: an owner tags a document
+with a venture (set_venture); a member also reads, never changes, the owners' trusted documents of their ventures
+(`shared_ventures` in search, shared_get). Documents written through the
 connector (source claude, chatgpt or other) or saved from a Chat attachment (source chat) are untrusted; an edit never clears the flag, only mark_mine ("written by me")
 does.
 """
@@ -98,6 +100,7 @@ def _check_source(source) -> str:
 def _out(row: dict, *, body: bool = True) -> dict:
     out = {"id": str(row["id"]), "title": row["title"], "source": row["source"], "untrusted": row["untrusted"],
            "channel_id": str(row["channel_id"]) if row["channel_id"] else None, "version": row["version"],
+           "venture_id": str(row["venture_id"]) if row.get("venture_id") else None,
            "created_at": row["created_at"], "updated_at": row["updated_at"]}
     if body:
         out["body"] = row["body"]
@@ -164,16 +167,18 @@ async def similar(conn, user_id, title: str, *, exclude=None) -> list[dict]:
     return [{"id": str(r["id"]), "title": r["title"], "version": r["version"]} for r in rows]
 
 
-async def create(conn, user_id, *, title, body, source, untrusted: bool, channel_id=None) -> dict:
-    """A new document at version 1, plus `similar`: existing documents with a near-duplicate title."""
+async def create(conn, user_id, *, title, body, source, untrusted: bool, channel_id=None,
+                 outside_sources=()) -> dict:
+    """A new document at version 1, plus `similar`: existing documents with a near-duplicate title.
+    `outside_sources`: the email/Apollo origins of the turn that wrote it (Release 3.4 Task 6 fix round 1)."""
     title, body, source = clean_title(title), _check_body(body), _check_source(source)
     async with conn.transaction():
         channel_id = await _check_channel(conn, user_id, channel_id)
         near = await similar(conn, user_id, title)
         row = await (await conn.execute(
-            """insert into documents (user_id, title, body, source, untrusted, channel_id)
-               values (%s, %s, %s, %s, %s, %s) returning *""",
-            (user_id, title, body, source, bool(untrusted), channel_id))).fetchone()
+            """insert into documents (user_id, title, body, source, untrusted, channel_id, outside_sources)
+               values (%s, %s, %s, %s, %s, %s, %s) returning *""",
+            (user_id, title, body, source, bool(untrusted), channel_id, list(outside_sources)))).fetchone()
         await conn.execute(
             "insert into document_versions (document_id, version, title, body, source) values (%s, 1, %s, %s, %s)",
             (row["id"], title, body, source))
@@ -225,9 +230,7 @@ async def _row(conn, user_id, doc_id) -> dict:
     return row
 
 
-async def get(conn, user_id, doc_id, *, section: int | None = None) -> dict:
-    """The document with its outline; with `section`, `body` is only that section's text (and `section` names it)."""
-    row = await _row(conn, user_id, doc_id)
+def _view(row: dict, section: int | None) -> dict:
     out = {**_out(row), "outline": outline(row["body"])}
     if section is not None:
         head, text = section_of(row["body"], section)
@@ -235,17 +238,71 @@ async def get(conn, user_id, doc_id, *, section: int | None = None) -> dict:
     return out
 
 
+async def get(conn, user_id, doc_id, *, section: int | None = None) -> dict:
+    """The document with its outline; with `section`, `body` is only that section's text (and `section` names it)."""
+    return _view(await _row(conn, user_id, doc_id), section)
+
+
+# An owner's document a member of its venture may read (never change): trusted, tagged with one of their ventures.
+_SHARED = """d.user_id <> %(u)s and not d.untrusted and d.venture_id = any(%(sv)s::uuid[])
+             and exists (select 1 from users o where o.id = d.user_id and o.role = 'owner')"""
+
+
+async def shared_get(conn, user_id, doc_id, venture_ids, *, section: int | None = None) -> dict:
+    """An owner's trusted document tagged with one of `venture_ids` (a member's ventures), read only; `shared` True.
+    DocumentNotFound for anything else."""
+    row = await (await conn.execute(
+        f"select d.* from documents d where d.id = %(id)s and d.deleted_at is null and {_SHARED}",
+        {"id": _doc_id(doc_id), "u": user_id, "sv": list(venture_ids)})).fetchone()
+    if not row:
+        raise DocumentNotFound("document not found")
+    return {**_view(row, section), "shared": True}
+
+
+async def exists(conn, doc_id) -> bool:
+    """Whether a document with this id exists (anyone's, not deleted): a refused read of one is audited."""
+    try:
+        doc_id = _doc_id(doc_id)
+    except DocumentNotFound:
+        return False
+    return bool(await (await conn.execute("select 1 from documents where id = %s and deleted_at is null",
+                                          (doc_id,))).fetchone())
+
+
+async def set_venture(conn, user_id, doc_id, venture_id, *, expected_version: int) -> dict:
+    """Tag the person's document with an active venture (None clears the tag). No new version: the text is the same.
+    VersionConflict when the document moved on since expected_version; ValueError for an unknown or archived
+    venture."""
+    async with conn.transaction():
+        current = await _locked(conn, user_id, doc_id)
+        if current["version"] != expected_version:
+            raise VersionConflict({"current_version": current["version"], "title": current["title"],
+                                   "body": current["body"]})
+        if venture_id is not None and not await (await conn.execute(
+                "select 1 from ventures where id = %s and archived_at is null", (venture_id,))).fetchone():
+            raise ValueError("unknown venture")
+        row = await (await conn.execute("update documents set venture_id = %s where id = %s returning *",
+                                        (venture_id, current["id"]))).fetchone()
+    return _out(row)
+
+
 def _like(query: str) -> str:
     return "%" + query.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
 
 
-async def search(conn, user_id, query: str, *, limit: int = 20, channel_id=None) -> list[dict]:
+async def search(conn, user_id, query: str, *, limit: int = 20, channel_id=None, shared_ventures=None,
+                 ventures=None) -> list[dict]:
     """The person's documents matching `query` (full text over title and body, or a title substring), title matches
-    first; an empty query lists the most recently updated. Results carry a snippet, never the body."""
+    first; an empty query lists the most recently updated. Results carry a snippet, never the body, and `shared`.
+    `shared_ventures` (a member's ventures): owners' trusted documents of those ventures come too, shared True.
+    `ventures` (an owner's saved filter): only the person's documents tagged with one of them."""
     limit = max(1, min(int(limit), SEARCH_MAX))
     query = (query or "").strip()
-    params = {"u": user_id, "c": channel_id, "n": limit, "q": query, "like": _like(query)}
-    scope = "d.user_id = %(u)s and d.deleted_at is null and (%(c)s::uuid is null or d.channel_id = %(c)s)"
+    params = {"u": user_id, "c": channel_id, "n": limit, "q": query, "like": _like(query),
+              "sv": list(shared_ventures or []), "vf": list(ventures) if ventures is not None else None}
+    own = "d.user_id = %(u)s and (%(vf)s::uuid[] is null or d.venture_id = any(%(vf)s))"
+    scope = (f"(({own}) or ({_SHARED})) and d.deleted_at is null "
+             "and (%(c)s::uuid is null or d.channel_id = %(c)s)")
     if not query:
         rows = await (await conn.execute(
             f"""select d.*, left(d.body, {SNIPPET_CHARS}) as snippet from documents d where {scope}
@@ -260,7 +317,7 @@ async def search(conn, user_id, query: str, *, limit: int = 20, channel_id=None)
                 from documents d, q
                 where {scope} and (d.search @@ q.tsq or d.title ilike %(like)s)
                 order by title_hit desc, rank desc, d.updated_at desc limit %(n)s""", params)).fetchall()
-    return [{**_out(r, body=False), "snippet": r["snippet"] or ""} for r in rows]
+    return [{**_out(r, body=False), "snippet": r["snippet"] or "", "shared": r["user_id"] != user_id} for r in rows]
 
 
 async def versions(conn, user_id, doc_id) -> list[dict]:

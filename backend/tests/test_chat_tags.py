@@ -418,7 +418,7 @@ async def test_one_message_in_flight_per_agent(app, client, claude_in, script, o
     assert cmd["state"] == "prepared"
 
 
-async def test_mia_unknown_and_quoted_tags_are_plain_text(app, client, claude_in, script, online):
+async def test_echo_unknown_and_quoted_tags_are_plain_text(app, client, claude_in, script, online):
     cid = await _conv(client)
     before = await _totals(app)
     for text in ("@zed status", "@someone status", "> @wren status", "`@wren status`"):

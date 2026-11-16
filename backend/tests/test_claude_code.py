@@ -1,5 +1,6 @@
 """Release 3.1 Task 2: Claude in Chat with images. A fake `claude` records its argv and stdin and plays back
 --output-format stream-json events; the real CLI never runs in unit tests."""
+import asyncio
 import base64
 import json
 import logging
@@ -19,6 +20,25 @@ args = sys.argv[1:]
 stdin = sys.stdin.read()
 with open(rec, "a") as f:
     f.write(json.dumps({"argv": args, "stdin": stdin, "cwd": os.getcwd(), "home": os.environ.get("HOME")}) + "\n")
+if mode == "play":  # Release 3.6 Task 3: print the scripted events one by one (flushed), with socket calls and hangs
+    import socket, subprocess
+    child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])  # a group member (the bridge)
+    open(rec + ".pid", "w").write(f"{os.getpid()} {child.pid}")
+    for item in json.load(open(rec + ".play")):
+        if "__hang" in item:
+            time.sleep(item["__hang"])
+        elif "__call" in item:
+            s = socket.socket(socket.AF_UNIX)
+            s.connect(os.environ["UACC_TOOLS_SOCK"])
+            s.sendall(json.dumps({"name": item["__call"], "args": item.get("args", {})}).encode() + b"\n")
+            buf = b""
+            while not buf.endswith(b"\n"):
+                buf += s.recv(65536)
+            s.close()
+        else:
+            print(json.dumps(item), flush=True)
+    child.kill()
+    sys.exit(0)
 if mode == "hang":
     open(rec + ".pid", "w").write(str(os.getpid()))
     time.sleep(60)
@@ -86,6 +106,13 @@ def fake(tmp_path, monkeypatch):
     def runs():
         return [json.loads(line) for line in rec.read_text().splitlines()] if rec.exists() else []
     runs.mode = lambda m: Path(str(rec) + ".mode").write_text(m)
+
+    def play(events):
+        Path(str(rec) + ".play").write_text(json.dumps(events))
+        runs.mode("play")
+    runs.play = play
+    runs.rec = rec
+    runs.pids = lambda: [int(x) for x in Path(str(rec) + ".pid").read_text().split()]
     return runs
 
 
@@ -384,3 +411,229 @@ def test_claude_probe_cli_needs_image_and_a_uuid():
     with pytest.raises(SystemExit) as exc:
         claude_probe.main(["--user", "../etc", "--image"])
     assert exc.value.code == 2
+
+
+# --- Release 3.6 Task 3: the orchestrator on Claude runs stream-json and is watched tool by tool --------------------------------
+
+# claude_code.lockdown() as of Release 3.5 (claude_code.py unchanged until Release 3.6 Task 3), computed before Task 3 changed
+# anything, with the two install paths in the hashed argv pinned to placeholders so the value holds in any checkout:
+# `claude_code.BACKEND_DIR = Path("/<backend>"); sys.executable = "/<python>"; claude_code.lockdown()`. Pond's value
+# (the bridge is named after the instance's bridge_name, "pond" in the suite).
+LOCKDOWN_AT_3_5 = "68cfa8d52ee1c1abb1aabb4efb84bd377c95fc59ad3a49190cd87065ee02e4b6"
+# Chat's argv as of Release 3.5 for build_agent_argv("claude-opus-5-5", "SYS", {"mcpServers": {}}) (after the binary)
+CHAT_TAIL = ["--model", "claude-opus-5-5", "--tools", "", "--restricted", "--strict-mcp-config", "--setting-sources",
+             "", "--disable-slash-commands", "--no-session-persistence", "--system-prompt", "SYS", "--mcp-config",
+             '{"mcpServers": {}}', "--allowedTools", "mcp__pond"]
+
+
+def _init(toolset="agent", extra=()):
+    return {"type": "system", "subtype": "init", "mcp_servers": [{"name": "pond"}],
+            "tools": [f"mcp__pond__{n}" for n in sorted(agent_tools.TOOLSETS[toolset])] + list(extra)}
+
+
+def _result(text):
+    return {"type": "result", "subtype": "success", "is_error": False, "result": text, "stop_reason": "end_turn",
+            "usage": {"input_tokens": 3, "output_tokens": 2}, "modelUsage": {}}
+
+
+def _tool_use(name, kind="tool_use", where="assistant"):
+    block = {"type": kind, "id": "toolu_1", "name": name, "input": {}}
+    if where == "assistant":
+        return {"type": "assistant", "message": {"content": [block]}}
+    return {"type": "stream_event", "event": {"type": "content_block_start", "index": 0, "content_block": block}}
+
+
+async def _orch(ctx=None, **kw):
+    return await claude_code.run_agent("claude-opus-5-5", "SYS", [{"role": "user", "content": "earlier"}],
+                                       "Is ORBIT up?", ctx or SimpleNamespace(steps=[]), oauth_token="tok",
+                                       toolset="agent", allowed=agent_tools.TOOLSETS["agent"], live=True, **kw)
+
+
+async def _group_gone(pid, seconds=2.0):
+    import asyncio
+    import os
+    for _ in range(int(seconds / 0.02)):
+        try:
+            os.killpg(pid, 0)
+        except ProcessLookupError:
+            return True
+        await asyncio.sleep(0.02)
+    return False
+
+
+async def test_orchestrator_runs_stream_json_with_its_toolset_allowed(fake, monkeypatch):
+    fake.play([_init(), _result("ORBIT is up.")])
+    out = await _orch()
+    assert out.text == "ORBIT is up." and out.stop_reason == "end_turn"
+    run = fake()[0]
+    argv = run["argv"]
+    assert argv[argv.index("--output-format") + 1] == "stream-json"
+    assert argv[argv.index("--input-format") + 1] == "stream-json"
+    assert "--include-partial-messages" in argv and "--verbose" in argv
+    assert argv[argv.index("--tools") + 1] == "" and argv[argv.index("--allowedTools") + 1] == "mcp__pond"
+    (line,) = run["stdin"].splitlines()
+    (block,) = json.loads(line)["message"]["content"]
+    assert block["type"] == "text" and "<earlier_turns>" in block["text"] and block["text"].endswith("Is ORBIT up?")
+    # Chat's argv (no `live`) is byte for byte what it was, and so is the lock-down hash its image probe pins
+    assert claude_code.build_agent_argv("claude-opus-5-5", "SYS", {"mcpServers": {}})[1:] == [
+        "-p", "--output-format", "json", *CHAT_TAIL]
+    assert claude_code.build_agent_argv("claude-opus-5-5", "SYS", {"mcpServers": {}}, stream=True)[1:] == [
+        "-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose", *CHAT_TAIL]
+    monkeypatch.setattr(claude_code, "BACKEND_DIR", Path("/<backend>"))
+    monkeypatch.setattr(sys, "executable", "/<python>")
+    with_fake = claude_code._base_env
+    monkeypatch.setattr(claude_code, "_base_env", lambda: {k: v for k, v in with_fake().items() if k != "FAKE_RECORD"})
+    assert claude_code.lockdown() == LOCKDOWN_AT_3_5
+    # agent_loop gives the orchestrator live mode and its own tool set on the socket too
+    from uacc import agent_loop
+    seen = {}
+
+    async def run_agent(*a, **kw):
+        seen.update(kw)
+        raise claude_code.ClaudeCodeError("x")
+    monkeypatch.setattr(claude_code, "run_agent", run_agent)
+    ctx = SimpleNamespace(steps=[], via="automation", email=False, chat=None)
+    with pytest.raises(Exception):
+        await agent_loop.run_turn({"kind": "claude_subscription", "model": "claude-opus-5-5"}, None, ctx, [], "q")
+    assert seen["live"] is True and seen["toolset"] == "automation_noemail"
+    assert seen["allowed"] == agent_tools.TOOLSETS["automation_noemail"]
+
+
+@pytest.mark.parametrize("block", [("Bash", "tool_use", "assistant"), ("Bash", "tool_use", "stream_event"),
+                                   ("web_search", "server_tool_use", "assistant"),
+                                   ("web_search", "server_tool_use", "stream_event"),
+                                   ("mcp__other__fetch", "mcp_tool_use", "assistant"),  # fix round 1: any *_tool_use
+                                   ("mcp__other__fetch", "mcp_tool_use", "stream_event")])
+async def test_built_in_tool_use_kills_the_turn_at_once(fake, caplog, block):
+    import time
+    fake.play([_init(), _tool_use(*block), {"__hang": 30}])
+    began = time.monotonic()
+    with caplog.at_level(logging.ERROR, logger="uacc.claude_code"):
+        with pytest.raises(claude_code.LockdownError):
+            await _orch(timeout_s=30)
+    assert time.monotonic() - began < 2  # killed on sight, not at the end of the turn
+    assert "claude lock-down:" in caplog.text and block[0] in caplog.text
+    cli, _child = fake.pids()
+    assert await _group_gone(cli)  # the whole group (the CLI and the child standing in for its bridge)
+    assert not Path(fake()[0]["cwd"]).exists()
+
+
+async def test_a_lockdown_breach_never_falls_back(fake):
+    import time
+
+    from uacc import agent_loop, orchestrator
+    fake.play([_init("agent_noemail"), _tool_use("Bash"), {"__hang": 30}])
+    ctx = SimpleNamespace(steps=[], via=None, email=False, chat=None)
+    began = time.monotonic()
+    with pytest.raises(orchestrator.ProviderError) as info:
+        await agent_loop.run_turn({"kind": "claude_subscription", "model": "claude-opus-5-5"}, "tok", ctx, [], "q")
+    assert info.value.no_backup is True and time.monotonic() - began < 2
+
+
+async def test_init_with_an_extra_tool_is_refused(fake, caplog):
+    fake.play([_init(extra=["Bash"]), {"__hang": 30}])
+    with caplog.at_level(logging.ERROR, logger="uacc.claude_code"):
+        with pytest.raises(claude_code.LockdownError):
+            await asyncio_wait(_orch(timeout_s=30), 2)
+    assert "claude lock-down:" in caplog.text and "Bash" in caplog.text
+    assert await _group_gone(fake.pids()[0])
+
+
+@pytest.mark.parametrize("where", ["assistant", "stream_event"])
+async def test_tool_outside_the_toolset_is_refused(fake, caplog, where):
+    """An Pond tool the bridge does not list for this set (Chat's save_document is never in Orchestrator's)."""
+    assert "save_document" not in agent_tools.TOOLSETS["agent"]
+    fake.play([_init(), _tool_use("mcp__pond__save_document", where=where), {"__hang": 30}])
+    with caplog.at_level(logging.ERROR, logger="uacc.claude_code"):
+        with pytest.raises(claude_code.LockdownError):
+            await asyncio_wait(_orch(timeout_s=30), 2)
+    assert "mcp__pond__save_document" in caplog.text
+    # in the init list too
+    fake.play([_init(extra=["mcp__pond__save_document"]), {"__hang": 30}])
+    with pytest.raises(claude_code.LockdownError):
+        await asyncio_wait(_orch(timeout_s=30), 2)
+
+
+async def test_no_init_event_fails_closed(fake, caplog):
+    fake.play([{"type": "assistant", "message": {"content": [{"type": "text", "text": "hi"}]}}, _result("hi"),
+               {"__hang": 30}])
+    with caplog.at_level(logging.ERROR, logger="uacc.claude_code"):
+        with pytest.raises(claude_code.LockdownError):
+            await asyncio_wait(_orch(timeout_s=30), 2)
+    assert "no init event" in caplog.text
+
+
+async def test_cancelling_a_live_turn_kills_the_group(fake):
+    import asyncio
+    fake.play([_init(), {"__hang": 30}])
+    task = asyncio.create_task(_orch(timeout_s=30))
+    for _ in range(250):
+        if Path(str(fake.rec) + ".pid").exists():
+            break
+        await asyncio.sleep(0.02)
+    await asyncio.sleep(0.2)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    cli, _child = fake.pids()
+    assert await _group_gone(cli)
+    assert not Path(fake()[0]["cwd"]).exists()
+
+
+async def test_a_live_turn_that_hangs_times_out_and_is_killed(fake):
+    fake.play([_init(), {"__hang": 30}])
+    with pytest.raises(claude_code.ClaudeCodeError, match="timed out"):
+        await _orch(timeout_s=1)
+    assert await _group_gone(fake.pids()[0])
+
+
+async def asyncio_wait(coro, seconds):
+    import asyncio
+    return await asyncio.wait_for(coro, seconds)
+
+
+async def test_a_line_over_the_limit_fails_closed(fake, monkeypatch, caplog):
+    """Fix round 1: a stdout line too long to read was never checked: a lock-down failure (no backup), not a plain
+    one."""
+    from uacc import agent_loop, orchestrator
+    monkeypatch.setattr(claude_code, "LINE_LIMIT", 4096)
+    big = {"type": "assistant", "message": {"content": [{"type": "text", "text": "x" * 10000}]}}
+    fake.play([_init("agent_noemail"), big, {"__hang": 30}])
+    ctx = SimpleNamespace(steps=[], via=None, email=False, chat=None)
+    with caplog.at_level(logging.ERROR, logger="uacc.claude_code"):
+        with pytest.raises(orchestrator.ProviderError) as info:
+            await asyncio_wait(agent_loop.run_turn({"kind": "claude_subscription", "model": "claude-opus-5-5"}, "tok",
+                                                   ctx, [], "q"), 5)
+    assert info.value.no_backup is True and "could not be checked" in str(info.value)
+    assert "claude lock-down:" in caplog.text
+    assert await _group_gone(fake.pids()[0])
+
+
+async def test_watched_run_writes_the_prompt_while_it_reads(tmp_path, monkeypatch):
+    """Final fix M5: a CLI that prints more than a pipe buffer before reading its prompt does not deadlock the
+    watched runner (stdin is written beside the stdout reader, as communicate() did)."""
+    script = tmp_path / "chatty.py"
+    script.write_text(
+        "import json, sys\n"
+        "for i in range(3000):\n"
+        "    print(json.dumps({'type': 'noise', 'i': i, 'pad': 'x' * 100}), flush=True)\n"
+        "got = sys.stdin.read()\n"
+        "print(json.dumps({'type': 'result', 'chars': len(got)}), flush=True)\n")
+    monkeypatch.setattr(claude_code, "LINE_LIMIT", 65536)  # the reader buffers little: the pipes fill as they would
+    events = []
+    out, _ = await claude_code._run_cli([sys.executable, str(script)], {"PATH": "/usr/bin:/bin"}, str(tmp_path),
+                                        b"p" * 300_000, timeout_s=5, watch=events.append)
+    assert events[-1] == {"type": "result", "chars": 300_000} and len(events) == 3001
+    assert out.count(b"\n") == 3001
+
+
+async def test_watched_run_ends_even_with_output_unread(tmp_path, monkeypatch):
+    """Final fix M5: when the reader stops early (here an over-limit line, failed closed) the CLI is killed and the
+    runner returns, though megabytes sit unread on stdout: the rest is read away so the pipe closes and wait()
+    returns (before, it waited forever on the paused pipe)."""
+    script = tmp_path / "flood.py"
+    script.write_text("import sys, time\nsys.stdout.write('x' * 2_000_000)\nsys.stdout.flush()\ntime.sleep(60)\n")
+    monkeypatch.setattr(claude_code, "LINE_LIMIT", 65536)
+    with pytest.raises(claude_code.LockdownError):
+        await asyncio.wait_for(claude_code._run_cli([sys.executable, str(script)], {"PATH": "/usr/bin:/bin"},
+                                                    str(tmp_path), b"p", timeout_s=30, watch=lambda e: None), 15)

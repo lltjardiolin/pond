@@ -1,7 +1,7 @@
 """/api/v2/proposals: orchestrator cards -> owner approval (one tap) -> task for a main agent.
 
 Rules: new session per task, one-time nonce, 24 h expiry. Approval is a tap in the signed-in session (the passkey
-sign-in is the per-session check, owner decision 2026-11-08); a passkey added in the last 24 h cannot approve
+sign-in is the per-session check, owner decision); a passkey added in the last 24 h cannot approve
 (devices.approve_after). At most 30 card approvals per person a day. One card or orchestrator instruction is in
 flight per agent: further ones wait in the worker queue, they are not refused. Nothing is dispatched without approval.
 
@@ -10,8 +10,12 @@ approved by the function registered for them in APPROVERS (register_approver: em
 morning_plan in Task 5); a kind without one is refused with 409, and `reminder` is never approvable (Done/Snooze).
 `playbook` (uacc.playbooks.approve) makes the card's version the agent's active playbook; `morning_plan`
 (uacc.daily_runs.approve_plan, body may carry per-agent edits in "agents") sends one combined message per agent.
+`weekly_plan` (Release 3.3, uacc.weekly.approve_card, body may carry per-venture edits in "ventures") makes the
+card's plans the active weekly plans and sends nothing.
 `email_send` (Task 4) is approved by _approve_email_send: a tainted card needs {"confirm": true} (409
 {"detail": {"confirm_required": true, "message"}} otherwise); the approval queues one signed send_email job.
+Release 3.7: an open agent_message card of an agent in several ventures can be set to one of them or to Shared
+(PATCH /{id}/venture, nonce-checked); approval uses the stored venture and checks it again.
 Snooze hides a card from Decisions until then; it does not move its 24 h expiry, so a card snoozed past expiry comes
 back expired ("Expired: ask again") and can never be approved.
 """
@@ -27,7 +31,7 @@ from pydantic import BaseModel, Field, StrictBool
 from .. import audit, dispatch_sig, policy, reminders, vault
 from ..auth import Principal
 from ..worker import enqueue
-from .deps import current_principal, owner
+from .deps import owner
 from .. import instance
 
 log = logging.getLogger("uacc.proposals")
@@ -45,16 +49,29 @@ class NonceIn(BaseModel):
 class PlanEditIn(BaseModel):
     """Task 5: the owner's edit of one agent's items on a morning plan card (an empty list sends that agent nothing)."""
     agent_key: str = Field(min_length=3, max_length=200)
+    venture_id: UUID | None = None  # Release 3.7 Task 5: which of a shared agent's per-venture entries
+    items: list[Annotated[str, Field(max_length=500)]] = Field(max_length=10)
+
+
+class WeeklyEditIn(BaseModel):
+    """Release 3.3: the owner's edit of one venture's items on a weekly_plan card (an empty list makes no plan for it)."""
+    venture_id: UUID
     items: list[Annotated[str, Field(max_length=500)]] = Field(max_length=10)
 
 
 class ApproveIn(NonceIn):
     confirm: StrictBool = False  # a real JSON boolean (no "yes"/1 coercion); the second tap some kinds need (Task 4: a tainted Send card); agent_message ignores it
     agents: list[PlanEditIn] | None = Field(default=None, max_length=20)  # morning_plan only: per-agent edits
+    ventures: list[WeeklyEditIn] | None = Field(default=None, max_length=50)  # weekly_plan only: per-venture edits
 
 
 class BatchApproveIn(BaseModel):
     nonces: dict[UUID, Annotated[str, Field(min_length=16, max_length=100)]] = Field(max_length=50)
+
+
+class VentureIn(NonceIn):
+    """Release 3.7 (spec Part 1): the venture a shared agent's open card is for; null = Shared."""
+    venture_id: UUID | None
 
 
 class SnoozeIn(BaseModel):
@@ -88,22 +105,46 @@ def _out(p: dict) -> dict:
             "task_id": str(p["task_id"]) if p["task_id"] else None, "created_at": p["created_at"],
             "snoozed_until": snoozed_until, "snoozed": bool(snoozed_until and snoozed_until > now),
             "ask_again": again, "label": ASK_AGAIN if again else None,
+            # Release 3.7: the venture the card's task is for (null: Shared, or the agent's single venture) and, from
+            # with_venture_options, its title and the agent's ventures now (the "For: <venture>" picker).
+            "venture_id": str(p["venture_id"]) if p.get("venture_id") else None,
+            "venture_title": p.get("venture_title"), "venture_options": p.get("venture_options") or [],
             # Shown back only to the owner, only while open; approving still needs the signed-in session.
             "nonce": vault.decrypt(p["nonce_ciphertext"]) if p["status"] == "proposed" else None}
 
 
+async def with_venture_options(conn, rows: list[dict]) -> list[dict]:
+    """Release 3.7 (spec Part 1): card rows with `venture_title` (the stored venture's title, archived or not) and, for
+    an agent_message card, `venture_options` (the agent's active ventures as {id, title}, in position order), read in
+    one query; _out shows both. Other kinds get no options."""
+    if not rows:
+        return rows
+    vs = await (await conn.execute(
+        "select id, title, agent_keys, archived_at from ventures order by position, created_at")).fetchall()
+    titles = {v["id"]: v["title"] for v in vs}
+    out = []
+    for p in rows:
+        key = f"{p['integration_id']}:{p['profile_key']}" if p.get("integration_id") else None
+        opts = [{"id": str(v["id"]), "title": v["title"]} for v in vs
+                if key and v["archived_at"] is None and key in v["agent_keys"]] \
+            if p.get("kind", "agent_message") == "agent_message" else []
+        out.append({**p, "venture_title": titles.get(p.get("venture_id")), "venture_options": opts})
+    return out
+
+
 @router.get("")
-async def list_proposals(request: Request, principal: Principal = Depends(current_principal)):
+async def list_proposals(request: Request, principal: Principal = Depends(owner)):
     async with request.app.state.pool.connection() as conn:
         await conn.execute("update proposals set status = 'expired' where status = 'proposed' and expires_at <= now()")
         rows = await (await conn.execute(
             "select * from proposals where user_id = %s order by created_at desc limit 50",
             (principal.user_id,))).fetchall()
+        rows = await with_venture_options(conn, rows)
     return {"data": [_out(r) for r in rows]}
 
 
 @router.get("/{proposal_id}")
-async def get_proposal(proposal_id: UUID, request: Request, principal: Principal = Depends(current_principal)):
+async def get_proposal(proposal_id: UUID, request: Request, principal: Principal = Depends(owner)):
     """One of this person's cards with its conversation (thread_id), so a deep link (#orchestrator?card=<id>) opens
     even when no notice names it. Someone else's card or an unknown id is a 404."""
     async with request.app.state.pool.connection() as conn:
@@ -112,6 +153,8 @@ async def get_proposal(proposal_id: UUID, request: Request, principal: Principal
                            (proposal_id, principal.user_id))
         p = await (await conn.execute("select * from proposals where id = %s and user_id = %s",
                                       (proposal_id, principal.user_id))).fetchone()
+        if p:
+            p = (await with_venture_options(conn, [p]))[0]
     if not p:
         raise HTTPException(404, "card not found")
     return {**_out(p), "thread_id": str(p["thread_id"]) if p["thread_id"] else None}
@@ -176,26 +219,91 @@ async def consume_card(conn, principal: Principal, p: dict, task_id: UUID | None
         raise HTTPException(409, "already decided")
 
 
+def card_origins(p: dict) -> list[str]:
+    """A card's email/Apollo origins (from its taint_source), kept on the task it becomes (Task 6 fix round 2)."""
+    from .. import agent_tools  # agent_tools imports the worker and (lazily) this module; keep this import lazy
+
+    return agent_tools.outside_origins((p.get("taint_source") or "").split(", "))
+
+
+async def _outside_hosted_recheck(conn, p: dict, integ: dict) -> None:
+    """Release 3.4 (spec 18.0), at Approve: a card to an agent hosted outside the company is refused (409, the card
+    stays open) when it was written after reading email or Apollo, or when it names a lead as the Leads list is now
+    (one saved since the card was made counts). The worker checks again before the send."""
+    from .. import agent_tools  # agent_tools imports the worker and (lazily) this module; keep this import lazy
+
+    prof = await (await conn.execute("select display_name from profiles where integration_id = %s "
+                                     "and profile_key = %s", (p["integration_id"], p["profile_key"]))).fetchone()
+    name = prof["display_name"] if prof else integ["display_name"]  # the agent's name, as every refusal gives it
+    if agent_tools.outside_taint((p.get("taint_source") or "").split(", ")):
+        raise HTTPException(409, f"{agent_tools.outside_taint_error(name)}; nothing was sent")
+    try:
+        lead = await agent_tools.lead_terms_for(conn, "webhook")
+    except agent_tools.TermsUnreadable:
+        raise HTTPException(409, "the Leads list could not be read, so this card cannot be checked; nothing was "
+                                 "sent") from None
+    if "lead_name" in policy.outside_hosted_violations(f"{p['title']}\n{p['instructions']}", [], lead):
+        raise HTTPException(409, f"this card names a lead, and leads are never sent to {name}, which is hosted "
+                                 "outside the company; nothing was sent")
+
+
+async def _card_venture(conn, p: dict) -> UUID | None:
+    """Release 3.7 (spec Part 1, Review Focus 2): the venture the card's task is for, checked now. The card's venture
+    when the agent is still in it (an agent removed from it since: 409, the card stays open, nothing is stored); a
+    card with none: the agent's single venture, else Shared."""
+    from .. import ventures
+    key = f"{p['integration_id']}:{p['profile_key']}"
+    try:
+        return await ventures.task_venture_id(conn, key, chosen=p.get("venture_id"))
+    except ventures.VentureInvalid:
+        mine = await ventures.ventures_for_agent(conn, key)
+        row = await (await conn.execute("select title from ventures where id = %s", (p["venture_id"],))).fetchone()
+        prof = await (await conn.execute("select display_name from profiles where integration_id = %s "
+                                         "and profile_key = %s", (p["integration_id"], p["profile_key"]))).fetchone()
+        name = prof["display_name"] if prof else p["profile_key"]
+        raise HTTPException(409, f"{name} is no longer in {row['title'] if row else 'the venture'}, the venture this "
+                                 f"card is for ({name}'s ventures: {ventures.titles(mine)}); nothing was sent") from None
+
+
 async def _approve_agent_message(conn, principal: Principal, p: dict, opts: dict) -> dict:
-    """The original card: a message to a company's main agent -> task + signed card command + worker job."""
+    """The original card: a message to a company's main agent -> task + signed card command + worker job.
+    Release 3.7 Task 6: a card of an agent session (round 1, or an outside agent's later round) is approved only while
+    its session runs and is still in the card's round (409 otherwise, nothing sent); the session row is locked before
+    the agent (the order sessions.advance takes them in), and the task joins the session's round."""
+    from .. import sessions  # sessions imports agent_tools, which imports this module lazily
     device_id = principal.device_id
+    try:
+        in_session = await sessions.lock_for_card(conn, p)
+    except sessions.SessionClosed as exc:
+        raise HTTPException(409, str(exc)) from None
     integ = await _check_caps(conn, p)
+    if integ["runtime_kind"] == "webhook":
+        await _outside_hosted_recheck(conn, p, integ)
     chat_conv = p.get("chat_conversation_id")
+    venture_id = await _card_venture(conn, p)
     # Release 3.1 Task 8: a card the owner made by tagging an agent in Chat is a tracked instruction too (its reply is
     # posted back into the conversation), with no orchestrator thread.
     origin = "orchestrator" if p["thread_id"] or chat_conv else "proposal"
     task = await (await conn.execute(
         """insert into tasks (owner_user_id, integration_id, profile_key, goal, title, acceptance,
                               execution_state, verification_status, proposal_id, origin, thread_id,
-                              chat_conversation_id, from_chat)
-           values (%s, %s, %s, %s, %s, '[]', 'queued', 'pending_evidence', %s, %s, %s, %s, %s) returning id""",
+                              chat_conversation_id, from_chat, outside_sources, venture_id, session_id_ref,
+                              session_round, request_kind)
+           values (%s, %s, %s, %s, %s, '[]', 'queued', 'pending_evidence', %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+           returning id""",
         (principal.user_id, p["integration_id"], p["profile_key"], p["instructions"][:500], p["title"],
-         p["id"], origin, p["thread_id"], chat_conv, bool(p.get("from_chat")) or chat_conv is not None))).fetchone()
-    if chat_conv:
-        # Spec 15.6: the owner's own words from Chat go out with the standing TASK footer (drafts, never sends).
+         p["id"], origin, p["thread_id"], chat_conv, bool(p.get("from_chat")) or chat_conv is not None,
+         card_origins(p), venture_id, in_session["session_id"] if in_session else None,
+         in_session["round"] if in_session else None,
+         # final fix: an outside agent's summary card is a 'session_summary' task (session_round null)
+         sessions.SUMMARY_KIND if in_session and in_session.get("summary")
+         else sessions.REQUEST_KIND if in_session and in_session["round"] >= 2 else None))).fetchone()
+    if chat_conv or (p.get("payload") or {}).get("draft_only") is True:
+        # Spec 15.6: the owner's own words from Chat go out with the standing TASK footer (drafts, never sends). Release
+        # 3.3: so does a weekly plan's draft-only outside card (weekly.DRAFT_ONLY: the agent prepares a draft only).
         text = p["instructions"] + policy.TASK_FOOTER
     else:
-        # E3 (owner decision 2026-11-09): a lead email or follow-up card carries its exact draft; say it is approved as is.
+        # E3 (owner decision): a lead email or follow-up card carries its exact draft; say it is approved as is.
         # Fix round 1 (task 14): only for emails and replies, not brief/post/remind.
         draft_send = policy.is_draft_send(p["instructions"])
         text = (policy.DRAFT_APPROVAL_PREFIX if draft_send else "") + p["instructions"] + CARD_FOOTER
@@ -276,7 +384,9 @@ async def _approve_email_send(conn, principal: Principal, p: dict, opts: dict) -
 # it did is rolled back (500). Raise HTTPException to refuse (rolled back too).
 Approver = Callable[[object, Principal, dict, dict], Awaitable[dict]]
 APPROVERS: dict[str, Approver] = {"agent_message": _approve_agent_message, "email_send": _approve_email_send}
-NOT_APPROVABLE = {"reminder": "a reminder is marked done or snoozed, not approved"}
+NOT_APPROVABLE = {"reminder": "a reminder is marked done or snoozed, not approved",
+                  # Release 3.4 Task 7: only entering a key the service accepts approves it (/api/v2/connect/{id}/key)
+                  "connect": "a Connect card is approved by entering the API key on the card, after a passkey check"}
 
 
 # Release 3.2a: called after an approved card's transaction committed (the memory vault's write-through for playbook
@@ -289,7 +399,7 @@ def register_after_approve(kind: str, fn) -> None:
 
 
 def register_approver(kind: str, fn: Approver) -> None:
-    if kind in NOT_APPROVABLE or kind not in ("email_send", "playbook", "morning_plan"):
+    if kind in NOT_APPROVABLE or kind not in ("email_send", "playbook", "morning_plan", "weekly_plan"):
         raise ValueError(f"cards of kind {kind!r} cannot have an approver")
     APPROVERS[kind] = fn
 
@@ -354,6 +464,39 @@ async def approve_batch(batch_id: UUID, body: BatchApproveIn, request: Request, 
     return {"approved": approved, "skipped": skipped, "tasks": tasks}
 
 
+@router.patch("/{proposal_id}/venture")
+async def set_venture(proposal_id: UUID, body: VentureIn, request: Request, principal: Principal = Depends(owner)):
+    """Release 3.7 (spec Part 1): "For: <venture>" on an open agent_message card of a shared agent: one of the
+    agent's ventures now, or null (Shared). Nonce-checked like approval (an open, unexpired card of this person).
+    Also allowed when the card's stored venture is no longer one of the agent's (Review Focus 2: approval refused it,
+    the owner picks again). Approve and Approve all then use the stored value, and approval checks it again."""
+    from .. import ventures
+    async with request.app.state.pool.connection() as conn, conn.transaction():
+        p = await _open_proposal(conn, principal, proposal_id, body.nonce)
+        if p["kind"] != "agent_message" or not p["integration_id"]:
+            raise HTTPException(409, "only a message to an agent has a venture to choose")
+        key = f"{p['integration_id']}:{p['profile_key']}"
+        mine = await ventures.ventures_for_agent(conn, key)
+        stale = p["venture_id"] is not None and str(p["venture_id"]) not in {v["id"] for v in mine}
+        if len(mine) < 2 and not stale:
+            raise HTTPException(409, "this agent is in one venture at most, so its card has no venture to choose")
+        venture_id = None
+        if body.venture_id is not None:
+            try:
+                venture_id = await ventures.task_venture_id(conn, key, chosen=body.venture_id)
+            except ventures.VentureInvalid:
+                raise HTTPException(422, f"that is not one of this agent's ventures ({ventures.titles(mine)})") \
+                    from None
+        p = await (await conn.execute("update proposals set venture_id = %s where id = %s returning *",
+                                      (venture_id, p["id"]))).fetchone()
+        await audit.record(conn, action="proposal.venture", outcome="ok", actor_user_id=principal.user_id,
+                           device_id=principal.device_id, integration_id=p["integration_id"],
+                           profile_key=p["profile_key"], target=str(p["id"]),
+                           detail={"venture_id": str(venture_id) if venture_id else None, "was_stale": stale})
+        p = (await with_venture_options(conn, [p]))[0]
+    return {"ok": True, "card": _out(p)}
+
+
 @router.post("/{proposal_id}/dismiss")
 async def dismiss(proposal_id: UUID, body: NonceIn, request: Request, principal: Principal = Depends(owner)):
     async with request.app.state.pool.connection() as conn, conn.transaction():
@@ -382,6 +525,7 @@ async def snooze(proposal_id: UUID, body: SnoozeIn, request: Request, principal:
             raise HTTPException(409, "this card is no longer open")
         p = await (await conn.execute("update proposals set snoozed_until = %s where id = %s returning *",
                                       (until, p["id"]))).fetchone()
+        p = (await with_venture_options(conn, [p]))[0]
         past = until >= p["expires_at"]
         await audit.record(conn, action="proposal.snooze", outcome="ok", actor_user_id=principal.user_id,
                            device_id=principal.device_id, target=str(p["id"]),

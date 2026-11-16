@@ -3,8 +3,7 @@ import argparse
 import asyncio
 import json
 
-import httpx
-
+from . import outbound
 from .auth import create_bootstrap_token
 from .config import get_settings
 from .connectors.hermes import HermesConnector
@@ -43,7 +42,8 @@ async def _run(cmd: str, arg: str | None = None) -> None:
     await pool.open()
     try:
         print("migrations applied:", await migrate(pool) or "none")
-        integrations = load_config(settings.integrations_file)
+        integrations = load_config(settings.integrations_file, tailnet_suffix=settings.tailnet_suffix,
+                                   webhook_hosts=settings.webhook_hosts)
         await sync_config(pool, integrations)
         if cmd == "init-app-role":
             import secrets as pysecrets
@@ -64,7 +64,7 @@ async def _run(cmd: str, arg: str | None = None) -> None:
             print("One-time bootstrap token (valid 30 min, first passkey only):")
             print(token)
         elif cmd == "probe":
-            async with httpx.AsyncClient(timeout=settings.connector_timeout_seconds) as client:
+            async with outbound.client(settings) as client:  # the agents' address-checked transport
                 hermes, registry = HermesConnector(client), Registry(integrations)
                 for integration_id in registry.integration_ids():
                     print(json.dumps(await probe(pool, registry, hermes, integration_id)))

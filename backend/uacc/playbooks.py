@@ -13,7 +13,8 @@ import uuid
 from fastapi import HTTPException
 
 from . import audit, memvault, policy, vault
-from .agent_tools import ToolError, TurnContext, _agent, _hard_rule_block, load_personal_terms
+from .agent_tools import (ToolError, TurnContext, _agent, _hard_rule_block, lead_terms_for, load_personal_terms,
+                          outside_origins, outside_taint, outside_taint_error, refuse_outside_taint, taint_derived)
 from .api import proposal_routes
 from .worker import card_notice
 from . import instance
@@ -64,6 +65,8 @@ async def read(ctx: TurnContext, args: dict) -> dict:
     key = agent_key(iid, pkey)
     async with ctx.pool.connection() as conn:
         row = await active(conn, ctx.user_id, key)
+    if row:  # Task 6 fix round 1 (I-2): a playbook written after reading email or Apollo keeps that mark
+        taint_derived(ctx, f"{name}'s playbook", row.get("outside_sources"))
     return {"agent": name, "agent_key": key, "playbook": _out(row)}
 
 
@@ -73,6 +76,9 @@ async def propose(ctx: TurnContext, args: dict) -> dict:
     text = clean_text(args["text"])
     key = agent_key(iid, pkey)
     playbook_id = uuid.uuid4()
+    # Release 3.4 (spec 18.0 (3), fix round 1 I-2): a webhook agent's playbook is its standing work, so one written in
+    # a turn that read email or Apollo is refused, as a card would be
+    await refuse_outside_taint(ctx, iid, pkey, name, {"kind": "playbook", "text_chars": len(text)})
     async with ctx.pool.connection() as conn, conn.transaction():
         if blocked := await _hard_rule_block(conn, ctx, iid, pkey, text, {"kind": "playbook", "text_chars": len(text)}):
             return {**blocked, "note": "This playbook carries details that must never go to an agent. No card was "
@@ -93,8 +99,9 @@ async def propose(ctx: TurnContext, args: dict) -> dict:
              vault.encrypt(nonce), f"{name}'s standing daily work: it changes only when you approve",
              ", ".join(ctx.tainted_by) or None, ctx.thread_id))).fetchone()
         await conn.execute(
-            """insert into playbooks (id, user_id, agent_key, text, status, proposal_id)
-               values (%s, %s, %s, %s, 'proposed', %s)""", (playbook_id, ctx.user_id, key, text, card["id"]))
+            """insert into playbooks (id, user_id, agent_key, text, status, proposal_id, outside_sources)
+               values (%s, %s, %s, %s, 'proposed', %s, %s)""",
+            (playbook_id, ctx.user_id, key, text, card["id"], outside_origins(ctx.tainted_by)))
         await card_notice(conn, ctx.user_id, card["id"], ctx.thread_id, "playbook")
         await audit.record(conn, action="playbook.propose", outcome="card", actor_user_id=ctx.user_id,
                            device_id=ctx.device_id, integration_id=iid, profile_key=pkey, target=str(card["id"]),
@@ -130,7 +137,19 @@ async def approve(conn, principal, p: dict, opts: dict) -> dict:
                                  f"ask {instance.orchestrator()} for a new one")
     # the rules again with the terms as they are now (a playbook's items are later sent to the agent)
     terms = await load_personal_terms(conn, p["user_id"])
-    if codes := policy.hard_rule_violations(row["text"], terms):
+    # a webhook agent's playbook also gets the outside_hosted rule, with every lead's name and company (spec 18.0)
+    kind = (await (await conn.execute("select runtime_kind from integrations where id = %s",
+                                      (payload.get("integration_id"),))).fetchone() or {}).get("runtime_kind")
+    if kind == "webhook" and (outside_taint((p.get("taint_source") or "").split(", "))
+                              or outside_origins(row.get("outside_sources"))):
+        raise HTTPException(409, f"{outside_taint_error(payload.get('agent') or 'this agent')}; it was not "
+                                 "approved")
+    try:
+        lead = await lead_terms_for(conn, kind)
+    except ToolError:
+        raise HTTPException(409, "the Leads list could not be read, so this playbook cannot be checked; it was not "
+                                 "approved") from None
+    if codes := policy.agent_rule_violations(kind, row["text"], terms, lead):
         raise HTTPException(409, f"this playbook contains {', '.join(codes)}; it was not approved")
     await conn.execute("update playbooks set status = 'superseded' where user_id = %s and agent_key = %s "
                        "and status = 'active'", (p["user_id"], key))

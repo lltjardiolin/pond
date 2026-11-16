@@ -17,7 +17,18 @@ interrupted run that never acted (`mark_acted` was not called: no orchestrator t
 (MAX_ATTEMPTS = 2 in all); one that had acted is never re-run (it may have made a card or sent a status check) and
 `on_problem(user_id, "interrupted")` is called once (a failure notice). A run that raised is recorded 'failed' and a
 run missed past its cutoff 'missed'; both call `on_problem(user_id, status)` once too (fix round 1, M4). `fn` may return "skipped" (ran, chose not to act);
-anything else is 'ok'.
+"failed" (ran, did not do its job, and gave its own notice: recorded 'failed' without on_problem, Release 3.4 Task
+14); anything else is 'ok'.
+
+Release 3.3: `weekly(name, weekday, "17:00", until_weekday, "12:00", fn, ...)` is the same kind of run once per person
+per local week (Monday-based): due from `weekday at` until `until_weekday until` of that week, its run key the
+date of `weekday` in that week; claim, interrupted, missed (past the cutoff, once) and notice rules as `daily`.
+
+Release 3.5 Task 3: `rerun(name, user_id)` tries today's 'failed' run of a daily job once more (the person's "Try
+again" in Settings -> Automations): only before the cutoff, only while the job is enabled, and at most once a day
+(automation_runs.manual_reruns). One atomic update turns the 'failed' row back into 'running', so two taps start one
+run; the run is the same `_run` task a tick starts, and its key is settled, so a tick never claims it again or marks
+it missed, even when it finishes after the cutoff.
 
 Every job is wrapped: an exception is logged and recorded, and the loop goes on. Daily runs (the orchestrator turns that may
 take minutes) run as their own tasks so they never hold up the interval jobs. `now` is injectable for tests.
@@ -27,7 +38,7 @@ import inspect
 import logging
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
-from datetime import UTC, datetime, time
+from datetime import UTC, date, datetime, time, timedelta
 from uuid import UUID
 
 from psycopg_pool import AsyncConnectionPool
@@ -55,6 +66,26 @@ class _Daily:
     fn: Callable[[UUID], Awaitable[str | None]]
     enabled: Callable[[UUID], bool | Awaitable[bool]]
     on_problem: Callable[[UUID, str], Awaitable[None]] | None = None
+    off_reason: Callable[[UUID], Awaitable[str]] | None = None  # why it is not enabled, for a refused re-run
+    weekday: int | None = None  # a weekly job (Release 3.3): its day (Monday 0) and the cutoff's day of the same week
+    until_weekday: int | None = None
+
+    def run_day(self, today: date) -> date:
+        """The run key's date for the day or week that holds `today`."""
+        if self.weekday is None:
+            return today
+        return today - timedelta(days=today.weekday()) + timedelta(days=self.weekday)
+
+    def window(self, local: datetime) -> tuple[date, bool, bool]:
+        """(run day, due: at or after the run time, past: at or after the cutoff) for local time `local`."""
+        today, wall = local.date(), local.time()
+        if self.weekday is None:
+            return today, wall >= self.at, wall >= self.cutoff
+        run_day = self.run_day(today)
+        naive = local.replace(tzinfo=None)
+        start = datetime.combine(run_day, self.at)
+        end = datetime.combine(run_day + timedelta(days=self.until_weekday - self.weekday), self.cutoff)
+        return run_day, naive >= start, naive >= end
 
 
 async def _active_owners(pool: AsyncConnectionPool) -> list[UUID]:
@@ -75,6 +106,7 @@ class Scheduler:
         self._inflight: set[asyncio.Task] = set()
         self._settled: set[tuple[str, UUID, object]] = set()  # run keys known to be in automation_runs
         self._swept = False  # 'running' rows left by a dead process are marked interrupted on the first check
+        self._sweep_lock = asyncio.Lock()  # one first sweep: rerun() and the first tick never both sweep
 
     def _check_name(self, name: str) -> None:
         if not name or name in self._intervals or name in self._daily:
@@ -88,13 +120,27 @@ class Scheduler:
 
     def daily(self, name: str, at: str, cutoff: str, fn: Callable[[UUID], Awaitable[str | None]], *,
               enabled: Callable[[UUID], bool | Awaitable[bool]],
-              on_problem: Callable[[UUID, str], Awaitable[None]] | None = None) -> None:
-        """`at` and `cutoff` are local HH:MM on the same day; the run window is [at, cutoff)."""
+              on_problem: Callable[[UUID, str], Awaitable[None]] | None = None,
+              off_reason: Callable[[UUID], Awaitable[str]] | None = None) -> None:
+        """`at` and `cutoff` are local HH:MM on the same day; the run window is [at, cutoff). `off_reason(user_id)`
+        (optional) says why enabled() is false, for rerun()'s refusal; without it a re-run says the job is paused."""
         self._check_name(name)
         at_t, cut_t = parse_hhmm(at), parse_hhmm(cutoff)
         if cut_t <= at_t:
             raise ValueError("cutoff must be later than the run time on the same day")
-        self._daily[name] = _Daily(name, at_t, cut_t, fn, enabled, on_problem)
+        self._daily[name] = _Daily(name, at_t, cut_t, fn, enabled, on_problem, off_reason)
+
+    def weekly(self, name: str, weekday: int, at: str, until_weekday: int, until: str,
+               fn: Callable[[UUID], Awaitable[str | None]], *, enabled: Callable[[UUID], bool | Awaitable[bool]],
+               on_problem: Callable[[UUID, str], Awaitable[None]] | None = None) -> None:
+        """Once per person per local week (Monday 0 ... Sunday 6): due from `weekday at` to `until_weekday until`
+        of the same week, e.g. ("weekly_review", 4, "17:00", 6, "12:00") = Friday 17:00 to Sunday 12:00."""
+        self._check_name(name)
+        at_t, cut_t = parse_hhmm(at), parse_hhmm(until)
+        if not (0 <= weekday <= 6 and 0 <= until_weekday <= 6) or (until_weekday, cut_t) <= (weekday, at_t):
+            raise ValueError("a weekly cutoff must come later in the same week than the run time")
+        self._daily[name] = _Daily(name, at_t, cut_t, fn, enabled, on_problem, weekday=weekday,
+                                   until_weekday=until_weekday)
 
     async def tick(self, now: datetime | None = None) -> None:
         now = now or self.now()
@@ -114,16 +160,17 @@ class Scheduler:
 
     async def _tick_daily(self, now: datetime) -> None:
         local = to_local(now)
-        today, wall = local.date(), local.time()
-        if not self._swept:
-            await self._sweep_dead_runs()
-        self._settled = {k for k in self._settled if k[2] >= today}  # past days can never be due again
-        due = [j for j in list(self._daily.values()) if wall >= j.at]
+        await self._sweep_once()
+        # a key from a past day (a weekly job's: a past week) can never be due again
+        self._settled = {k for k in self._settled
+                         if k[0] not in self._daily or k[2] >= self._daily[k[0]].run_day(local.date())}
+        due = [(j, *j.window(local)) for j in list(self._daily.values())]
+        due = [(j, day, past) for j, day, ok, past in due if ok]
         if not due:
             return
         for user_id in await self.users():
-            for job in due:
-                key = (job.name, user_id, today)
+            for job, day, past in due:
+                key = (job.name, user_id, day)
                 if key in self._settled:
                     continue
                 try:
@@ -135,15 +182,66 @@ class Scheduler:
                     continue
                 if not ok:
                     continue  # paused: no row at all (not 'missed')
-                await self._notice_interrupted(job, user_id, today, past_cutoff=wall >= job.cutoff)
-                if wall >= job.cutoff:
-                    await self._mark_missed(job, user_id, today)
+                await self._notice_interrupted(job, user_id, day, past_cutoff=past)
+                if past:
+                    await self._mark_missed(job, user_id, day)
                     continue
-                if await self._claim(job, user_id, today):
-                    task = asyncio.create_task(self._run(job, user_id, today))
+                if await self._claim(job, user_id, day):
+                    task = asyncio.create_task(self._run(job, user_id, day))
                     self._inflight.add(task)
                     task.add_done_callback(self._inflight.discard)
                 self._settled.add(key)
+
+    async def rerun(self, name: str, user_id: UUID, now: datetime | None = None) -> str | None:
+        """Today's 'failed' run of daily job `name` once more (Release 3.5 Task 3). None when the run started, else
+        why not (the person reads it). Before the cutoff only, while enabled(user_id), once per run key."""
+        job = self._daily[name]
+        if job.weekday is not None:
+            raise ValueError("only a daily job can be run again")
+        label = name.replace("_", " ")
+        day, _, past = job.window(to_local(now or self.now()))
+        if past:
+            return f"The {label} can be tried again only before {job.cutoff:%H:%M}."
+        try:
+            ok = job.enabled(user_id)
+            if inspect.isawaitable(ok):
+                ok = await ok
+        except Exception:
+            log.exception("daily job %s: enabled() failed; not run again", name)
+            ok = False
+        if not ok:
+            return await job.off_reason(user_id) if job.off_reason else f"The {label} is paused."
+        await self._sweep_once()  # a 'running' row of a dead process must not look like this run's
+        async with self.pool.connection() as conn:
+            row = await (await conn.execute(
+                """update automation_runs set status = 'running', manual_reruns = manual_reruns + 1,
+                       attempts = attempts + 1, started_at = now(), finished_at = null
+                   where automation = %s and user_id = %s and run_date = %s and status = 'failed'
+                     and manual_reruns < 1
+                   returning automation""", (name, user_id, day))).fetchone()
+            if row is None:
+                had = await (await conn.execute(
+                    "select manual_reruns from automation_runs where automation = %s and user_id = %s "
+                    "and run_date = %s", (name, user_id, day))).fetchone()
+        if row is None:
+            if had and had["manual_reruns"] >= 1:
+                return f"The {label} was already tried again today."
+            return f"Only a failed {label} from today can be tried again."
+        self._settled.add((name, user_id, day))
+        log.info("daily job %s for %s run again on %s", name, user_id, day)
+        task = asyncio.create_task(self._run(job, user_id, day))
+        self._inflight.add(task)
+        task.add_done_callback(self._inflight.discard)
+        return None
+
+    async def _sweep_once(self) -> None:
+        """The first sweep, single-flight: a second caller waits for it, then finds it done and never sweeps a row a
+        re-run has just set 'running'."""
+        if self._swept:
+            return
+        async with self._sweep_lock:
+            if not self._swept:
+                await self._sweep_dead_runs()
 
     async def _sweep_dead_runs(self) -> None:
         """One app process: a 'running' row this instance did not start belongs to a process that died."""
@@ -215,8 +313,8 @@ class Scheduler:
             log.exception("daily job %s for %s failed", job.name, user_id)
             status = "failed"
             await self._problem(job, user_id, "failed")
-        else:
-            status = "skipped" if result == "skipped" else "ok"
+        else:  # "failed": the run said its own notice and did not do its job (Release 3.4 Task 14)
+            status = result if result in ("skipped", "failed") else "ok"
         try:
             await self._finish(job, user_id, day, status)
         except Exception:

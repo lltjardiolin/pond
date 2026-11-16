@@ -1,5 +1,10 @@
 // Thin client for the UACC API. Cookies are httpOnly; the browser never sees an agent key.
 import type { GraphStatus } from "./vaultText.ts";
+import { parseSse, SSE_START, type RunEvent } from "./orchStream.ts";
+import type { OrchLink, OrchPanel } from "./orchLinks.ts";
+import type { ChatSession, SessionNoteMeta, SessionStep } from "./sessionText.ts";
+
+export type { RunEvent } from "./orchStream.ts";
 
 export class ApiError extends Error {
   status: number;
@@ -23,15 +28,43 @@ async function request<T>(method: string, path: string, body?: unknown): Promise
     body: body === undefined ? undefined : JSON.stringify(body),
   });
   const data = await resp.json().catch(() => ({}));
-  if (!resp.ok) {
-    const detail = (data as { detail?: unknown }).detail ?? data;
-    // A step-up request is not a signed-out session: withStepUp asks for the passkey and retries.
-    const stepUpRequired = typeof detail === "object" && detail !== null
-      && (detail as { step_up_required?: boolean }).step_up_required === true;
-    if (resp.status === 401 && !stepUpRequired && !path.startsWith("/api/v2/auth/")) onUnauthorized();
-    throw new ApiError(resp.status, detail);
-  }
+  if (!resp.ok) throw failure(resp.status, data, path);
   return data as T;
+}
+
+/** The ApiError for a refused response (its JSON body `data`), signing out on a 401 that is not a step-up. */
+function failure(status: number, data: unknown, path: string): ApiError {
+  const detail = (data as { detail?: unknown }).detail ?? data;
+  // A step-up request is not a signed-out session: withStepUp asks for the passkey and retries.
+  const stepUpRequired = typeof detail === "object" && detail !== null
+    && (detail as { step_up_required?: boolean }).step_up_required === true;
+  if (status === 401 && !stepUpRequired && !path.startsWith("/api/v2/auth/")) onUnauthorized();
+  return new ApiError(status, detail);
+}
+
+/** Release 3.6: a run's live events (GET, text/event-stream), from `after` on. It ends when the server ends the
+ * response (after the terminal event, or every 30 s: reconnect with the last seq). A refusal throws an ApiError as
+ * `request` does; a dropped connection throws the fetch's own error; `signal` aborts it (an AbortError). */
+async function* stream(path: string, { after = 0, signal }: { after?: number; signal?: AbortSignal } = {}): AsyncGenerator<RunEvent> {
+  const url = `${path}${path.includes("?") ? "&" : "?"}after=${after}`;
+  const resp = await fetch(url, { method: "GET", credentials: "same-origin", cache: "no-store", signal,
+    headers: { accept: "text/event-stream" } });
+  if (!resp.ok) throw failure(resp.status, await resp.json().catch(() => ({})), path);
+  if (!resp.body) return;
+  const reader = resp.body.getReader();
+  const decoder = new TextDecoder();
+  let state = SSE_START;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      const r = parseSse(decoder.decode(value, { stream: true }), state);
+      state = r.state;
+      yield* r.events;
+    }
+  } finally {
+    reader.cancel().catch(() => { /* already closed */ });
+  }
 }
 
 /** One file as multipart field `file`, with upload progress (fetch has none). `abort()` cancels it; the promise then
@@ -66,7 +99,18 @@ export const api = {
   put: <T>(path: string, body?: unknown) => request<T>("PUT", path, body ?? {}),
   patch: <T>(path: string, body?: unknown) => request<T>("PATCH", path, body ?? {}),
   del: <T>(path: string, body?: unknown) => request<T>("DELETE", path, body),
+  stream,
 };
+
+/** Sign out on the server. A 401 means the session was already gone (expired, revoked, the person disabled): the
+ * sign-out is then done all the same. Any other failure is thrown, since the session may still be live. */
+export async function logout(): Promise<void> {
+  try {
+    await api.post("/api/v2/auth/logout");
+  } catch (e) {
+    if (!(e instanceof ApiError && e.status === 401)) throw e;
+  }
+}
 
 export type Connectivity = "unknown" | "online" | "degraded" | "offline" | "auth_error";
 
@@ -88,11 +132,12 @@ export interface Integration {
   send_verified: boolean;
   main_profile: string | null;
   display_name: string;
-  host: string;
-  operator: string;
-  pinned_version: string;
-  observed_version: string | null;
-  connector_version: string;
+  /** Owners only: a member's (and the outside-hosted account's) row carries no host or agent software versions. */
+  host?: string;
+  operator?: string;
+  pinned_version?: string;
+  observed_version?: string | null;
+  connector_version?: string;
   connectivity: Connectivity;
   contract_state: "unknown" | "ok" | "contract_mismatch";
   last_success_at: string | null;
@@ -149,11 +194,15 @@ export interface AuthStatus {
   /** The instance's wall clock and (signed in) the connector address for Claude / ChatGPT. */
   instance?: { utc_offset_minutes: number; timezone_label: string; voice_lang?: string; connector_url: string | null;
     orchestrator_name?: string; orchestrator_tag?: string };
+  /** Release 3.4: an outside-hosted member (a webhook agent's sign-in) gets no Documents, Sessions or Leads. */
+  outside_hosted?: boolean;
 }
 
 export interface Person {
   id: string; display_name: string; role: string; created_at: string; disabled_at: string | null;
   devices: number; last_sign_in: string | null; me: boolean;
+  /** Release 3.4: the person's active ventures (a member's boundary, an owner's own filter) and the webhook agent flag. */
+  venture_ids?: string[]; outside_hosted?: boolean;
   vault_enabled?: boolean; vault_notes?: number;  // Release 3.2a: the person's memory vault
 }
 
@@ -168,7 +217,10 @@ export interface VaultStatus {
   graph?: GraphStatus;
 }
 
-export interface OpenInvite { id: string; display_name: string; created_at: string; expires_at: string; created_by_name: string }
+export interface OpenInvite {
+  id: string; display_name: string; created_at: string; expires_at: string; created_by_name: string;
+  role?: string; venture_ids?: string[]; outside_hosted?: boolean;  // Release 3.4
+}
 
 export interface NewInvite { id: string; code: string; link: string; expires_at: string }
 
@@ -194,7 +246,7 @@ export interface Notice {
 }
 
 /** Card kinds (release 3). `payload` is the kind's signed data: render email cards only from it. */
-export type CardKind = "agent_message" | "email_send" | "playbook" | "morning_plan" | "reminder";
+export type CardKind = "agent_message" | "email_send" | "playbook" | "morning_plan" | "reminder" | "weekly_plan" | "connect";
 
 export interface EmailPayload {
   account_id: string; account_address: string; to: string[]; cc: string[]; bcc: string[]; subject: string; body: string;
@@ -207,11 +259,23 @@ export interface PlaybookPayload {
   base_version: number | null; previous_text: string | null;
 }
 
+/** Release 3.3: a morning plan item that carries an item of the agent's approved weekly plan. */
+export interface WeeklyLink { plan_id: string; n: number; text: string }
 export interface PlanAgent {
   agent_key: string; integration_id: string; profile_key: string; agent: string; playbook_version: number | null;
-  diff_items: { n: number; text: string }[];
+  diff_items: { n: number; text: string; weekly?: WeeklyLink | null }[];
+  /** Release 3.7 Task 5: a shared agent's entry is for one of its ventures (one plan per venture); absent otherwise. */
+  venture_id?: string | null; venture?: string | null;
 }
 export interface MorningPlanPayload { date: string; agents: PlanAgent[]; separate_cards: string[] }
+
+/** Release 3.3: the Weekly plan card (uacc.weekly.make_card). `agent` and `unplanned` are missing on older cards. */
+export interface WeeklyVenture { venture_id: string; title: string; agent?: string | null; plan_id: string; items: { n: number; text: string }[] }
+export interface WeeklyPlanPayload {
+  week_start: string; drafted_by: "planner" | "loki"; ventures: WeeklyVenture[]; separate_cards: string[]; notes: string[];
+  /** Active ventures with no proposed item: the owner may add items for them when approving. */
+  unplanned: { venture_id: string; title: string }[];
+}
 
 export interface Proposal {
   id: string; turn_id: string | null; integration_id: string | null; profile_key: string | null; title: string; instructions: string;
@@ -232,7 +296,12 @@ export interface Proposal {
   age_s?: number; expires_in_s?: number;
   /** Decisions, release 3.1: whether this card's agent can be sent to right now (null: no agent). */
   can_send?: CanSend | null;
+  /** Release 3.7: the venture the card's task is for (null: Shared, or the agent's single venture), its title, and
+   * the agent's active ventures now (agent_message cards; the "For:" picker). */
+  venture_id?: string | null; venture_title?: string | null; venture_options?: VentureOption[];
 }
+
+export interface VentureOption { id: string; title: string }
 
 export interface Decisions { data: Proposal[]; count: number; ask_again: Proposal[]; snoozed?: Proposal[] }
 
@@ -248,7 +317,9 @@ export interface CatchupItem {
   kind: string; id: string; title: string; age_s: number; at?: string; agent?: string | null; thread_id?: string | null;
   card_kind?: CardKind; expires_in_s?: number; source?: string; account?: string; vip?: boolean; untrusted?: boolean;
   /** Release 3.1: who set the status, its label, the server's wording ("Atlas reports done: …") and a board link. */
-  by?: string | null; label?: TrustLabel; line?: string | null; link?: string | null; reason?: string | null;
+  by?: string | null; label?: TrustLabel; line?: string | null; reason?: string | null;
+  /** A board link ("#agents?item=…"), or (release 3.4, stale_leads) {tab: "leads", stale: 5}. */
+  link?: string | { tab: string; stale?: number } | null;
   nudges?: number; n?: number | null; status?: string;
 }
 export interface Catchup { since: string; now: string; changed: CatchupItem[]; waiting: CatchupItem[] }
@@ -265,12 +336,15 @@ export interface Citation {
 }
 
 /** One tool call the orchestrator made during a turn. */
-export interface Step { tool: string; args?: Record<string, unknown>; ok: boolean; summary: string }
+/** preloaded: a read the app made for the turn before the model ran (the 07:00 plan, release 3.4 Task 14). */
+export interface Step { tool: string; args?: Record<string, unknown>; ok: boolean; summary: string; preloaded?: boolean }
 
 export interface MemoryNote { id: string; content: string; status: string; origin?: string; pinned?: boolean; created_at?: string }
 
 export interface Turn {
   id: string; question: string; answer: string; stop_reason: string | null; citations: Citation[];
+  /** "app" for the app's own turns (release 3.3: what the planner reports). */
+  model?: string | null;
   invalid_citations: string[]; evidence_count: number; created_at: string; thread_id?: string;
   usage: { input_tokens?: number; output_tokens?: number; cost_usd?: number | null; served_by?: string; billing?: string };
   steps?: Step[]; cards?: Proposal[]; instructions?: string[];
@@ -281,6 +355,15 @@ export interface Turn {
   channel?: ChannelRef; topic?: string | null;
   /** Release 3.1: the turn ran on Claude because the chosen ChatGPT was unavailable (why, and on which model). */
   engine_notice?: string | null;
+  /** Release 3.4: set when the 24-hour purge replaced this turn's Apollo results with a notice. */
+  apollo_purged_at?: string | null;
+  /** Release 3.6: the owner pressed Stop on this turn (its `error` holds the stopped text; the thread GET only). */
+  stopped?: boolean; error?: string | null;
+  /** Release 3.6 Task 5: the owner's thumbs up (1) or down (-1) and their note, or null when not rated. The orchestrator never sees it. */
+  feedback?: { rating: -1 | 1; note: string | null } | null;
+  /** Release 3.6 Task 6: "take me there" buttons (labels made by the app) and app-drawn panels, from the turn's
+   * show_link/show_panel steps. Absent on older payloads. */
+  links?: OrchLink[]; panels?: OrchPanel[];
 }
 
 /** A channel as a conversation refers to it. */
@@ -340,6 +423,8 @@ export type DocSource = "app" | "loki" | "claude" | "chatgpt" | "other" | "chat"
 export interface DocSummary {
   id: string; title: string; source: DocSource; untrusted: boolean; channel_id: string | null; version: number;
   created_at: string; updated_at: string; snippet?: string;
+  /** Release 3.4: the document's venture tag (an owner sets it), and `shared` for an owner's document a member reads. */
+  venture_id?: string | null; shared?: boolean;
 }
 
 export interface OutlineEntry { index: number; level: number; title: string }
@@ -371,7 +456,7 @@ export interface PendingRequest {
 /** The 409 for a request already answered: how and when (server time). */
 export interface DecidedRequest { message: string; status: "approved" | "denied" | null; decided_at: string | null }
 
-// ---------- Chat (release 2.1): the owner with Claude and ChatGPT on his own sign-ins ----------
+// ---------- Chat (release 2.1): the owner with Claude and ChatGPT on their own sign-ins ----------
 
 export type ChatEngine = "claude" | "chatgpt";
 
@@ -379,6 +464,8 @@ export type ChatEngine = "claude" | "chatgpt";
 export interface ChatConversation {
   id: string; title: string; model_claude: string | null; model_chatgpt: string | null; last_engine: ChatEngine | null;
   notice: string | null; archived: boolean; generating: boolean; created_at: string; updated_at: string; preview?: string | null;
+  /** Release 3.7: the venture this conversation is for (its tags give a shared agent's card that venture). */
+  venture_id?: string | null;
 }
 
 /** A file attached in Chat (release 3.1). Never its text. `summary` is what the engines got ("12 pages", "3 sheets,
@@ -403,19 +490,22 @@ export interface Dispatched {
   kind: "sent" | "card" | "refused" | "asked";
   task_id?: string; request?: string; title?: string; card_id?: string; batch_id?: string; effect?: string;
   reason?: string; can_send?: CanSend; waiting?: string | null; thread_id?: string; link?: string; cut?: number;
+  /** Release 3.7: the agent session this tag started (round 1). */
+  session_id?: string;
 }
 
-/** A tag inside a message that is not the owner's: a chip that only prefills his composer. */
+/** A tag inside a message that is not the owner's: a chip that only prefills their composer. */
 export interface InertTag { tag: string; name: string; prefill: string }
 
-export type ChatRole = "owner" | ChatEngine | "agent" | "loki";
+/** Release 3.7: "session" is a round marker or a session note, written by the app (never routed). */
+export type ChatRole = "owner" | ChatEngine | "agent" | "loki" | "session";
 
 export interface ChatMessage {
   id: string; role: ChatRole; label: string; model: string | null; text: string;
   status: "done" | "generating" | "stopped" | "error"; error: string | null;
   error_kind: "signed_out" | "limit" | "timeout" | "failed" | null; handoff_depth: number; created_at: string;
   /** How many characters Send to the orchestrator would leave out (the orchestrator's question limit); 0 when the whole reply fits. For a
-   * The owner message that asked the orchestrator: how much of his question was left out. */
+   * The owner message that asked the orchestrator: how much of their question was left out. */
   loki_cut?: number;
   attachments?: ChatAttachment[];
   /** Release 3.1 tags: who it is from, whether it is outside text, and the inert tag chips in it. */
@@ -432,6 +522,9 @@ export interface ChatMessage {
     /** The model that answered (e.g. claude-opus-5-5), for "the orchestrator · Claude Opus 5.5". */
     model?: string | null;
   };
+  /** Release 3.7: an agent's reply to a session round ({session_id, round}); a session note's meta (role "session");
+   * a session's wrap-up on an orchestrator message ({session_id, kind: "wrapup", steps}). */
+  session?: SessionNoteMeta | { session_id: string; round: number } | { session_id: string; kind: "wrapup"; steps: SessionStep[] };
 }
 
 /** Open text: exactly what the engines read from a file (JSON, shown as plain text). */
@@ -440,6 +533,10 @@ export interface AttachmentText { id: string; name: string; kind: AttachmentKind
 export interface ChatThread {
   conversation: ChatConversation; messages: ChatMessage[]; generating: boolean; notice?: string | null;
   pending_attachments?: ChatAttachment[]; cards?: Record<string, Proposal>; pending_quotes?: { kind: string; id: string }[];
+  /** Release 3.7: the active ventures for the header picker, and whether any agent is in two or more (else no picker). */
+  venture_options?: VentureOption[]; shared_agents?: boolean;
+  /** Release 3.7: the conversation's latest agent session (null: none). */
+  session?: ChatSession | null;
 }
 
 export interface ChatQuote { kind: "message" | "attachment"; id: string; source: string; taint: string[]; text: string }
@@ -475,6 +572,8 @@ export interface BoardInstruction {
   state: "queued" | "sent" | "replied" | "done" | "stuck" | "failed"; by: By; label: TrustLabel; line: string | null;
   reply_excerpt_untrusted: string | null; confirmed_at: string | null; nudges: number; thread_id: string | null;
   session_id: string | null; snoozed_until: string | null; stages: Stages;
+  /** Release 3.4: a member's board only: the owner who asked (a member's items carry no thread, session or snooze). */
+  asked_by?: string | null;
 }
 
 export interface BoardPlanItem {
@@ -487,16 +586,36 @@ export interface BoardPlan {
   delivered: boolean | null; delivered_reason: string | null; replied_at: string | null; thread_id: string | null;
   session_id: string | null; total: number; done: number; confirmed: number; reported_done: number; blocked: number;
   not_delivered: number; items: BoardPlanItem[]; snoozed_until?: string | null;
+  asked_by?: string | null;  // Release 3.4: a member's board only
 }
 
 export interface BoardStuck {
   task_id: string; title: string; from: BoardInstruction["from"]; card?: boolean; since: string | null; nudges: number; reason: string;
   by: By; label: TrustLabel; delivered: boolean | null; sent_at: string | null; snoozed_until: string | null;
   thread_id: string | null; session_id: string | null; stages: Stages;
+  asked_by?: string | null;  // Release 3.4: a member's board only
+}
+
+/** A webhook agent's latest Test connection (Release 3.3 Task 10/11). `failure` is the server's reason; the bot's
+ * reply text is never part of it. */
+export interface WebhookContinuity {
+  passed: boolean; passed_at: string | null; state: "running" | "passed" | "failed" | null; rounds: number;
+  round: number | null; last_at: string | null; failure: string | null; config_changed: boolean;
+  /** While running: when the round's 10 minutes end, by the server's own count (from delivery, else from queued). */
+  deadline?: string | null;
+}
+
+/** A webhook agent's extra board fields; never the URL, a header or a secret. */
+export interface BoardWebhook {
+  continuity: WebhookContinuity; reply_public: boolean; refused: { title: string; text: string } | null;
 }
 
 export interface BoardAgent {
   integration_id: string; profile_key: string; name: string; company: string; runtime_kind: string;
+  /** Release 3.3: `planner` for the one weekly planner (the planner); null otherwise. */
+  role?: string | null;
+  /** Release 3.3: set only for a `webhook` agent (the webhook agent). */
+  webhook?: BoardWebhook | null;
   online: { state: string; label: string; checked: string | null };
   can_send: BoardCanSend;
   authorized: { free_requests?: string[]; acts_by_card?: boolean; plan_today: "approved" | "waiting" | "skipped" | "none";
@@ -512,6 +631,8 @@ export interface BoardAgent {
 
 export interface Board {
   now: string; labels?: TrustLabel[];
+  /** Release 3.4: set when an owner's mine=1 hides everything because no ventures are saved. */
+  mine_hint?: string | null;
   counts: { agents: number; online: number; can_send: number; plans_approved: number };
   agents: BoardAgent[];
 }
@@ -566,15 +687,107 @@ export interface MailThread {
   account_id: string; account_address: string; thread_key: string; subject: string | null; needs_reply: boolean;
   no_reply_needed: boolean; last_from_other_at: string | null; last_from_me_at: string | null; untrusted: true;
   messages: MailMessage[];
+  /** Release 3.4 "Save as lead?": the person this thread offers as a lead, or null. Every field is mail-derived. */
+  lead_candidate?: LeadCandidate | null;
+}
+export interface LeadCandidate {
+  email: string; name_hint: string | null; company_hint: string | null; venture: { id: string; title: string };
 }
 
-export type AutomationName = "morning_plan" | "evening_report";
+export type AutomationName = "morning_plan" | "evening_report" | "weekly_review";
 export interface Automation {
   name: AutomationName; label: string; at: string; cutoff: string; paused: boolean;
-  last_run: { run_date: string; status: string; started_at: string | null; finished_at: string | null } | null;
+  last_run: {
+    run_date: string; status: string; started_at: string | null; finished_at: string | null;
+    /** Release 3.5: today's morning plan failed and may be tried once more before 12:00 (POST /api/v2/automations/rerun). */
+    can_rerun?: boolean;
+  } | null;
 }
 export interface PlaybookRow {
   agent_key: string; integration_id: string; profile_key: string; agent: string;
   active: { id: string; version: number; text: string; approved_at: string | null } | null;
   pending: { id: string; card_id: string; created_at: string }[]; versions: number[];
 }
+
+// --- the Review screen (Week), release 3.3 ----------------------------------------------------------------------
+
+export type Metric = "delivered" | "replied" | "confirmed" | "emails_sent" | "needs_reply";
+export type WeekStage = "planned" | "not delivered" | "delivered" | "reported" | "confirmed";
+export interface WeekCard { id: string; status: Proposal["status"]; expires_at: string; decided_at: string | null }
+export interface WeekSummary {
+  week_start: string; drafted_by: "planner" | "loki" | null; has_card: boolean; stored: boolean;
+  scorecard_doc_id: string | null; card: WeekCard | null;
+}
+export interface WeekVenture {
+  venture_id: string; title: string; agents: string[]; addresses: string[]; mail_accounts: number;
+  /** null: nothing is mapped for that count (shown as "—"). */
+  metrics: Record<Metric, number | null>; labels: Record<Metric, TrustLabel>;
+  /** `text` is "(text left out: …)" when the item holds contact details or an amount. */
+  /** `label` is null for a planned item (no chip: OWNER-CONFIRMED on this screen means confirmed done). */
+  items: { n: number; text: string; stage: WeekStage; label: TrustLabel | null; line: string }[];
+}
+export interface WeekAssessment {
+  drafted_by: "planner" | "loki"; /** Untrusted model or agent text: shown as plain text only. */ text_untrusted: string;
+  label: "AGENT-REPORTED" | "ORCHESTRATOR"; turn_id: string; at: string; thread_id: string | null; reason: string | null;
+}
+export interface WeekShared { agent: string; agent_key: string; delivered: number; replied: number; confirmed: number }
+export interface WeekView {
+  week_start: string; live: boolean;
+  /** `shared` (Release 3.7, owners only): a shared agent's tasks with no venture this week, in no venture's counts. */
+  scorecard: { until: string; ventures: WeekVenture[]; unmapped: { agents: string[]; addresses: number };
+    shared?: WeekShared[] } | null;
+  assessment: WeekAssessment | null; drafted_by: "planner" | "loki" | null;
+  next_plan: { venture_id: string; venture: string; version: number; source: string; approved_at: string | null; items: { n: number; text: string }[] }[];
+  card: WeekCard | null; thread_id: string | null; scorecard_doc_id: string | null; notes_doc_id: string | null;
+  notes: { id: string; title: string; updated_at: string | null; excerpt: string } | null;
+}
+
+/** Release 3.3: Settings → Ventures (GET /api/v2/ventures). A read-only user gets `can_edit: false`, no addresses
+ * (each venture's `mail_addresses` is empty, `mail_accounts` keeps the count) and no owner accounts. */
+/** Release 3.4 (Settings → Connections → Outside services): one catalog connector as GET /api/v2/connect shows it.
+ * The key itself never comes back: only its last four characters, as the server sends them. */
+export interface ConnectorAction { name: string; effect: string; offered: boolean }
+export interface ConnectorStatus {
+  id: string; name: string; runs_it: string; reads: string; actions: ConnectorAction[]; hosts?: string[];
+  connected: boolean; last4: string | null; connected_at: string | null; calls_today: number; cap: number;
+  /** Apollo's own usage figure from its last reply, or null when it sent none. */
+  usage: string | null;
+}
+
+export interface Venture {
+  id: string; slug: string; title: string; position: number; agent_keys: string[]; mail_addresses: string[];
+  mail_accounts: number; archived_at: string | null; created_at: string; updated_at: string;
+}
+export interface VenturesView {
+  ventures: Venture[]; archived: Venture[]; agents: { agent_key: string; agent: string }[]; addresses: string[];
+  can_edit: boolean; unmapped: { agents: string[]; addresses: string[] };
+}
+
+// --- Leads (release 3.4, spec 18.1) ------------------------------------------------------------------------------
+
+export type LeadStatus = "active" | "won" | "lost" | "parked";
+export type LeadSource = "mail" | "apollo" | "owner";
+/** GET /api/v2/leads rows. Name, company and next step may come from mail or Apollo: plain text only. `email` is sent
+ * to owners only. `saved_by` is not sent by this server yet; the Source column shows it when it is. */
+export interface Lead {
+  id: string; name: string; company: string; venture: { id: string; title: string } | null; source: LeadSource;
+  next_step: string; status: LeadStatus; pending: boolean;
+  last_contact: { at: string; by: "mail" | "agent"; label: "VERIFIED" | "AGENT-REPORTED" } | null;
+  days_since_contact: number; created_at: string; email?: string | null; saved_by?: string | null;
+}
+export interface LeadsList { leads: Lead[]; mine_hint: string | null }
+export interface MyVentures { venture_ids: string[]; ventures: { id: string; slug: string; title: string }[]; can_edit: boolean }
+
+// --- Ideas (release 3.4, spec 18.2) ------------------------------------------------------------------------------
+
+export type IdeaKind = "money" | "webapp";
+export type IdeaStatus = "active" | "parked" | "done";
+/** GET /api/v2/ideas rows. Title and next step may have been saved by the orchestrator from outside text: plain text only. A member
+ * gets the confirmed ideas of their ventures only; the outside-hosted account gets no `document_id`. `parked_note` is
+ * set only while an idea the app parked is still untouched since. */
+export interface Idea {
+  id: string; title: string; kind: IdeaKind; kind_label: string; next_step: string; venture: { id: string; title: string } | null;
+  status: IdeaStatus; parked_by: "app" | "owner" | null; parked_note: string | null; pending: boolean; touched_at: string;
+  days_untouched: number; created_at: string; document_id?: string | null;
+}
+export interface IdeasList { ideas: Idea[]; mine_hint: string | null }

@@ -246,7 +246,7 @@ async def fire_due(pool, now: datetime) -> int:
     fired = 0
     async with pool.connection() as conn, conn.transaction():
         rows = await (await conn.execute(
-            """select id, user_id, text, thread_id, coalesce(snoozed_until, due_at) as at from reminders
+            """select id, user_id, text, thread_id, tainted_by, coalesce(snoozed_until, due_at) as at from reminders
                where status = 'open' and coalesce(snoozed_until, due_at) <= %s
                  and fired_for is distinct from coalesce(snoozed_until, due_at)
                order by coalesce(snoozed_until, due_at) limit 200 for update skip locked""", (now,))).fetchall()
@@ -254,7 +254,11 @@ async def fire_due(pool, now: datetime) -> int:
             link = {"reminder_id": str(r["id"])}
             if r["thread_id"]:
                 link["thread_id"] = str(r["thread_id"])
-            await notify(conn, r["user_id"], "reminder", f"Reminder: {r['text']}", f"Due {label(r['at'])}", link,
+            # Release 3.4 Task 6 fix round 2: a reminder set in a turn that read email or Apollo is text-free here (the
+            # notice is in every later turn's starting context); its text opens with the reminder
+            from .agent_tools import outside_origins  # agent_tools imports this module
+            title = "Reminder" if outside_origins(r["tainted_by"]) else f"Reminder: {r['text']}"
+            await notify(conn, r["user_id"], "reminder", title, f"Due {label(r['at'])}", link,
                          f"reminder:{r['id']}:{r['at'].isoformat()}")
             await conn.execute("update reminders set fired_for = %s where id = %s", (r["at"], r["id"]))
             fired += 1

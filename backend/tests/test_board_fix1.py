@@ -110,7 +110,7 @@ async def test_confirm_keeps_what_the_agent_reported(app, client, signed_in, ctx
 
 
 async def test_each_stage_carries_its_own_label(app, client, signed_in, ctx, online):
-    """Fix round 2 (M-13): Planned is OWNER-CONFIRMED only for Owner's word (a card he approved, a plan he approved, a
+    """Fix round 2 (M-13): Planned is OWNER-CONFIRMED only for Owner's word (a card they approved, a plan they approved, a
     Chat tag); the orchestrator's own card-less fixed request is the app's record of it, VERIFIED."""
     plan = await _plan(app, ctx, ["Check VAT"])
     own = await _instruction(app, ctx, "Draft a follow-up to Sam Carter")  # request_from_agent: no card
@@ -123,7 +123,7 @@ async def test_each_stage_carries_its_own_label(app, client, signed_in, ctx, onl
     for st in (item["stages"], w["stages"]):
         assert st["delivered"]["label"] == "VERIFIED" and st["reported"]["label"] == "AGENT-REPORTED"
         assert st["confirmed"]["label"] == "OWNER-CONFIRMED"
-    # the same instruction with a card Owner approved: his word
+    # the same instruction with a card Owner approved: their word
     await _exec(app, "update tasks set proposal_id = (select proposal_id from tasks where id = %s) where id = %s",
                 plan, own)
     w = next(x for x in (await client.get("/api/v2/board")).json()["agents"][0]["working_on"]

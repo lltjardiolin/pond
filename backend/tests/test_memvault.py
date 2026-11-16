@@ -5,6 +5,7 @@ row's commit, best effort: fixed front-matter with the trust label, filtered bod
 refuse the note; amounts, addresses and the owner's personal terms are redacted), `## Links` resolved by code, and the
 same notes and links indexed in vault_notes / vault_links. An hourly reconcile repairs drift; a rebuild is
 byte-identical. The vault root is a tmp_path in every test."""
+import re
 import hashlib
 import json
 import os
@@ -19,6 +20,7 @@ from uacc.timeutil import local_date
 
 from .test_daily_runs import (_approve as _approve_card, _approved_plan, _morning, _plan_cards, _runs, Clock, _at,
                               owner, orch, online)  # noqa: F401  (fixtures)
+from .test_weekly import isolated_ventures  # noqa: F401  (fixture)
 
 H = {"x-uacc-request": "1"}
 KEY = "hermes-test:wren"
@@ -446,10 +448,12 @@ async def test_review_focus_2_full_fixture_grep(app, client, on, vault_root):
     rows = await _rows(app, "select title, body from vault_notes where user_id = %s", uid)
     blob += "\n".join(r["title"] + "\n" + r["body"] for r in rows)
     assert await _note(app, uid, "document", env["id"]) is None
-    for gone in ("hunter2", "AAHk3jf9", "50,000", "1,500", "100k", "777", APP_PASSWORD, SK_KEY, "125,000", "3,000",
+    for gone in ("hunter2", "AAHk3jf9", "50,000", "1,500", "100k", "HKD 777", APP_PASSWORD, SK_KEY, "125,000", "3,000",
                  "9,999", "Secret merger subject", "buyer@outside.example",
                  "sam@pond.example", "Alex Doe", "zebra", "quokka"):
         assert gone not in blob, gone
+    # the bare amount too, but not inside random ids (a UUID can hold "777"): only as a word of its own
+    assert not re.search(r"\b777\b", blob)
     assert await _note(app, uid, "document", secret["id"]) is None
     (ref,) = await _rows(app, "select reason from vault_refusals where user_id = %s and db_id = %s", uid, secret["id"])
     assert ref["reason"] == "secret"
@@ -673,7 +677,7 @@ async def test_turning_the_vault_off_and_account_removal_remove_the_folder(app, 
     assert not udir.exists() and not await _rows(app, "select 1 from vault_notes where user_id = %s", uid)
     # and removing an account removes its folder in the same request
     await _rows(app, "update users set vault_enabled = true where id = %s", uid)
-    (other,) = await _rows(app, "insert into users (display_name, vault_enabled) values ('Staff', true) returning id")
+    (other,) = await _rows(app, "insert into users (display_name, vault_enabled, role) values ('Staff', true, 'owner') returning id")
     async with app.state.pool.connection() as conn:
         await memvault.reconcile(conn, other["id"])
     odir = _udir(vault_root, other["id"])
@@ -686,7 +690,7 @@ async def test_turning_the_vault_off_and_account_removal_remove_the_folder(app, 
 
 
 async def test_owner_toggles_the_vault_per_person(app, client, signed_in, vault_root):
-    (other,) = await _rows(app, "insert into users (display_name) values ('Kim') returning id")
+    (other,) = await _rows(app, "insert into users (display_name, role) values ('Kim', 'owner') returning id")
     r = await client.put(f"/api/v2/people/{other['id']}/vault", headers=H, json={"enabled": True})
     assert r.status_code == 200, r.text
     (u,) = await _rows(app, "select vault_enabled from users where id = %s", other["id"])
@@ -778,7 +782,7 @@ async def test_review_decision_updates_the_agent_report(app, client, on):
 async def test_other_peoples_terms_are_redacted_too(app, client, on, vault_root):
     """M3: every person's private terms are redacted in every vault (as the worker checks every send)."""
     uid = on["user_id"]
-    (other,) = await _rows(app, "insert into users (display_name) values ('Kim') returning id")
+    (other,) = await _rows(app, "insert into users (display_name, role) values ('Kim', 'owner') returning id")
     await _set_terms(app, other["id"], ["Robin Roe"])
     try:
         doc = await _doc(client, "Kim family", "Lunch with Robin Roe.")
@@ -1156,14 +1160,14 @@ async def test_graphify_labels_never_write_owner_trust(app, client, on, graphify
 async def test_graph_for_another_person_is_never_imported_into_mine(app, client, on, graphify_on):
     uid = on["user_id"]
     na, nb, _ = await _three_notes(app, client, uid)
-    (other,) = await _rows(app, "insert into users (display_name, vault_enabled) values ('Kim', true) returning id")
+    (other,) = await _rows(app, "insert into users (display_name, vault_enabled, role) values ('Kim', true, 'owner') returning id")
     try:
         path = _write_graph(other["id"], [{"id": "a", "label": "A", "source_file": na["path"]},
                                           {"id": "b", "label": "B", "source_file": nb["path"]}],
                             [{"source": "a", "target": "b", "relation": "x", "source_file": na["path"]}])
         async with app.state.pool.connection() as conn:
             res = await memvault.import_graph(conn, other["id"], path)
-        assert res["edges"] == 0  # her vault has no such notes
+        assert res["edges"] == 0  # their vault has no such notes
         assert await _glinks(app, uid) == []
     finally:
         await _rows(app, "update users set vault_enabled = false, disabled_at = now() where id = %s", other["id"])
@@ -1485,3 +1489,20 @@ async def test_graph_link_labels_are_rechecked_against_current_private_terms(app
     blob = json.dumps([hit, near, far])
     assert "Bea" not in blob and "hunter22" not in blob
     await _set_terms(app, uid, [])
+
+
+async def test_shared_agent_plan_note_names_each_venture(app, client, owner, orch, vault_root, isolated_ventures):
+    """Release 3.7 Task 5: a shared agent's two plan tasks on one card are told apart in the plan note."""
+    from .test_daily_runs import SHARED, _shared_ventures
+    uid = owner["user_id"]
+    await _rows(app, "update users set vault_enabled = true where id = %s", uid)
+    try:
+        await _shared_ventures(app, uid, {"Alpha Ops": ["A"], "Bravo Ops": ["B", "C"]})
+        await _morning(app, owner, orch, agents=SHARED)
+        (card,) = await _plan_cards(app, uid)
+        assert (await _approve_card(client, app, card["id"])).status_code == 200
+        _, rest = _read_note(vault_root, uid, await _note(app, uid, "plan", card["id"]))
+        assert "## Wren (Alpha Ops)\n1. Prepare the Metro bid checklist" in rest
+        assert "## Wren (Bravo Ops)\n1. Check the backup report\n2. Draft the onboarding outline" in rest
+    finally:
+        await _rows(app, "update users set vault_enabled = false where id = %s", uid)

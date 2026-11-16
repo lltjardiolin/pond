@@ -42,7 +42,7 @@ async def _count(app, cid):
 async def _other_owner(app, client):
     token = pysecrets.token_urlsafe(32)
     async with app.state.pool.connection() as conn:
-        user = (await (await conn.execute("insert into users (display_name) values ('Other') returning id")).fetchone())["id"]
+        user = (await (await conn.execute("insert into users (display_name, role) values ('Other', 'owner') returning id")).fetchone())["id"]
         device = (await (await conn.execute(
             "insert into devices (user_id, label, credential_id, public_key) values (%s, 'T', %s, %s) returning id",
             (user, pysecrets.token_bytes(16), b"pk"))).fetchone())["id"]
@@ -348,7 +348,7 @@ async def test_archiving_keeps_originals(app, client, claude_in):
 
 async def test_account_removal_cascades(app, client, claude_in):
     async with app.state.pool.connection() as conn:
-        user = (await (await conn.execute("insert into users (display_name) values ('Gone') returning id")).fetchone())["id"]
+        user = (await (await conn.execute("insert into users (display_name, role) values ('Gone', 'owner') returning id")).fetchone())["id"]
         conv = (await (await conn.execute("insert into chat_conversations (user_id) values (%s) returning id",
                                           (user,))).fetchone())["id"]
         msg = (await (await conn.execute(

@@ -25,8 +25,27 @@ TypeScript in front, systemd units to run it, and Tailscale (or any private netw
   by the orchestrator. Sending is always a card with every recipient and the full text.
 - **Decisions.** Every card (send this message, send this email, approve this playbook, the morning plan) in one
   list. Approving is one tap in a signed-in session, with a fresh passkey check for sensitive cards.
-- **Automations, reminders, push.** A 07:00 plan and 18:00 report (off by default), reminders, quiet hours, and
-  Web Push to your phone.
+- **Live runs.** The orchestrator's answers stream as they are written, with each tool step shown live; Stop halts a
+  run between steps (what it already did stays), and a run keeps going when you lock the phone or leave the screen.
+  Rate an answer with a thumbs up or down for your own review; a backup model can answer when the main one fails.
+- **Ventures and the week.** Group agents and mail accounts into ventures (your businesses or projects). On Friday
+  the weekly review counts each venture's week from the app's own records (a scorecard: counts only), asks your
+  planner agent (optional) for next week's plan, and makes one Weekly plan card for you to approve; the 07:00 plans
+  then draw on it. Without a planner the orchestrator drafts the plan.
+- **Agent sessions.** Tag two or more agents in Chat with a mode (`discuss`, `plan`, ...) and they talk it through in
+  up to three rounds, each round's messages approved like any card; the orchestrator writes the wrap-up, and a plan's
+  steps become task cards.
+- **Leads and ideas.** A Leads list (from your own words, a mail thread you wrote, or an Apollo search) and an Ideas
+  list, each with one next step. A lead or idea the orchestrator saved after reading outside text waits for your OK.
+  No amounts, ever.
+- **Outside services.** Connect a read-only service such as Apollo (people and company search) with your own key,
+  per person, from Settings -> Connections; its results are untrusted data and are not kept.
+- **Webhook agents.** An agent hosted outside the company can be linked as a `webhook` integration: Pond POSTs a
+  task to its URL (HMAC-signed, or with a bearer token) and the agent posts its answer back to a per-task reply URL.
+  Such an agent never gets email addresses, phone numbers, amounts, your private terms or lead names.
+- **People and roles.** Owners see and do everything; members (invited) read only the ventures they belong to.
+- **Automations, reminders, push.** A 07:00 plan, an 18:00 report and the Friday weekly review (off by default),
+  reminders, quiet hours, and Web Push to your phone. The app tells you when a new build is deployed (an Update bar).
 - **Memory vault (optional).** Per person, the app writes your memory notes, documents, playbooks, plans, reports
   and agent reports as an Obsidian-compatible Markdown folder, filtered (no secrets, card or bank numbers; amounts
   and your private terms redacted) and indexed in PostgreSQL. The orchestrator, Chat and the connector search it
@@ -102,8 +121,11 @@ sudo tailscale serve --bg --https=9140 http://127.0.0.1:9140
 ```
 
 Then set `UACC_RP_ID=<machine>.<tailnet>.ts.net`, `UACC_ORIGIN=https://<machine>.<tailnet>.ts.net:9140` and
-`UACC_COOKIE_SECURE=true`, and restart. Passkeys are bound to that host name. Do not expose the app itself to the
-internet; only the optional connector paths are meant to be public (`deploy/caddy/pond-connector.caddy.example`).
+`UACC_COOKIE_SECURE=true`, and restart. Passkeys are bound to that host name. Set `UACC_TAILNET_SUFFIX` to your
+tailnet's MagicDNS suffix if an agent's `base_url` names a host on it (without it, agent URLs may only be localhost
+or a loopback or tailnet IP address). Do not expose the app itself to the internet; only the optional connector
+paths (and webhook agents' reply path) are meant to be public (`deploy/caddy/pond-connector.caddy.example`). The
+public host is `UACC_PUBLIC_URL` (empty by default: no public host, and the connector stays off).
 
 ## Your instance settings
 
@@ -141,7 +163,7 @@ more **profiles** (the agents in it). One profile per integration is the **main 
 ```jsonc
 {
   "id": "hermes-main",            // stable id, never reused; history is kept by it (lowercase, dashes)
-  "runtime_kind": "hermes",       // "hermes" or "openclaw"
+  "runtime_kind": "hermes",       // "hermes", "openclaw" or "webhook" (see Webhook agents)
   "display_name": "Research",     // the environment's name on screen (also the default channel's name)
   "host": "This server",          // free text, shown on the Agents screen
   "operator": "Sam",              // free text: who runs it
@@ -153,6 +175,7 @@ more **profiles** (the agents in it). One profile per integration is the **main 
   "status_only": false,           // true: health and sessions only, no runs (OpenClaw is always status-only here)
   "session_send": false,          // OpenClaw: allow sending into an existing session from the Sessions screen
   "unreported_version_endpoints_sha256": null,  // for builds that report version "unknown": pin the endpoint map instead
+  "role": "planner",              // optional, on at most one integration: the weekly planner (see The weekly planner)
   "profiles": [
     {"key": "default", "display_name": "Agent A", "role": "Orchestrator",
      "secret_ref": "vault:/absolute/path/.secrets/hermes-main.vault"},
@@ -201,6 +224,51 @@ OpenClaw runs on the same machine. Pond reads its main agent's sessions and send
 
 Add an integration with `"runtime_kind": "openclaw"`, `"status_only": true`, `"main_profile": "main"`, the gateway
 URL as `base_url` (used for health) and `"session_send": true` if you want to send from the Sessions screen.
+
+### Webhook agents
+
+An agent hosted outside the company (a bot on another service) is an integration with `"runtime_kind": "webhook"`:
+no `base_url`, one profile (its main agent), and a `webhook` block. `config/integrations.example.json` has a full
+example (`webhook-bot`).
+
+```jsonc
+{
+  "id": "webhook-bot", "runtime_kind": "webhook", "display_name": "Outside bot", "host": "An outside service",
+  "operator": "Sam", "send_verified": false, "main_profile": "bot",
+  "profiles": [{"key": "bot", "display_name": "Agent F", "role": "Outside automation",
+                "secret_ref": "vault:/absolute/path/.secrets/webhook-bot-bearer.vault"}],
+  "webhook": {
+    "url": "https://hooks.example.com/automations/webhook/your-webhook-id",  // https only
+    "auth": "bearer",            // "bearer": Authorization: Bearer <secret>; "hmac" (default): X-Pond-Signature over the body
+    "body": {"task_id": "{task_id}", "text": "{text}", "reply_url": "{reply_url}", "reply_token": "{reply_token}"},
+    "health_url": null,          // optional GET for the board's health dot
+    "reply_public": true,        // the agent replies over the internet to UACC_PUBLIC_URL (false: to UACC_ORIGIN)
+    "reply_field": null          // where its reply text is ("text", "reply" or "message" when null)
+  }
+}
+```
+
+1. Store the outbound secret (the bearer token the service gave you, or an HMAC key you share with it):
+   `echo "$TOKEN" | uv run uacc-admin store-secret "$PWD/../.secrets/webhook-bot-bearer.vault"`.
+2. List the URL's host in `UACC_WEBHOOK_HOSTS` (exact names; a host on your tailnet needs no entry). A listed host
+   must resolve only to public addresses; Pond checks that at every connection.
+3. With `reply_public: true`, set `UACC_PUBLIC_URL` and forward `POST /hooks/agent-reply/*` there
+   (`deploy/caddy/pond-connector.caddy.example` has the block). The agent posts `{"task_id": ..., "text": ..., "reply_token": ...}` (the body's slots
+   tell it where) to the reply URL once; the token is single-use.
+4. Restart, tap **Test connection** on its Agents card (or Settings -> Connections), and set `"send_verified": true`
+   only after it passes.
+
+The body template may hold only the slots `{task_id}`, `{text}`, `{reply_url}`, `{reply_token}` and `{agent}`,
+literal strings (for instance a `how_to_reply` note for the bot) and nested objects; it must carry `{reply_token}`.
+A webhook agent can also have a member sign-in (Settings -> People, "Outside-hosted"): it then sees only its own
+ventures' board, never documents, sessions, leads or agent-written text.
+
+### The weekly planner
+
+Give one integration `"role": "planner"` (see `hermes-planner` in the example). On Friday at 17:00 the weekly review
+sends it the week's scorecard (venture titles and counts only) and asks for next week's plan per venture; its answer
+becomes the Weekly plan card. When it is absent, not verified or silent for 30 minutes, the orchestrator drafts the
+plan instead and says so. Ventures are set up in Settings -> Ventures (a fresh install has none).
 
 ### A 4th or 5th agent
 
@@ -318,11 +386,11 @@ copy of the tree in `/tmp/pond-public` and runs that check on it.
 ## Project layout
 
 ```
-backend/uacc/          FastAPI app: api/ routes, connectors/ (Hermes), policy.py (classifier and hard rules),
+backend/uacc/          FastAPI app: api/ routes, connectors/ (Hermes, webhook, Apollo), policy.py (classifier and hard rules),
                        agent_tools.py (the orchestrator's tools), chat.py, mail.py, migrations/ (plain SQL, applied in order)
 backend/tests/         pytest suite (needs PostgreSQL)
 frontend/src/          React PWA: screens/, api.ts, localtime.ts (the instance wall clock)
-config/                integrations.example.json (copy to integrations.json)
+config/                integrations.example.json (copy to integrations.json); connectors.json (the outside-service catalog)
 deploy/                systemd, Caddy, SSH and OpenClaw bridge templates (*.example); release32a/ the link graph job
 scripts/               publish-check, export-public
 ```

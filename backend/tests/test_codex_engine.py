@@ -903,7 +903,7 @@ async def test_a_codex_gate_off_despite_its_setting_is_logged_with_the_reason(fa
 
 
 async def test_every_codex_pass_is_tied_to_the_lock_down(fake, monkeypatch):
-    """Task 9 fix 1b: every record (chat, chat_image, the five the orchestrator sets) carries a hash of the lock-down (the
+    """Task 9 fix 1b: every record (chat, chat_image, the ones the orchestrator sets) carries a hash of the lock-down (the
     disabled features, the generated config.toml, the exec argv and env, the locked catalog, the watchdog's lists);
     a release that changes any of it turns the features off until the probes run again."""
     loki_on(monkeypatch)
@@ -912,7 +912,9 @@ async def test_every_codex_pass_is_tied_to_the_lock_down(fake, monkeypatch):
     monkeypatch.setattr(codex_engine, "get_settings", lambda: on)
     for key in ("chat", "chat_image", *codex_engine.LOKI_TOOLSETS):
         assert codex_engine.probe_record(key)["lockdown"] == codex_engine.lockdown(key)
-    assert len({codex_engine.lockdown(k) for k in ("chat", "chat_image", *codex_engine.LOKI_TOOLSETS)}) == 7
+    # Release 3.6 Task 6: seven orchestrator sets (chat_linked and chat_linked_noemail are new); Release 3.7 Task 7: eight
+    # (chat_wrapup, the read-only set of an agent session's wrap-up)
+    assert len({codex_engine.lockdown(k) for k in ("chat", "chat_image", *codex_engine.LOKI_TOOLSETS)}) == 10
 
     async def state():
         chat, orch = await codex_engine.tools_state(), await codex_engine.tools_state("loki")
@@ -1132,7 +1134,8 @@ async def test_orchestrator_gate_is_per_tool_set_and_tied_to_the_binary_and_tool
     which the in-app set does not), on this exact binary (path and sha256), for the set's current tool list."""
     assert "propose_morning_plan" in agent_tools.TOOLSETS["automation"]
     assert "propose_morning_plan" not in agent_tools.TOOLSETS["agent"]
-    loki_on(monkeypatch, sets=["agent", "agent_noemail", "connector"])
+    loki_on(monkeypatch, sets=["agent", "agent_noemail", "chat_linked", "chat_linked_noemail", "chat_wrapup",
+                               "connector"])
     assert (await codex_engine.tools_state("agent"))["tools"] is True
     assert (await codex_engine.tools_state("automation"))["tools"] is False
     state = await codex_engine.tools_state("loki")

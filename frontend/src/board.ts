@@ -71,6 +71,8 @@ export function canSendChip(c: CanSend): Chip {
   if (c.ok) return { ...base, tone: "ok", value: `Yes · ${c.sent_today} of ${c.cap} today` };
   if (c.code === "busy") return { ...base, tone: "warn", value: c.busy_since ? `Busy since ${localTime(c.busy_since)}` : "Busy" };
   if (c.code === "cap") return { ...base, tone: "bad", value: `Daily limit · ${c.sent_today} of ${c.cap}` };
+  // Release 3.3 (Figma row 11): an agent not yet enabled in config is a setup state, not a fault: amber, not red.
+  if (c.code === "not_enabled") return { ...base, tone: "warn", value: `No · ${c.reason ?? "Sending not enabled in config"}` };
   return { ...base, tone: "bad", value: `No · ${c.reason ?? "can't send"}` };
 }
 
