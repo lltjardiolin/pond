@@ -1,0 +1,28 @@
+[Unit]
+Description=Pond sandbox: remove containers a killed helper left behind
+After=docker.service pond-sandbox.socket
+# Only while the socket is up: the folder holds the running helpers' slot locks, and must not be made here (0700)
+# before the socket makes it (0755, so uacc can reach the socket).
+ConditionPathIsDirectory=/run/pond-sandbox
+
+[Service]
+Type=oneshot
+User=root
+ExecStart=/usr/bin/python3 -I /usr/local/lib/pond-sandbox/helper.py --reap
+StandardError=journal
+SyslogIdentifier=pond-sandbox
+# Each container gets up to 10 rounds of `docker rm -f` + `docker inspect`; a stuck Docker can take minutes.
+TimeoutStartSec=15min
+NoNewPrivileges=yes
+CapabilityBoundingSet=CAP_SYS_ADMIN CAP_CHOWN CAP_DAC_OVERRIDE CAP_DAC_READ_SEARCH CAP_FOWNER
+RestrictAddressFamilies=AF_UNIX
+IPAddressDeny=any
+SystemCallArchitectures=native
+LockPersonality=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+MemoryMax=256M
+TasksMax=128
+UMask=0077
+# No mount namespace option, as in pond-sandbox@.service: it shares /run/pond-sandbox's slot locks with the
+# running helpers, so a container a running command owns is never removed.

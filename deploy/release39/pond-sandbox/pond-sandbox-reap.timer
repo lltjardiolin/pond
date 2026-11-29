@@ -1,0 +1,10 @@
+[Unit]
+Description=Pond sandbox: look for left-behind containers every 10 minutes
+
+[Timer]
+OnBootSec=3min
+OnUnitInactiveSec=10min
+Unit=pond-sandbox-reap.service
+
+[Install]
+WantedBy=timers.target

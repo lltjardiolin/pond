@@ -35,7 +35,7 @@ from uuid import UUID
 
 import psycopg
 
-from . import agent_tools, instance, policy
+from . import agent_tools, audit, instance, policy
 from .orchestrator import Evidence, _esc
 
 log = logging.getLogger("uacc.sessions")
@@ -565,7 +565,19 @@ async def send_round(conn, pool, registry, s: dict, m: int, quoted: list, missin
                             "it carries details that must never be sent to an agent." if out.get("blocked")
                             else out.get("error") or "nothing was sent."))
                 else:
-                    gates = await agent_tools._open_gates(conn, ctx, iid, name, refuse=False)
+                    # Release 3.8: a round quoting a reply written after reading the calendar goes only to a
+                    # company agent its owner lets see the calendar (an outside agent's card: make_agent_card)
+                    if agent_tools.calendar_taint(ctx.tainted_by) and (refused := await agent_tools.calendar_refusal(
+                            conn, ctx.tainted_by, s["user_id"], s["user_id"], iid, pkey, name)):
+                        await audit.record(conn, action="orchestrator.blocked", outcome="blocked",
+                                           actor_user_id=s["user_id"], device_id=s["device_id"], integration_id=iid,
+                                           profile_key=pkey, target=str(s["id"]),
+                                           detail={"codes": ["calendar"], "session_round": m,
+                                                   "tainted_by": agent_tools.calendar_taint(ctx.tainted_by),
+                                                   "owner": refused["owner"]})
+                        notes.append(f"Round {m} was not sent to {name}: {refused['text']}")
+                        continue
+                    gates = await agent_tools._open_gates(conn, ctx, iid, pkey, name, refuse=False)
                     if not gates["gate_open"]:
                         notes.append(f"Round {m} was not sent to {name}: {gates['reason'].lower()}.")
                         continue
@@ -576,18 +588,18 @@ async def send_round(conn, pool, registry, s: dict, m: int, quoted: list, missin
                         continue
                     await agent_tools._check_cap(conn, iid, pkey, name)
                     prev = await _previous(conn, s, key) or {}
-                    openclaw = registry.runtime_kind(iid) == "openclaw"
+                    keyed = registry.keyed(iid)  # OpenClaw and Pond continue round 1's session key
                     await agent_tools.send_internal_instruction(
                         conn, registry, user_id=s["user_id"], device_id=s["device_id"], thread_id=None,
                         integration_id=iid, profile_key=pkey, title=title, message=text,
-                        session_id=None if openclaw else prev.get("session_id"),
-                        session_key=prev.get("session_key") if openclaw else None,
+                        session_id=None if keyed else prev.get("session_id"),
+                        session_key=prev.get("session_key") if keyed else None,
                         chat_conversation_id=s["conversation_id"], request_kind=REQUEST_KIND,
                         outside_sources=origins, venture_id=venture, authority="session",
                         session_ref=s["id"], session_round=m)
                     sent.append(name)
         except agent_tools.ToolError as exc:
-            notes.append(f"Round {m} was not sent to {name}: {exc}.")
+            notes.append(f"Round {m} was not sent to {name}: {str(exc).rstrip('.')}.")
         except Exception:  # noqa: BLE001
             log.exception("session %s: round %s for %s failed", s["id"], m, name)
             notes.append(f"Round {m} could not be sent to {name}; nothing was sent to {name}.")
@@ -662,7 +674,7 @@ async def _open_summary(conn, pool, registry, s: dict, reason: str, now: datetim
                         "it carries details that must never be sent to an agent." if out.get("blocked")
                         else out.get("error") or "nothing was sent."))
         except agent_tools.ToolError as exc:
-            notes.append(f"{name} was not asked to summarize: {exc}.")
+            notes.append(f"{name} was not asked to summarize: {str(exc).rstrip('.')}.")
         except Exception:  # noqa: BLE001
             log.exception("session %s: the summary card for %s failed", s["id"], name)
             notes.append(f"{name} was not asked to summarize; nothing was sent to {name}.")

@@ -2,8 +2,14 @@
 // three separate indicators (Online / Can send / Authorized, each with its reasons on tap), then Working on, Today's
 // plan, Stuck, Last update and Done this week. Built by the server from the tracker, no model; refreshed every 15 s.
 // "Reports done" stays until the owner taps Confirm done; no model can confirm anything.
+// Release 3.9: an agent that lives in Pond has a small "Pond" badge and its status; tapping its name opens its page
+// (#agents?pond=<id>). Archived ones leave the board; an owner finds them under "Archived (N)", each with Restore.
+// Task 10: an owner's "New agent" opens the one-box sheet (the orchestrator drafts; Create, Change something, Edit myself).
 import { useCallback, useEffect, useMemo, useState } from "react";
-import { api, errorText, mainProfiles, type Board, type BoardAgent, type Integration, type Profile } from "../api";
+import {
+  api, errorText, mainProfiles, pondApi, type Board, type BoardAgent, type Integration, type PondAgent as PondRow,
+  type Profile, type Proposal,
+} from "../api";
 import {
   dayTime, doneWeekLine, findItem, planHeading, reportsDone, type BoardItemRef,
 } from "../board";
@@ -15,6 +21,10 @@ import { Icon } from "../icons";
 import { boardActions, type ItemActions } from "../boardActions";
 import { ConnectionTest, IndicatorRow, ItemCard, ItemSheet, RefusedBox } from "./BoardParts";
 import { testRunning } from "../webhookTest";
+import { emptyAgents } from "../pondText";
+import { Overlay } from "./Channels";
+import PondAgent, { StatusChip } from "./PondAgent";
+import NewAgentSheet, { NewAgentEditor } from "../NewAgentSheet";
 
 const POLL_MS = 15_000;
 /** While a webhook agent's Test connection has a round out, each passed round shows within seconds. */
@@ -25,9 +35,11 @@ export interface BoardFocus { task: string; n: number | null; at: number }
 /** The role line under an agent's name (Release 3.3: the planner is a normal agent; their card says what they add). */
 const ROLE_LINE: Record<string, string> = { planner: "Writes the Friday plan" };
 
-function AgentCard({ a, now, actions, openItem, openSessions, checkNow, isOwner, reload }: {
+function AgentCard({ a, now, actions, openItem, openSessions, checkNow, isOwner, reload, openPond }: {
   a: BoardAgent; now: number; actions: ItemActions; openItem: (r: BoardItemRef) => void;
   openSessions: (() => void) | null; checkNow: () => Promise<void>; isOwner: boolean; reload: () => Promise<void>;
+  /** Release 3.9: opens a Pond agent's page. */
+  openPond: (id: string) => void;
 }) {
   const ro = !isOwner;  // Release 3.4: a member's card is read only (no Confirm done, Ask for status, Snooze or Check now)
   const [weekOpen, setWeekOpen] = useState(false);
@@ -53,11 +65,20 @@ function AgentCard({ a, now, actions, openItem, openSessions, checkNow, isOwner,
     <article className="b-agent" aria-label={a.name}>
       <header className="b-agent-head">
         <span className="avatar" aria-hidden>{a.name.slice(0, 1)}</span>
-        <div className="grow">
-          <h2>{a.name}</h2>
-          <p className="small muted">{a.company}{a.runtime_kind ? ` · ${a.runtime_kind === "openclaw" ? "OpenClaw" : a.runtime_kind === "hermes" ? "Hermes" : a.runtime_kind}` : ""}</p>
-        </div>
-        {openSessions && !wh && <button type="button" className="link strong b-sessions" onClick={openSessions}>Sessions ›</button>}
+        {a.pond ? <>
+          <div className="grow">
+            <h2><button type="button" className="link b-pond-open" onClick={() => openPond(a.pond!.agent_id)}>{a.name}</button></h2>
+            <p className="small muted b-pond-line"><span className="pill pill-accent">Pond</span>
+              {a.pond.status !== "active" && <StatusChip status={a.pond.status} />}</p>
+          </div>
+          <button type="button" className="link strong b-sessions" onClick={() => openPond(a.pond!.agent_id)}>Open ›</button>
+        </> : <>
+          <div className="grow">
+            <h2>{a.name}</h2>
+            <p className="small muted">{a.company}{a.runtime_kind ? ` · ${a.runtime_kind === "openclaw" ? "OpenClaw" : a.runtime_kind === "hermes" ? "Hermes" : a.runtime_kind}` : ""}</p>
+          </div>
+          {openSessions && !wh && <button type="button" className="link strong b-sessions" onClick={openSessions}>Sessions ›</button>}
+        </>}
       </header>
       {roleLine && <p className="small muted b-role">{roleLine}</p>}
       <IndicatorRow agent={shown} now={now} onCheckNow={ro ? undefined : checkNow} />
@@ -115,11 +136,48 @@ function AgentCard({ a, now, actions, openItem, openSessions, checkNow, isOwner,
   );
 }
 
-export default function Agents({ integrations, openSessions, openSession, openThread, focus, clearFocus, reload, isOwner, outsideHosted = false }: {
+/** Release 3.9 (R13): the owner's archived Pond agents, each with Open and Restore. */
+function ArchivedSheet({ agents, onOpen, onRestored, onClose }: {
+  agents: PondRow[]; onOpen: (id: string) => void; onRestored: () => void; onClose: () => void;
+}) {
+  const [busy, setBusy] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const restore = async (a: PondRow) => {
+    setBusy(a.id);
+    setError(null);
+    try { await pondApi.setStatus(a.id, "active"); onRestored(); }
+    catch (e) { setError(errorText(e, `Couldn't bring ${a.name} back.`)); }
+    finally { setBusy(null); }
+  };
+  return (
+    <Overlay label="Archived agents" onClose={onClose} className="pond-archived">
+      <h2>Archived agents</h2>
+      <p className="small muted">They take no new work. Restore brings one back to the board with its history and files.</p>
+      {agents.length === 0 ? <p className="small muted">Nothing archived.</p> : (
+        <ul className="pond-list">
+          {agents.map((a) => (
+            <li key={a.id} className="pond-row">
+              <div className="grow pond-row-text"><b>{a.name}</b><span className="small muted">{a.description}</span></div>
+              <button type="button" className="link" onClick={() => onOpen(a.id)}>Open</button>
+              <button type="button" disabled={busy !== null} onClick={() => restore(a)}>{busy === a.id ? "Restoring…" : "Restore"}</button>
+            </li>
+          ))}
+        </ul>
+      )}
+      {error && <p className="note note-error small" role="alert">{error}</p>}
+      <button type="button" className="sheet-close" onClick={onClose}>Close</button>
+    </Overlay>
+  );
+}
+
+export default function Agents({ integrations, openSessions, openSession, openThread, focus, clearFocus, reload, isOwner, outsideHosted = false,
+  pondOpen = null, openPond = () => {} }: {
   integrations: Integration[]; openSessions: (p: Profile) => void; openSession: (id: string) => void;
   openThread: (id: string) => void; focus: BoardFocus | null; clearFocus: () => void; reload: () => void; isOwner: boolean;
   /** Release 3.4: the webhook agent's sign-in gets no Sessions links. */
   outsideHosted?: boolean;
+  /** Release 3.9: the Pond agent whose page is open (#agents?pond=<id>), and how to open or close one. */
+  pondOpen?: string | null; openPond?: (id: string | null) => void;
 }) {
   const [board, setBoard] = useState<Board | null>(null);
   // Release 3.4: an owner's "My ventures" (mine=1 only hides agents); a member's board is their ventures only.
@@ -130,6 +188,14 @@ export default function Agents({ integrations, openSessions, openSession, openTh
   const [now, setNow] = useState(() => Date.now());
   const [open, setOpen] = useState<{ task: string; n: number | null } | null>(null);
   const [gone, setGone] = useState(false);
+  const [archived, setArchived] = useState<PondRow[]>([]);
+  const [showArchived, setShowArchived] = useState(false);
+  // Task 10: the New agent sheet, the editor on the orchestrator's draft (Edit myself), and the agent just made (its
+  // page says so)
+  const [newOpen, setNewOpen] = useState(false);
+  const [editing, setEditing] = useState<Proposal | null>(null);
+  const [created, setCreated] = useState<{ id: string; text: string } | null>(null);
+  useEffect(() => { if (!pondOpen) setCreated(null); }, [pondOpen]);  // said once, on the page the owner lands on
 
   const load = useCallback(async () => {
     try {
@@ -142,14 +208,23 @@ export default function Agents({ integrations, openSessions, openSession, openTh
       else setError(errorText(e, "Couldn't load the board."));
     }
   }, [mine]);
+  // Release 3.9: the owner's archived Pond agents (they are not on the board).
+  const loadArchived = useCallback(async () => {
+    if (!isOwner) return;
+    try { setArchived((await pondApi.list()).agents.filter((a) => a.status === "archived")); }
+    catch { /* the entry stays as it was */ }
+  }, [isOwner]);
+  useEffect(() => { if (!pondOpen) void loadArchived(); }, [loadArchived, pondOpen]);
   const testing = Boolean(board?.agents.some((a) => testRunning(a.webhook, now)));
+  // While a Pond agent's page is open the board is not shown: no polling; closing the page reads it again at once.
   useEffect(() => {
-    load();
-  }, [load]);
+    if (!pondOpen) load();
+  }, [load, pondOpen]);
   useEffect(() => {
+    if (pondOpen) return;
     const t = window.setInterval(() => { if (!document.hidden) load(); }, testing ? TEST_POLL_MS : POLL_MS);
     return () => window.clearInterval(t);
-  }, [load, testing]);
+  }, [load, testing, pondOpen]);
 
   // A deep link (#agents?item=<task>&n=<n>, from catch me up or a push) opens that item's stages once the board is in.
   useEffect(() => {
@@ -166,6 +241,7 @@ export default function Agents({ integrations, openSessions, openSession, openTh
   }), [load, openSession, openThread]);
 
   const profileOf = (a: BoardAgent): Profile | null => {
+    if (a.pond) return null;  // a Pond agent has no native sessions: its conversations are on its page
     const i = integrations.find((x) => x.id === a.integration_id);
     if (!i || (i.status_only && i.runtime_kind !== "openclaw")) return null;
     return mainProfiles(i).find((p) => p.profile_key === a.profile_key) ?? null;
@@ -176,6 +252,20 @@ export default function Agents({ integrations, openSessions, openSession, openTh
     await load();
   };
   const current = open && board ? findItem(board, open.task, open.n) : null;
+
+  const madeOne = (id: string, name: string) => {
+    setNewOpen(false);
+    setEditing(null);
+    setCreated({ id, text: `Created ${name || "the agent"} as version 1.` });
+    reload();
+    openPond(id);
+  };
+
+  if (pondOpen) return <PondAgent id={pondOpen} isOwner={isOwner} integrations={integrations} onBack={() => openPond(null)}
+    created={created?.id === pondOpen ? created.text : null}
+    onChanged={() => { void load(); void loadArchived(); reload(); }} />;
+  if (editing && isOwner) return <NewAgentEditor key={editing.id} card={editing} integrations={integrations}
+    onBack={() => setEditing(null)} onCreated={(a) => madeOne(a.id, a.name)} />;
 
   return (
     <section className="board">
@@ -188,6 +278,10 @@ export default function Agents({ integrations, openSessions, openSession, openTh
             <TrustChip label="AGENT-REPORTED" /><TrustChip label="UNKNOWN" />
             <span>{isOwner ? "“Reports done” stays until you tap Confirm done." : "“Reports done” waits for an owner."}</span></p>
         </div>
+        {isOwner && <button type="button" className="primary b-new-agent" onClick={() => setNewOpen(true)}>
+          <Icon name="plus" size={16} />New agent</button>}
+        {isOwner && archived.length > 0 && <button type="button" className="link strong b-archived" onClick={() => setShowArchived(true)}>
+          Archived ({archived.length})</button>}
         {isOwner ? <MineToggle mine={mine} setMine={setMine} /> : <span className="pill pill-idle vault-pill"><i aria-hidden />Read only</span>}
         {board && <p className="small muted wide-only-inline board-updated">Updated {dayTime(board.now, now)} · every 15 s</p>}
       </header>
@@ -196,15 +290,20 @@ export default function Agents({ integrations, openSessions, openSession, openTh
       {error && <p className="note note-error" role="alert">{error}</p>}
       {gone && <p className="note small" role="status">That item is no longer on the board: it was confirmed or is older than a week.{" "}
         <button type="button" className="link" onClick={() => setGone(false)}>Dismiss</button></p>}
-      {board && board.agents.length === 0 && <Empty>No main agent is connected yet.</Empty>}
+      {board && board.agents.length === 0 && <Empty>{isOwner ? emptyAgents() : "No main agent is connected yet."}</Empty>}
       <div className="b-grid">
         {board?.agents.map((a) => {
           const p = profileOf(a);
           return <AgentCard key={`${a.integration_id}:${a.profile_key}`} a={a} now={now} actions={actions}
             openItem={(r) => setOpen({ task: r.task_id, n: r.n })} checkNow={checkNow(a)}
-            openSessions={p && !outsideHosted ? () => openSessions(p) : null} isOwner={isOwner} reload={load} />;
+            openSessions={p && !outsideHosted ? () => openSessions(p) : null} isOwner={isOwner} reload={load} openPond={openPond} />;
         })}
       </div>
+      {showArchived && <ArchivedSheet agents={archived} onClose={() => setShowArchived(false)}
+        onOpen={(id) => { setShowArchived(false); openPond(id); }}
+        onRestored={() => { void loadArchived(); void load(); reload(); }} />}
+      {newOpen && <NewAgentSheet onClose={() => setNewOpen(false)} onCreated={madeOne}
+        onEditMyself={(c) => { setNewOpen(false); setEditing(c); window.scrollTo(0, 0); }} />}
       {current && <ItemSheet r={current} now={now} actions={actions} onClose={() => setOpen(null)} readOnly={!isOwner} />}
     </section>
   );

@@ -11,12 +11,16 @@ from fastapi import Depends, FastAPI, Request
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
-from . import (catalog, chat, connector, daily_runs, ideas, instance, leads, orch_runs, mail, memvault, outbound, push,
-               reminders, scheduler, sessions, version, weekly, worker)
-from .api import (agent_routes, attachment_routes, auth_routes, automation_routes, board_routes, catchup_routes,
+from . import (calendar, calendar_google, catalog, chat, connector, daily_runs, ideas, instance, leads, orch_runs, mail,
+               memvault, outbound, pond_agents, pond_turns, push, reminders, sandbox, scheduler, sessions,
+               skills, version, weekly, worker)
+# pond_agents and skills register the pond_agent and pond_skill card approvers when imported (Release 3.9 Task 8)
+from .api import (agent_routes, attachment_routes, auth_routes, automation_routes, board_routes, calendar_routes,
+                  catchup_routes,
                   chat_routes, connect_routes, connection_routes, deps, hook_routes,
                   documents_routes, idea_routes, lead_routes,
-                  mail_routes, memory_routes, orchestrator_routes, people_routes, proposal_routes, push_routes,
+                  mail_routes, memory_routes, orchestrator_routes, people_routes, pond_routes, proposal_routes,
+                  push_routes,
                   reminder_routes, venture_routes, version_routes, week_routes,
                   work_routes)
 from .config import Settings, get_settings
@@ -45,20 +49,30 @@ SECURITY_HEADERS = {
 
 
 async def _sweep_interrupted(pool) -> None:
-    """A NORTHWIND turn runs inside this process; after a restart it cannot be resumed or safely retried.
-    Mark it uncertain so it no longer blocks dispatch, and tell the owner."""
+    """An OpenClaw turn (or, Release 3.9, a Pond agent's task turn) runs inside this process; after a restart it cannot
+    be resumed or safely retried. Mark it uncertain so it no longer blocks dispatch, and tell the owner."""
     async with pool.connection() as conn, conn.transaction():
         rows = await (await conn.execute(
-            """update message_commands set state = 'uncertain', reconciliation = 'interrupted by a restart; not retried',
-                   updated_at = now()
-               where mode = 'openclaw_cli' and state = 'sent' returning id, actor_user_id""")).fetchall()
+            """update message_commands c set state = 'uncertain',
+                   reconciliation = 'interrupted by a restart; not retried', updated_at = now()
+               where c.mode in ('openclaw_cli', 'pond') and c.state = 'sent'
+               returning c.id, c.actor_user_id, c.mode,
+                   (select p.display_name from profiles p
+                    where p.integration_id = c.integration_id and p.profile_key = c.profile_key) as agent""")
+        ).fetchall()
         for r in rows:
             await conn.execute("""update tasks set execution_state = 'failed', updated_at = now()
                                   where message_command_id = %s and execution_state in ('queued', 'running')""", (r["id"],))
-            env, agent = instance.openclaw_names()
-            await worker.notify(conn, r["actor_user_id"], "send_uncertain", f"{env} task outcome unknown",
-                                f"The command center restarted while {agent} was working. Check {env} before re-sending.",
-                                {}, f"cmd:{r['id']}:interrupted")
+            if r["mode"] == "pond":
+                title, body = ("Pond task outcome unknown",
+                               f"The command center restarted while {r['agent'] or 'a Pond agent'} was working. "
+                               "Check its page in Pond before re-sending.")
+            else:
+                env, agent = instance.openclaw_names()
+                title, body = (f"{env} task outcome unknown",
+                               f"The command center restarted while {agent} was working. Check {env} before re-sending.")
+            await worker.notify(conn, r["actor_user_id"], "send_uncertain", title, body, {},
+                                f"cmd:{r['id']}:interrupted")
 
 
 async def _purge_expired(pool) -> None:
@@ -104,6 +118,10 @@ def create_app(settings: Settings | None = None, *, start_background: bool = Tru
         app.state.settings, app.state.pool = settings, pool
         mail.SETTINGS = settings  # the approver and the worker read email_enabled at the moment they act
         app.state.registry, app.state.hermes = Registry(integrations), HermesConnector(agent_client)
+        # Release 3.9: the agents that live in Pond join the registry (and their integrations/profiles rows)
+        pond_agents.REGISTRY, pond_agents.POOL = app.state.registry, pool
+        await pond_agents.refresh(pool)
+        sandbox.SOCKET = settings.sandbox_socket  # Release 3.9 Task 5: the helper's socket (sandbox tools, Files tab)
         app.state.http = client
         worker.REPLY_BASE = {"origin": settings.origin, "public_url": settings.public_url}
         app.state.webhook = WebhookConnector(agent_client, **worker.REPLY_BASE)
@@ -113,6 +131,10 @@ def create_app(settings: Settings | None = None, *, start_background: bool = Tru
         outside_http = app.state.outside_http = outbound.client(settings,
                                                                 public_hosts=catalog.all_hosts(app.state.catalog))
         apollo.SETTINGS, apollo.HTTP = settings, outside_http  # Task 8: the orchestrator's Apollo tools read these at call time
+        # Release 3.8: Google (OAuth token endpoint and the Calendar API) through its own catalog-style client: those
+        # two hosts only, 443, public addresses, no redirects
+        google_http = calendar_google.HTTP = outbound.client(settings, public_hosts=calendar_google.GOOGLE_HOSTS)
+        calendar_google.POOL = pool  # the reconnect mark commits on its own connection
         # Release 3: one in-process scheduler. Later tasks add their jobs with app.state.scheduler.register/daily
         # before the loop starts (the loop only runs with the background workers).
         app.state.push_http = client
@@ -120,6 +142,9 @@ def create_app(settings: Settings | None = None, *, start_background: bool = Tru
         sched.register("push.flush", PUSH_FLUSH_S,
                        lambda now: push.flush(pool, now, settings=settings, client=client))
         sched.register("reminders.fire", reminders.FIRE_EVERY_S, lambda now: reminders.fire_due(pool, now))
+        # Release 3.8 Task 2: every connected person's calendar cache, every 10 minutes, as a background task (the
+        # tick never waits on Google; at most one run in flight)
+        sched.register("calendar.sync", calendar.SYNC_EVERY_S, lambda now: calendar.schedule_sync(pool, now))
         sched.register("mail.sync", settings.mail_sync_seconds,
                        lambda now: mail.scheduled_sync(pool, now, settings=app.state.settings))
         # Task 5: 07:00 morning plan (recovery until 12:00) and 18:00 evening report (until 23:00), local; they run
@@ -146,6 +171,9 @@ def create_app(settings: Settings | None = None, *, start_background: bool = Tru
         app.state.weekly_review.register(sched)
         # Release 3.6 Task 1: the orchestrator turns started from the app (POST /orchestrator/runs) and their live events
         app.state.orch_runs = orch_runs.Registry()
+        # Release 3.9 Task 6: the Pond agents' Talk box runs, keyed by the agent's id (one at a time per agent)
+        app.state.pond_runs = orch_runs.Registry()
+        pond_turns.STATE = app.state
         tasks = []
         await chat.start(app)
         if runtime is not None:
@@ -166,6 +194,7 @@ def create_app(settings: Settings | None = None, *, start_background: bool = Tru
                     # Release 3.6 Task 2: from here a cancelled orchestrator turn (connector, automation, Chat, app) is
                     # stored interrupted by run_ask, not stopped and not left running
                     app.state.orch_runs.closing = True
+                    app.state.pond_runs.closing = True
                     if runtime is not None:
                         await connector.stop(app)
         finally:
@@ -175,17 +204,22 @@ def create_app(settings: Settings | None = None, *, start_background: bool = Tru
                 with contextlib.suppress(asyncio.CancelledError):
                     await task
             await app.state.orch_runs.close()  # viewers hear "interrupted" before the turns are cancelled
+            await app.state.pond_runs.close()
             await chat.stop(app)
+            await calendar.stop()
             await mail.stop()
             await client.aclose()
             await agent_client.aclose()
             await outside_http.aclose()
+            await google_http.aclose()
             await pool.close()
 
     app = FastAPI(title="UACC", lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
     # Release 3.6.2 Task 2: the build this server serves (GET /api/v2/version), read from index.html now and again
     # whenever the file changes
     app.state.build_reader = version.BuildReader(FRONTEND)
+    # Release 3.8: uvicorn's access line for the Google OAuth callback drops its query string (state and code)
+    calendar_google.install_log_redaction()
 
     @app.middleware("http")
     async def harden(request: Request, call_next):
@@ -223,6 +257,8 @@ def create_app(settings: Settings | None = None, *, start_background: bool = Tru
     app.include_router(connect_routes.router)  # Release 3.4 Task 7: outside connectors (Apollo)
     app.include_router(idea_routes.router)  # Release 3.4 Task 5: the Ideas list
     app.include_router(week_routes.router)  # Release 3.3 Task 7: the Review screen (Week)
+    app.include_router(calendar_routes.router)  # Release 3.8: Settings -> Calendar, connect and disconnect
+    app.include_router(pond_routes.router)  # Release 3.9 Task 2: agents that live in Pond
     app.include_router(version_routes.router)  # Release 3.6.2 Task 2: "A new version of Pond is ready."
     app.include_router(hook_routes.router)  # Release 3.3 Task 10: webhook agents' replies (no session, no cookies)
 

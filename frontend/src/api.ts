@@ -1,8 +1,10 @@
 // Thin client for the UACC API. Cookies are httpOnly; the browser never sees an agent key.
 import type { GraphStatus } from "./vaultText.ts";
+import type { CalEvent, CalStatus } from "./calendarText.ts";
 import { parseSse, SSE_START, type RunEvent } from "./orchStream.ts";
 import type { OrchLink, OrchPanel } from "./orchLinks.ts";
 import type { ChatSession, SessionNoteMeta, SessionStep } from "./sessionText.ts";
+import type { PondStatus } from "./pondText.ts";
 
 export type { RunEvent } from "./orchStream.ts";
 
@@ -246,7 +248,9 @@ export interface Notice {
 }
 
 /** Card kinds (release 3). `payload` is the kind's signed data: render email cards only from it. */
-export type CardKind = "agent_message" | "email_send" | "playbook" | "morning_plan" | "reminder" | "weekly_plan" | "connect";
+export type CardKind = "agent_message" | "email_send" | "playbook" | "morning_plan" | "reminder" | "weekly_plan" | "connect"
+  | "calendar_event" | "calendar_share"  // Release 3.8: add or change an event; let an agent see the calendar
+  | "pond_agent" | "pond_skill";  // Release 3.9: the orchestrator's draft of a Pond agent (or a change, or an attach) and of a skill
 
 export interface EmailPayload {
   account_id: string; account_address: string; to: string[]; cc: string[]; bcc: string[]; subject: string; body: string;
@@ -388,8 +392,132 @@ export interface Instruction {
   thread_id?: string | null;
 }
 
-/** Only each company's main agent is managed by the command center. */
-export const mainProfiles = (i: Integration) => i.profiles.filter((p) => p.profile_key === i.main_profile);
+/** Only each company's main agent is managed by the command center. Release 3.9: every profile of the built-in `pond`
+ * integration is a main agent (one per Pond agent; the server lists only the live ones). */
+export const mainProfiles = (i: Integration) =>
+  i.runtime_kind === "pond" ? i.profiles : i.profiles.filter((p) => p.profile_key === i.main_profile);
+
+// Release 3.9: agents that live in Pond (/api/v2/pond). An owner reads everything; a member reads name, description,
+// status, model, skill names and version only (`skills` is then a list of names).
+export type { PondStatus };
+export interface PondSkillRef { skill_id: string; name: string | null; pin: number | null }
+export interface PondAgent {
+  id: string; name: string; description: string; status: PondStatus; model: string; version: number;
+  skills: PondSkillRef[] | string[];
+  /** Owners only from here on. */
+  instructions?: string; tools?: string[]; calendar?: boolean; outside_sources?: string[]; change_note?: string | null;
+  changed_at?: string; created_at?: string; archived_at?: string | null;
+}
+export type PondFields = Partial<Pick<PondAgent, "name" | "description" | "instructions" | "model" | "tools">> & {
+  skills?: { skill_id: string; pin: number | null }[];
+};
+export interface PondSaved { version: number; undo_until: string | null }
+export interface PondVersion {
+  version: number; name: string; description: string; instructions: string; model: string; tools: string[];
+  skills: { skill_id: string; pin: number | null }[]; outside_sources: string[]; via: string; change_note: string | null;
+  changed_at: string; changed_by_name: string | null;
+}
+export interface PondList { agents: PondAgent[]; limit: { used: number; max: number }; sandbox: { ready: boolean } }
+/** One skill of the library (GET /api/v2/pond/skills): the built-in first (read only, never attached to an agent). */
+export interface PondSkill {
+  id: string; name: string; version: number; description: string; files: string[]; outside_sources: string[];
+  archived_at: string | null; changed_at: string | null; builtin: boolean;
+}
+/** `set_up` false: no helper at all (NOT_SET_UP); a helper that is there but slow or busy is not ready, set up, with
+ * its own words. */
+export interface SandboxStatus { ready: boolean; set_up?: boolean; words: string }
+/** An entry of an agent's files: names come from the sandbox (outside text), shown as text only. */
+export interface PondFile { name: string; type: "file" | "dir" | "link" | "other"; size: number; modified: string | null }
+export interface PondFiles { path: string; entries: PondFile[]; cut: boolean; usage: { used_bytes: number; cap_bytes: number | null } }
+export interface PondTalkThread { id: string; title: string | null; updated_at: string; turns: number }
+/** One turn of a Talk conversation. `answer` and step summaries are the agent's words: plain text only. */
+export interface PondTalkTurn {
+  id: string; question: string; answer: string | null; error: string | null;
+  steps: { tool: string; ok: boolean; summary: string }[]; created_at: string; marked: boolean;
+}
+export interface PondTalkThreadDetail { id: string; title: string | null; updated_at: string; turns: PondTalkTurn[] }
+
+const pondPath = (id: string, rest = "") => `/api/v2/pond/agents/${encodeURIComponent(id)}${rest}`;
+const pathQuery = (path: string) => `?path=${encodeURIComponent(path)}`;
+export const pondApi = {
+  list: () => api.get<PondList>("/api/v2/pond/agents"),
+  get: (id: string) => api.get<{ agent: PondAgent }>(pondPath(id)),
+  /** Release 3.9 Task 10: the owner's own new agent (Edit myself). Turning on Read email or Calendar needs the passkey.
+   * `fromCard`: the orchestrator's card the draft came from: the agent keeps its outside marks and the server closes
+   * the card. */
+  create: (fields: PondFields, fromCard: string | null = null) =>
+    api.post<{ agent: PondAgent }>("/api/v2/pond/agents", fromCard ? { ...fields, from_card: fromCard } : fields),
+  /** A saved change is a new version against `base_version`; fields left out keep their value. */
+  change: (id: string, base_version: number, fields: PondFields) =>
+    api.put<{ agent: PondAgent; saved: PondSaved }>(pondPath(id), { base_version, ...fields }),
+  undo: (id: string, version: number) => api.post<{ agent: PondAgent; saved: PondSaved }>(pondPath(id, "/undo"), { version }),
+  restore: (id: string, version: number) => api.post<{ agent: PondAgent; saved: PondSaved }>(pondPath(id, "/restore"), { version }),
+  versions: (id: string) => api.get<{ versions: PondVersion[] }>(pondPath(id, "/versions")),
+  setStatus: (id: string, status: PondStatus) => api.post<{ agent: PondAgent }>(pondPath(id, "/status"), { status }),
+  /** The skills library, for the Skills tab's Attach (R13). */
+  skills: () => api.get<{ skills: PondSkill[]; limit: { used: number; max: number } }>("/api/v2/pond/skills"),
+  /** Attach, detach or re-pin: the agent's whole skill list, saved as a new version (R13). */
+  setSkills: (id: string, base_version: number, skills: { skill_id: string; pin: number | null }[]) =>
+    api.put<{ agent: PondAgent; saved: PondSaved }>(pondPath(id), { base_version, skills }),
+  sandbox: () => api.get<SandboxStatus>("/api/v2/pond/sandbox"),
+  files: (id: string, path = "") => api.get<PondFiles>(pondPath(id, `/files${pathQuery(path)}`)),
+  downloadUrl: (id: string, path: string) => pondPath(id, `/files/download${pathQuery(path)}`),
+  upload: (id: string, folder: string, file: File, onProgress?: (f: number) => void) =>
+    upload<{ path: string; size: number }>(pondPath(id, `/files${pathQuery(folder)}`), file, onProgress),
+  deleteFile: (id: string, path: string) => api.del<{ deleted: string }>(pondPath(id, `/files${pathQuery(path)}`)),
+  wipe: (id: string) => api.post<{ wiped: boolean }>(pondPath(id, "/files/wipe")),
+  /** The owner's message: 202 {turn_id, thread_id}; 409 paused or archived, 429 while it still answers. */
+  talk: (id: string, message: string, thread_id: string | null) =>
+    api.post<{ turn_id: string; thread_id: string }>(pondPath(id, "/runs"), thread_id ? { message, thread_id } : { message }),
+  eventsPath: (id: string, turnId: string) => pondPath(id, `/runs/${encodeURIComponent(turnId)}/events`),
+  stop: (id: string, turnId: string) => api.post<{ stopped: boolean }>(pondPath(id, `/runs/${encodeURIComponent(turnId)}/stop`)),
+  threads: (id: string) => api.get<{ data: PondTalkThread[] }>(pondPath(id, "/threads")),
+  thread: (id: string, threadId: string) => api.get<PondTalkThreadDetail>(pondPath(id, `/threads/${encodeURIComponent(threadId)}`)),
+};
+
+/** Release 3.9 Task 10: a skill in full (GET /api/v2/pond/skills/{id}): its steps and files with their text. */
+export interface PondSkillFile { path: string; text: string }
+export interface PondSkillFull {
+  id: string; name: string; version: number; description: string; body: string; files: PondSkillFile[];
+  outside_sources: string[]; archived_at: string | null; change_note: string | null; changed_at: string | null; builtin: boolean;
+}
+export interface PondSkillFields { name: string; description: string; body: string; files: PondSkillFile[] }
+export interface PondSkillVersion {
+  version: number; description: string; body: string; files: PondSkillFile[]; outside_sources: string[]; via: string;
+  change_note: string | null; changed_at: string; changed_by_name: string | null;
+}
+/** One of the orchestrator's skills (GET /api/v2/pond/orchestrator/skills): build-an-agent first (always on), then the attached ones. */
+export interface OrchSkill {
+  skill_id: string; name: string | null; version: number | null; pin: number | null; description: string; missing: boolean;
+  builtin: boolean;
+}
+/** A SKILL.md or a skill's .zip read in (POST /skills/import): its fields, and what saving them would refuse. */
+export interface SkillImport { skill: PondSkillFields; problem: string | null }
+
+const skillPath = (id: string, rest = "") => `/api/v2/pond/skills/${encodeURIComponent(id)}${rest}`;
+export const skillsApi = {
+  list: () => api.get<{ skills: PondSkill[]; limit: { used: number; max: number } }>("/api/v2/pond/skills"),
+  get: (id: string) => api.get<{ skill: PondSkillFull }>(skillPath(id)),
+  create: (fields: PondSkillFields, via: "screen" | "import") => api.post<{ skill: PondSkillFull }>("/api/v2/pond/skills", { ...fields, via }),
+  change: (id: string, base_version: number, fields: Partial<PondSkillFields>) =>
+    api.put<{ skill: PondSkillFull }>(skillPath(id), { base_version, ...fields }),
+  versions: (id: string) => api.get<{ versions: PondSkillVersion[] }>(skillPath(id, "/versions")),
+  restore: (id: string, version: number) => api.post<{ skill: PondSkillFull }>(skillPath(id, "/restore"), { version }),
+  archive: (id: string, archived: boolean) => api.post<{ skill: PondSkillFull }>(skillPath(id, "/archive"), { archived }),
+  /** Read a pasted SKILL.md; nothing is saved. */
+  importText: (text: string) => api.post<SkillImport>("/api/v2/pond/skills/import", { text }),
+  /** Read an uploaded SKILL.md or .zip; nothing is saved. */
+  importFile: (file: File) => upload<SkillImport>("/api/v2/pond/skills/import", file).done,
+  orch: () => api.get<{ skills: OrchSkill[] }>("/api/v2/pond/orchestrator/skills"),
+  setOrch: (skills: { skill_id: string; pin: number | null }[]) => api.put<{ skills: OrchSkill[] }>("/api/v2/pond/orchestrator/skills", { skills }),
+};
+
+/** Release 3.9 Task 10: approve or dismiss a card by its id and one-time nonce (the New agent sheet's Create). */
+export const cardsApi = {
+  approve: (id: string, nonce: string) =>
+    api.post<{ ok: boolean } & Record<string, unknown>>(`/api/v2/proposals/${encodeURIComponent(id)}/approve`, { nonce }),
+  dismiss: (id: string, nonce: string) => api.post(`/api/v2/proposals/${encodeURIComponent(id)}/dismiss`, { nonce }),
+};
 
 /** What to show for a failed call: the server's message (a string detail, or detail.message), else the fallback.
  *  Anything that is not an API error (offline, a cancelled passkey prompt) shows the fallback too. */
@@ -616,6 +744,8 @@ export interface BoardAgent {
   role?: string | null;
   /** Release 3.3: set only for a `webhook` agent (the webhook agent). */
   webhook?: BoardWebhook | null;
+  /** Release 3.9: set only for an agent that lives in Pond (its id and status). */
+  pond?: { agent_id: string; status: PondStatus } | null;
   online: { state: string; label: string; checked: string | null };
   can_send: BoardCanSend;
   authorized: { free_requests?: string[]; acts_by_card?: boolean; plan_today: "approved" | "waiting" | "skipped" | "none";
@@ -791,3 +921,39 @@ export interface Idea {
   days_untouched: number; created_at: string; document_id?: string | null;
 }
 export interface IdeasList { ideas: Idea[]; mine_hint: string | null }
+
+// --- Release 3.8: Calendar (each person's own Google Calendar; owners pick which agents may see theirs) -----------
+export type { CalEvent, CalStatus } from "./calendarText.ts";
+
+/** GET /api/v2/calendar/status. Never the client secret; an owner sees the client id's last 6 characters. */
+export interface CalendarStatus {
+  app_configured: boolean; connected: boolean; status: "ok" | "reconnect" | null; google_email: string | null;
+  calendars: string[]; last_synced_at: string | null; redirect_uri: string; can_configure: boolean; client_id_hint: string | null;
+}
+export interface CalendarEvents { events: CalEvent[]; status: CalStatus; last_synced_at?: string | null }
+export interface CalendarAdded { ok: true; existing: boolean; event: CalEvent & { google_id: string } }
+export interface CalendarItem { id: string; name: string; primary: boolean; chosen: boolean }
+export interface CalendarAgent { integration_id: string; profile_key: string; agent: string; company: string; access: "off" | "read"; outside: boolean }
+
+const CAL = "/api/v2/calendar";
+/** Every Calendar route (Release 3.8 Tasks 1-3). */
+export const calendarApi = {
+  status: () => api.get<CalendarStatus>(`${CAL}/status`),
+  /** Owner only, behind the passkey (401 step_up_required). */
+  setApp: (client_id: string, client_secret: string) =>
+    api.put<{ ok: true; client_id_hint: string; reconnect_all: number; message?: string }>(`${CAL}/google/app`,
+      { client_id, client_secret }),
+  /** Google's consent URL; the browser goes there and comes back to #calendar?connected=1 or ?calendar_error=<code>. */
+  connect: () => api.post<{ url: string }>(`${CAL}/google/connect`),
+  disconnect: () => api.del<{ ok: true; disconnected: boolean }>(`${CAL}/connection`),
+  events: (from: string, days: number) =>
+    api.get<CalendarEvents>(`${CAL}/events?from=${encodeURIComponent(from)}&days=${Math.max(1, Math.min(42, Math.round(days)))}`),
+  add: (body: Record<string, unknown>) => api.post<CalendarAdded>(`${CAL}/events`, body),
+  calendars: () => api.get<{ calendars: CalendarItem[]; chosen: string[] }>(`${CAL}/calendars`),
+  choose: (ids: string[]) => api.put<{ ok: true; ids: string[] }>(`${CAL}/calendars`, { ids }),
+  agents: () => api.get<{ agents: CalendarAgent[] }>(`${CAL}/agents`),
+  /** Owner only. An agent hosted outside Pond: 409 {confirm_required, message} without confirm, then the passkey. */
+  setAgent: (a: { integration_id: string; profile_key: string }, access: "off" | "read", confirm = false) =>
+    api.put<{ access: string; name: string }>(`${CAL}/agents/${encodeURIComponent(a.integration_id)}/${encodeURIComponent(a.profile_key)}`,
+      { access, confirm }),
+};

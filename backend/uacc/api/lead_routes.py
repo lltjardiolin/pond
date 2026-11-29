@@ -144,7 +144,8 @@ async def lead_from_apollo(body: FromApolloIn, request: Request, principal: Prin
                 "name": body.name, "company": body.company, "next_step": body.next_step, "venture_id": body.venture_id,
                 "apollo_id": cite.get("apollo_id"), "source": "apollo"}, pending=False, turn_id=body.turn_id,
                 # final review M-5: every outside mark of the turn (email too, if it read mail), apollo always
-                outside_sources=sorted({"apollo", *agent_tools.outside_origins(turn["tainted_by"])}))
+                outside_sources=sorted({"apollo", *agent_tools.outside_origins(
+                    agent_tools.qualify(turn["tainted_by"], principal.user_id))}))
         except (leads.LeadInvalid, leads.LeadDuplicate) as exc:
             raise _refused(exc) from None
     return {"lead": lead}

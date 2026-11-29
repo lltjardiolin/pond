@@ -154,6 +154,8 @@ class Settings(BaseSettings):
     # (the graph job's StateDirectory, owned by its own user uacc-graph, group-readable by the app).
     # graphify: the pinned install (/opt/uacc/graphify/<version>); unset = the baseline graph only. graph_schema: the
     # graph.json schema_version the import accepts. The app never runs Graphify (its own unit does, Task 3).
+    # Release 3.9: the pond-sandbox helper's socket (root-run, socket-activated); missing = "Sandbox not set up yet"
+    sandbox_socket: Path = Path("/run/pond-sandbox/pond-sandbox.sock")
     vault_dir: Path = SECRETS_DIR / "vault"
     graph_dir: Path = Path("/var/lib/uacc-graph")
     graphify: Path | None = None

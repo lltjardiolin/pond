@@ -63,7 +63,7 @@ async def test_populated_vault_counts_refusals_and_hidden_amounts(app, client, o
     await _doc(client, "Portal login for Halcyon Supply", "user owner\npassword: hunter22x")
     await _doc(client, "Site deploy steps", "export OPENAI_KEY=sk-abcdefghijklmnop1234")
     await _doc(client, "sk-abcdefghijklmnop5678", "the title is the key")
-    await _doc(client, "Laptop quote for the Cebu office", "Quoted PHP 45,000 for two units.")
+    await _doc(client, "Laptop quote for the Harbor office", "Quoted PHP 45,000 for two units.")
     await _doc(client, "Weekly plan", "Call the supplier on Monday.")
     st = await _status(client)
     assert st["counts"]["document"] == 2 and st["notes"] >= 2 and st["links"] >= 0
@@ -72,7 +72,7 @@ async def test_populated_vault_counts_refusals_and_hidden_amounts(app, client, o
     assert {r["title"] for r in st["refused"]} == {f"A document from {_today()}"}
     assert st["row_notes"] == 2
     assert all(r["kind"] == "document" and r["db_id"] for r in st["refused"])
-    assert [h["title"] for h in st["hidden"]] == ["Laptop quote for the Cebu office"]
+    assert [h["title"] for h in st["hidden"]] == ["Laptop quote for the Harbor office"]
     text = json.dumps(st)
     for leak in ("hunter22x", "sk-abcdefghijklmnop", "45,000", "Portal login", "Halcyon", "Site deploy"):
         assert leak not in text
@@ -334,11 +334,11 @@ async def test_failed_banner_clears_after_a_good_reconcile(app, client, on):
 
 async def test_not_found_needs_two_shared_words_and_keeps_the_notes(app, client, on):
     uid = on["user_id"]
-    await _doc(client, "Office lease", "The lease for the Makati office renews in March.")
+    await _doc(client, "Office lease", "The lease for the Riverside office renews in March.")
     t1 = await _turn(app, uid, "I couldn't find that.", "Acme lease")  # one shared word: not counted
     assert (await client.post("/api/v2/memory/not-found", headers=H, json={"turn_id": str(t1)})).json()["counted"] \
         is False
-    t2 = await _turn(app, uid, "I couldn't find that.", "Makati office lease")
+    t2 = await _turn(app, uid, "I couldn't find that.", "Riverside office lease")
     assert (await client.post("/api/v2/memory/not-found", headers=H, json={"turn_id": str(t2)})).json()["counted"]
     (st,) = await _rows(app, "select not_found_matches from vault_state where user_id = %s", uid)
     (note,) = await _rows(app, "select id from vault_notes where title = 'Office lease'")

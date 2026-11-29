@@ -18,6 +18,7 @@ from uuid import UUID
 from . import agent_tools, audit, policy, scope, worker
 from .agent_tools import delivery, status_by
 from .timeutil import local_date
+from .registry import POND, lock_key
 
 WEEK = timedelta(days=7)
 FAILED_SHOWN = timedelta(days=2)  # a never-delivered instruction stays on Working on this long
@@ -312,15 +313,26 @@ async def agent_card(conn, registry, user_id, iid: str, pkey: str, integ: dict |
             "company": integ["display_name"] if integ else config["display_name"],
             "runtime_kind": config["runtime_kind"], "role": config.get("role"),
             "webhook": await _webhook_block(conn, registry, iid, integ) if config["runtime_kind"] == "webhook" else None,
+            # Release 3.9: a Pond agent's card links to its page and shows whether it is paused
+            "pond": {"agent_id": pkey, "status": registry.pond_status(pkey)} if iid == POND else None,
             **ind, "working_on": working[:WORKING_ROWS], "plan_today": plan, "plans_open": plans_open,
             "stuck": stuck, "last_update": last_update, "done_week": done_week}
+
+
+def _others_calendar(viewer: scope.Viewer, task: dict) -> bool:
+    """Final fix M-5: the task was written after reading the calendar of someone other than this viewer."""
+    owners = agent_tools.calendar_owners(task.get("outside_sources"), task.get("owner_user_id"))
+    return any(o != str(viewer.user_id).lower() for o in owners)
 
 
 def shown_title(viewer: scope.Viewer, task: dict) -> str:
     """An item's title as this viewer may see it: an outside-hosted member sees it only when it is the app's own title
     of a fixed request that names no lead (tasks.request_kind); every other title (the orchestrator's or the owner's words, a lead's
-    name) is scope.HIDDEN."""
+    name) is scope.HIDDEN. Final fix M-5: a member sees worker.MARKED_TITLE for a task written after reading someone
+    else's calendar (the spec's member anti-goal); its own calendar's task keeps its title."""
     if not viewer.outside_hosted:
+        if not viewer.is_owner and _others_calendar(viewer, task):
+            return worker.MARKED_TITLE
         return task["title"] or ""
     kind = task.get("request_kind")
     return task["title"] or "" if kind in policy.REQUEST_KINDS and kind not in policy.LEAD_KINDS else scope.HIDDEN
@@ -355,6 +367,8 @@ def _for_member(viewer: scope.Viewer, rows, working, stuck, done_week, plan, pla
             entry["title"] = shown_title(viewer, t) if entry.get("n") is None else TEXT_HIDDEN
             if "reply_excerpt_untrusted" in entry:
                 entry["reply_excerpt_untrusted"] = None
+        elif t and entry.get("n") is None and _others_calendar(viewer, t):
+            entry["title"] = worker.MARKED_TITLE
     for p in ([plan] if plan else []) + plans_open:
         t = by_id.get(p["task_id"], {})
         p["asked_by"] = t.get("asked_by")
@@ -367,6 +381,8 @@ def _for_member(viewer: scope.Viewer, rows, working, stuck, done_week, plan, pla
             p["title"] = shown_title(viewer, t)
             for i in p["items"]:
                 i["text"] = TEXT_HIDDEN
+        elif t and _others_calendar(viewer, t):
+            p["title"] = worker.MARKED_TITLE
     if outside:
         last_update["excerpt_untrusted"] = None
 
@@ -488,7 +504,7 @@ async def ask_status(conn, registry, principal, task_id: UUID) -> dict:
     (send_state's gate, the hard rules, DAILY_AGENT_CAP: it counts toward the cap); a busy agent gets it when free."""
     t = await _own_instruction(conn, principal.user_id, task_id)
     iid, pkey = t["integration_id"], t["profile_key"]
-    if iid not in registry.integration_ids() or registry.main_targets().get(iid) != pkey:
+    if iid not in registry.integration_ids() or not registry.is_main(iid, pkey):
         raise BoardError(404, "task not found")
     name = registry.display_name(iid, pkey)
     if t["items"] is not None:
@@ -498,17 +514,18 @@ async def ask_status(conn, registry, principal, task_id: UUID) -> dict:
         message = policy.render_request("plan_status", {"items": numbers})
     else:
         message = policy.render_request("task_status")
-    openclaw = registry.integration(iid)["runtime_kind"] == "openclaw"
-    session_key = f"agent:main:uacc-{t['id']}" if openclaw and t["session_key"] == f"agent:main:uacc-{t['id']}" \
+    keyed = registry.keyed(iid)  # OpenClaw and Pond: the task's own key agent:main:uacc-<task id>
+    session_key = f"agent:main:uacc-{t['id']}" if keyed and t["session_key"] == f"agent:main:uacc-{t['id']}" \
         else None
     # The sweep's own guards (worker.tracker_sweep, the evening run): a status check goes only into the
     # instruction's own conversation, and never while its run is still open.
-    if not (bool(session_key) if openclaw else t["session_id"] is not None):
+    if not (bool(session_key) if keyed else t["session_id"] is not None):
         raise BoardError(409, NO_CONVERSATION)
     if worker.run_open(t["command_state"], t["command_updated_at"], t["command_reconciliation"]):
         raise BoardError(409, RUN_OPEN)
     title = f"{ASK_TITLE}{t['title'] or 'instruction'}"[:120]
-    await conn.execute("select pg_advisory_xact_lock(hashtext(%s))", (iid,))  # shared with _open_gates and cards
+    await conn.execute("select pg_advisory_xact_lock(hashtext(%s))",  # shared with _open_gates and cards
+                       (lock_key(iid, pkey),))
     state = await agent_tools.send_state(conn, registry, iid, pkey)
     if err := agent_tools.gate_error(state, name):
         raise BoardError(409, err)
@@ -528,7 +545,7 @@ async def ask_status(conn, registry, principal, task_id: UUID) -> dict:
     new_id = await agent_tools.send_internal_instruction(
         conn, registry, user_id=principal.user_id, device_id=principal.device_id, thread_id=t["thread_id"],
         integration_id=iid, profile_key=pkey, title=title, message=message, nudge_count=1, nudge_of=t["id"],
-        session_id=None if openclaw else t["session_id"], session_key=session_key)
+        session_id=None if keyed else t["session_id"], session_key=session_key)
     await conn.execute("update tasks set owner_ask = true where id = %s", (new_id,))
     # The owner's ask is a nudge of the original too: the board's "nudged n" counts it and the sweep sends no second check.
     # A 'sent' one restarts the sweep's 2 h wait (then it goes stuck, "no reply after a status check"); a stuck one

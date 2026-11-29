@@ -4,7 +4,10 @@ import {
   agentOf, companyOf, type EmailPayload, type Integration, type MorningPlanPayload, type PlaybookPayload, type Proposal,
   type WeeklyPlanPayload, type WeeklyVenture,
 } from "./api";
+import { localOffsetMs } from "./localtime.ts";
 import { orchName } from "./orchestrator.ts";
+import { calendarSummary } from "./calendarText";
+import { agentWidening } from "./pondText";
 import { planAgentNames } from "./ventureText";
 
 const strs = (v: unknown): string[] | null => (Array.isArray(v) && v.every((x) => typeof x === "string") ? v : null);
@@ -64,7 +67,13 @@ export const kindOf = (p: Proposal) => p.kind ?? "agent_message";
 
 export const KIND_LABEL: Record<string, string> = {
   agent_message: "Approval", email_send: "Send email", playbook: "Playbook", morning_plan: "Morning plan", reminder: "Reminder",
-  weekly_plan: "Weekly plan", connect: "Connect",
+  weekly_plan: "Weekly plan", connect: "Connect", calendar_event: "Calendar", calendar_share: "Calendar",
+  pond_agent: "Pond agent", pond_skill: "Skill",
+};
+
+const expiresIn = (p: Proposal) => {
+  const left = p.expires_in_s ?? Math.max(0, (new Date(p.expires_at).getTime() - Date.now()) / 1000);
+  return left >= 3600 ? `${Math.round(left / 3600)}h` : `${Math.max(1, Math.round(left / 60))}m`;
 };
 
 const itemCount = (plan: MorningPlanPayload) => plan.agents.reduce((n, a) => n + a.diff_items.length, 0);
@@ -101,6 +110,12 @@ export function cardSummary(p: Proposal, integrations: Integration[]): { eyebrow
       title: pb.previous_text === null ? `Approve ${pb.agent}'s normal day` : `Change ${pb.agent}'s normal day`,
       sub: `${pb.base_version === null ? "Version 1" : `Replaces version ${pb.base_version}`} · drafted by ${orchName()}` };
   }
+  if (kind === "calendar_event" || kind === "calendar_share") return calendarSummary(kind, p.payload, p.title);  // Release 3.8
+  if (kind === "pond_agent" || kind === "pond_skill") {  // Release 3.9 Task 10: the orchestrator's drafts; nothing leaves Pond
+    const widen = kind === "pond_agent" && agentWidening(p.payload).length > 0;
+    return { eyebrow: `${KIND_LABEL[kind]} · drafted by ${orchName()}`, title: p.title,
+      sub: `${widen ? "Asks for your passkey · " : ""}Expires in ${expiresIn(p)}` };
+  }
   if (kind === "connect") {  // Release 3.4: a Connect card names a service, never an agent
     const left = p.expires_in_s ?? Math.max(0, (new Date(p.expires_at).getTime() - Date.now()) / 1000);
     return { eyebrow: "Connect · outside service", title: p.title,
@@ -113,7 +128,7 @@ export function cardSummary(p: Proposal, integrations: Integration[]): { eyebrow
 }
 
 /** Today's date in local as "YYYY-MM-DD" (the morning plan's `date`). */
-export const localToday = (now = Date.now()) => new Date(now + 8 * 3600_000).toISOString().slice(0, 10);
+export const localToday = (now = Date.now()) => new Date(now + localOffsetMs()).toISOString().slice(0, 10);
 
 /** What "Ask again" asks the orchestrator for an expired card: a fresh card for the same thing. Only the card id is named, never
  * its (model-written) title, so no card text becomes the owner's own words. */

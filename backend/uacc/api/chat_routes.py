@@ -424,7 +424,7 @@ async def _ask_orchestrator(request: Request, principal: Principal, conv_id: UUI
             state, principal, question, f"From Chat: {conv['title'] or 'conversation'}"[:80], _rt(request).track,
             thread_id=prior["loki_thread_id"] if prior else None,
             taint=((orchestrator_routes.CHAT_TAINT,) if orchestrator_routes.CHAT_TAINT in taint else ())
-            + tuple(agent_tools.outside_taint(taint)),  # Task 6 fix round 1: "chat:email" stays with the turn
+            + tuple(agent_tools.marked_taint(taint)),  # Task 6 fix round 1 / 3.8: "chat:email", "chat:calendar" stay
             on_done=on_done, typed=typed)
     except HTTPException as exc:
         detail = exc.detail.get("message") if isinstance(exc.detail, dict) else exc.detail

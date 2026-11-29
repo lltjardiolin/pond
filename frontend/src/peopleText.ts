@@ -4,10 +4,10 @@
 export type Role = "owner" | "member";
 export interface Viewer { role?: string | null; outside_hosted?: boolean }
 
-/** Tabs only an owner gets: members have no the orchestrator, Chat, Decisions, Mail or Tasks. */
+/** Tabs only an owner gets: members have no orchestrator, Chat, Decisions, Mail or Tasks. */
 const OWNER_TABS = new Set(["orchestrator", "chat", "decisions", "mail", "tasks"]);
 /** Tabs an outside-hosted member (the webhook agent's sign-in) never gets, on top of the member rule. */
-const NOT_OUTSIDE = new Set(["sessions", "documents", "leads", "ideas"]);
+const NOT_OUTSIDE = new Set(["sessions", "documents", "leads", "ideas", "calendar"]);  // calendar: Release 3.8, never connects
 
 export const isOwner = (v: Viewer) => v.role === "owner";
 
@@ -18,9 +18,11 @@ export function tabAllowed(tab: string, v: Viewer): boolean {
   return !(v.outside_hosted && NOT_OUTSIDE.has(tab));
 }
 
-/** Settings sections a member gets: Account, Devices (their own passkeys) and Notifications. */
-const MEMBER_SECTIONS = new Set(["account", "devices", "notifications"]);
-export const sectionAllowed = (section: string, v: Viewer) => isOwner(v) || MEMBER_SECTIONS.has(section);
+/** Settings sections a member gets: Account, Devices (their own passkeys) and Notifications; Release 3.8 adds
+ * Calendar (their own Google Calendar), except for the outside-hosted member, who never connects one. */
+const MEMBER_SECTIONS = new Set(["account", "devices", "notifications", "calendar"]);
+export const sectionAllowed = (section: string, v: Viewer) =>
+  isOwner(v) || (MEMBER_SECTIONS.has(section) && !(section === "calendar" && v.outside_hosted));
 
 const WORDS = ["no", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten"];
 const countWord = (n: number) => WORDS[n] ?? String(n);

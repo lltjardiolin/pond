@@ -1,11 +1,37 @@
 import { useCallback, useEffect, useState } from "react";
-import { api, mainProfiles, type Board, type Catchup, type Integration } from "../api";
+import { api, calendarApi, mainProfiles, type Board, type Catchup, type Integration } from "../api";
 import { canSendChip, countsPill, notDelivered, spanWords } from "../board";
 import { ErrorNote, MineNote, MineToggle, Status, When } from "../components";
 import { useMyVentures } from "../mine";
 import { mineLine } from "../peopleText";
 import { Icon } from "../icons";
-import { localDay, localTime } from "../localtime";
+import { localDay, localOffsetMs, localTime } from "../localtime";
+import { localIsoDate, nextLine } from "../calendarText";
+
+/** Release 3.8: on a phone, "Next: 15:00 Call with Ana" from today and tomorrow, opening the Calendar. Nothing shows
+ * when the calendar is not connected, Google did not answer, or nothing timed is still to come. */
+function NextEvent({ openCalendar }: { openCalendar: () => void }) {
+  const [line, setLine] = useState<string | null>(null);
+  useEffect(() => {
+    if (!window.matchMedia?.("(max-width: 760px)").matches) return;  // the wide nav has Calendar itself
+    let gone = false;
+    const get = () => {
+      const today = localIsoDate(Date.now());
+      calendarApi.events(today, 2).then((r) => {
+        if (gone) return;
+        // not connected: nothing to show until the page is opened again, so stop asking (final fix M-9)
+        if (r.status === "not_connected") { clearInterval(t); setLine(null); return; }
+        setLine(nextLine(r.events, Date.now(), today));
+      }).catch(() => { /* no line */ });
+    };
+    const t = setInterval(get, 5 * 60000);  // declared before the first answer can arrive (get's .then reads it)
+    get();
+    return () => { gone = true; clearInterval(t); };
+  }, []);
+  if (!line) return null;
+  return <button type="button" className="cal-next narrow-only-flex" onClick={openCalendar}>
+    <Icon name="calendar" size={16} /><span className="grow">{line}</span><Icon name="chevRight" size={14} /></button>;
+}
 
 /** The Overview's catch-up lines about the board (Figma 65:8701): reports done to confirm, stuck, not delivered. */
 function boardLines(c: Catchup | null, b: Board | null, now: number): { key: string; text: string; action: string; link: string | null }[] {
@@ -21,8 +47,10 @@ function boardLines(c: Catchup | null, b: Board | null, now: number): { key: str
   return out.slice(0, 6);
 }
 
-export default function MissionControl({ integrations: allIntegrations, reload, openBoard, isOwner = true, outsideHosted = false }: {
+export default function MissionControl({ integrations: allIntegrations, reload, openBoard, isOwner = true, outsideHosted = false, openCalendar }: {
   integrations: Integration[]; reload: () => void; openBoard: (link?: string | null) => void;
+  /** Release 3.8: the Calendar screen (left out for the outside-hosted member). */
+  openCalendar?: () => void;
   /** Release 3.4: a member reads their ventures' counts and board only (no catch me up, no Check now). */
   isOwner?: boolean; outsideHosted?: boolean;
 }) {
@@ -38,7 +66,9 @@ export default function MissionControl({ integrations: allIntegrations, reload, 
     // Reading catch me up does not mark it seen (that is POST /catchup/seen, from the orchestrator's block only). Owners only.
     if (isOwner) api.get<Catchup>("/api/v2/catchup").then(setCatchup).catch(() => { /* no lines */ });
   }, [isOwner, mine]);
-  const integrations = mine && mineIntegrations ? mineIntegrations : allIntegrations;
+  // Release 3.9 (R14): the environment cards and counts are the connected systems; Pond's own agents (runtime `pond`,
+  // no native sessions, never offline) are on the board instead.
+  const integrations = (mine && mineIntegrations ? mineIntegrations : allIntegrations).filter((i) => i.runtime_kind !== "pond");
   useEffect(() => {
     loadBoard();
     const t = window.setInterval(() => { if (!document.hidden) loadBoard(); }, 30000);
@@ -91,7 +121,7 @@ export default function MissionControl({ integrations: allIntegrations, reload, 
         </div>
         <div className="clock">
           {/* local time, like every time in the app (Global Constraints). */}
-          <span>{localDay(now)} {new Date(now.getTime() + 8 * 3600_000).getUTCFullYear()}<br />{localTime(now)}</span>
+          <span>{localDay(now)} {new Date(now.getTime() + localOffsetMs()).getUTCFullYear()}<br />{localTime(now)}</span>
           {board ? <>{pill}<span className="small muted counts-hint">Opens the board</span>
           </> : allLive
             ? <span className="live-pill"><i aria-hidden />Live systems</span>
@@ -104,6 +134,7 @@ export default function MissionControl({ integrations: allIntegrations, reload, 
       {outsideHosted && <p className="outside-banner" role="note"><Icon name="eyeOff" size={18} />Outside-hosted account: statuses, counts and
         app-written titles only.</p>}
       {mine && <MineNote line={mineLine(titles, total)} hint={board?.mine_hint} />}
+      {openCalendar && <NextEvent openCalendar={openCalendar} />}
       {board && <div className="counts-narrow">{pill}
         <span className="small muted counts-hint">Tap to open the board. Three separate checks, not one green light.</span></div>}
 

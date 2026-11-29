@@ -14,6 +14,30 @@ assert.equal(taintLabel("apollo"), "Apollo");
 assert.equal(taintLabel("email, apollo"), "email, Apollo");
 assert.equal(taintLabel("history:apollo, chat"), "history:Apollo, From Chat");
 assert.equal(taintLabel("chat"), "From Chat");
+// Release 3.8 Task 8: the calendar in words; never a uuid
+const U = "0f8fad5b-d9cb-469f-a165-70867728950e";
+assert.equal(taintLabel(`calendar:${U}`), "Your calendar");
+assert.equal(taintLabel("calendar"), "Your calendar");
+assert.equal(taintLabel(`idea:calendar:${U}`), "Idea from your calendar");
+assert.equal(taintLabel(`history:calendar:${U}`), "Earlier messages from your calendar");
+assert.equal(taintLabel(`document:calendar:${U}`), "Document from your calendar");
+assert.equal(taintLabel(`memory:calendar:${U}`), "Memory note from your calendar");
+assert.equal(taintLabel(`chat:calendar:${U}`), "Chat from your calendar");
+assert.equal(taintLabel("history:calendar"), "Earlier messages from your calendar");
+assert.equal(taintLabel(`calendar:${U.toUpperCase()}`), "Your calendar");
+assert.equal(taintLabel(`email, calendar:${U}, chat`), "email, Your calendar, From Chat");
+assert.equal(taintLabel(`calendar:${U}, history:calendar:${U}`), "Your calendar, Earlier messages from your calendar");
+assert.ok(!/[0-9a-f]{8}-[0-9a-f]{4}/i.test(taintLabel(`weekly:other:${U}`)));
+// final fix (m1): another person's calendar reads "a teammate's", never their uuid; the viewer's own reads "your"
+const V = "11111111-2222-4333-8444-555555555555";
+assert.equal(taintLabel(`calendar:${U}`, V), "A teammate's calendar");
+assert.equal(taintLabel(`document:calendar:${U}`, V), "Document from a teammate's calendar");
+assert.equal(taintLabel(`document:calendar:${U}`, U.toUpperCase()), "Document from your calendar");
+assert.equal(taintLabel("history:calendar", V), "Earlier messages from your calendar");  // a bare mark is the viewer's
+assert.equal(taintLabel(`calendar:${V}, idea:calendar:${U}`, V), "Your calendar, Idea from a teammate's calendar");
+assert.ok(!taintLabel(`chat:calendar:${U}`, V).includes(U));
+assert.equal(taintLabel("history:apollo"), "history:Apollo");  // other labels unchanged
+assert.equal(taintLabel("email:thread-7"), "email:thread-7");
 
 assert.equal(actionLabel({ name: "apollo_search_people" }), "Search people");
 assert.equal(actionLabel({ name: "Sequences and enrolment" }), "Sequences and enrolling contacts");

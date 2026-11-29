@@ -20,6 +20,11 @@ import NotificationSettings from "./NotificationSettings";
 import VentureSettings from "./VentureSettings";
 import Connections from "./Connections";
 import { orchName } from "../orchestrator.ts";
+import CalendarSettings from "./CalendarSettings";
+import SkillSettings from "./SkillSettings";
+import { ConfirmDialog } from "../ConfirmDialog";
+import { hasUnsaved, leaveWords, setLeaveGuard } from "../leaveGuard";
+import { NEW_WORDS } from "../pondText";
 
 const APPEARANCES: { id: Appearance; label: string }[] = [
   { id: "device", label: "Follow device" }, { id: "dark", label: "Dark" }, { id: "light", label: "Light" },
@@ -551,7 +556,7 @@ function PrivateDetails() {
 }
 
 export type SettingsSection = "account" | "people" | "devices" | "private" | "connections" | "chat" | "notifications" | "email" | "automations"
-  | "ventures" | "memory" | "orch-feedback";
+  | "ventures" | "memory" | "orch-feedback" | "calendar" | "skills";
 const SECTIONS: { id: SettingsSection; label: string; lead: string }[] = [
   { id: "account", label: "Account", lead: "Appearance on this device, your name, and signing out." },
   { id: "people", label: "People", lead: "People: who signs in, as owner or member, and which ventures each member sees." },
@@ -560,8 +565,10 @@ const SECTIONS: { id: SettingsSection; label: string; lead: string }[] = [
   { id: "connections", label: "Connections", lead: "Connections: apps that reach Pond from outside, and outside services Pond reads from." },
   { id: "chat", label: "Chat", lead: "Claude and ChatGPT for the Chat tab. Both use your own sign-ins and can only read." },
   { id: "notifications", label: "Notifications", lead: "Pushes to this phone for things waiting for you. Never mail text, contact names or amounts." },
+  { id: "calendar", label: "Calendar", lead: "Your Google Calendar: what Pond shows, and which agents may see it. Nothing is added without your tap." },
   { id: "email", label: "Email", get lead() { return `Mail accounts ${orchName()} can read and draft from. Nothing is sent without your tap. Each person adds their own.`; } },
   { id: "automations", label: "Automations", get lead() { return `Runs ${orchName()} does on its own, local time. Anything that leaves the company still waits for your tap.`; } },
+  { id: "skills", label: "Skills", get lead() { return NEW_WORDS.skillsLead; } },
   { id: "ventures", label: "Ventures", lead: "Ventures: the businesses the weekly plan and the Friday scorecard are grouped by. One list for the whole business; every owner sees and edits it." },
   { id: "memory", label: "Memory", get lead() { return `What ${orchName()} and Chat can look up for you, built by the app from its own records. No model writes here.`; } },
   { id: "orch-feedback", get label() { return `${orchName()} feedback`; }, get lead() { return `${orchName()} feedback: the answers you rated, newest first, for your own review. ${orchName()} never reads them.`; } },
@@ -569,7 +576,7 @@ const SECTIONS: { id: SettingsSection; label: string; lead: string }[] = [
 
 export default function Settings({ onSignedOut, onRenamed, section, setSection, openDocuments, openChat, openDecisions, decisions = 0,
   openMail, integrations = [], openCard, openWeek, weekWaiting = false, openLeads, staleLeads = 0, openIdeas, isOwner = true,
-  outsideHosted = false, displayName }: {
+  outsideHosted = false, displayName, openCalendar }: {
   onSignedOut: () => void; onRenamed: () => void;
   section: SettingsSection; setSection: (s: SettingsSection) => void;
   /** Release 3.4: each is left out for a person who does not get that screen (a member has no Chat, Mail or Decisions;
@@ -585,6 +592,8 @@ export default function Settings({ onSignedOut, onRenamed, section, setSection, 
   openLeads?: () => void; staleLeads?: number;
   /** Release 3.4: Ideas, the row under Leads on a phone (a Documents sub-tab on the desktop). */
   openIdeas?: () => void;
+  /** Release 3.8: the Calendar screen, the first row here on a phone (left out for the outside-hosted member). */
+  openCalendar?: () => void;
 }) {
   const [devices, setDevices] = useState<Device[]>([]);
   const [label, setLabel] = useState("");
@@ -622,10 +631,20 @@ export default function Settings({ onSignedOut, onRenamed, section, setSection, 
     onSignedOut();
   }
 
+  // Release 3.9 Task 10: a section with unsaved edits (a skill) asks before another section replaces it.
+  const [askSection, setAskSection] = useState<SettingsSection | null>(null);
+  const pick = (s: SettingsSection) => { if (s !== section && hasUnsaved()) setAskSection(s); else setSection(s); };
   const lead = SECTIONS.find((x) => x.id === section)?.lead;
   return (
     <section>
-      {/* Phone: the tab bar is full, so Week, Leads, Ideas, Decisions, Mail, Documents and Chat live here under More. */}
+      {/* Phone: the tab bar is full, so Calendar, Week, Leads, Ideas, Decisions, Mail, Documents and Chat live here under More. */}
+      {openCalendar && (
+        <button className="more-entry narrow-only-flex" onClick={openCalendar}>
+          <span className="doc-empty-badge small-badge"><Icon name="calendar" size={22} /></span>
+          <span className="grow"><b>Calendar</b><span className="meta block">Your Google Calendar: month, week and agenda</span></span>
+          <Icon name="chevRight" size={16} />
+        </button>
+      )}
       {openWeek && (
         <button className={`more-entry narrow-only-flex${weekWaiting ? " more-entry-on" : ""}`} onClick={openWeek}>
           <span className="doc-empty-badge small-badge"><Icon name="calendar" size={22} /></span>
@@ -671,6 +690,12 @@ export default function Settings({ onSignedOut, onRenamed, section, setSection, 
           : "Shared with your ventures, and your own notes"}</span></span>
         <Icon name="chevRight" size={16} />
       </button>}
+      {/* Release 3.9 Task 10: Settings → Skills, a row of its own on a phone (owners only). */}
+      {isOwner && <button className="more-entry narrow-only-flex" onClick={() => { pick("skills"); requestAnimationFrame(() => document.querySelector(".settings-head")?.scrollIntoView()); }}>
+        <span className="doc-empty-badge small-badge"><Icon name="playbook" size={22} /></span>
+        <span className="grow"><b>Skills</b><span className="meta block">How-tos your agents and {orchName()} follow</span></span>
+        <Icon name="chevRight" size={16} />
+      </button>}
       {openChat && <button className="more-entry narrow-only-flex" onClick={openChat}>
         <span className="doc-empty-badge small-badge"><Icon name="chat" size={24} /></span>
         <span className="grow"><b>Chat</b><span className="meta block">Talk with Claude and ChatGPT on your own sign-ins</span></span>
@@ -683,19 +708,24 @@ export default function Settings({ onSignedOut, onRenamed, section, setSection, 
           <p className="muted small">{lead}</p>
         </div>
         <div className="panel-switches settings-sections" role="group" aria-label="Settings sections">
-          {SECTIONS.filter((x) => sectionAllowed(x.id, { role: isOwner ? "owner" : "member" })).map((x) => (
+          {SECTIONS.filter((x) => sectionAllowed(x.id, { role: isOwner ? "owner" : "member", outside_hosted: outsideHosted })).map((x) => (
             <button key={x.id} aria-pressed={section === x.id} className={section === x.id ? "active" : ""}
-              onClick={() => setSection(x.id)}>{x.label}</button>
+              onClick={() => pick(x.id)}>{x.label}</button>
           ))}
         </div>
       </header>
       {section === "connections" && <Connections />}
+      {section === "calendar" && !outsideHosted && <CalendarSettings isOwner={isOwner} openCalendar={openCalendar} />}
       {section === "chat" && <ChatSettings />}
       {section === "private" && <PrivateDetails />}
       {section === "notifications" && <NotificationSettings />}
       {section === "email" && <MailSettings />}
       {section === "automations" && <AutomationSettings integrations={integrations} openCard={(id) => openCard?.(id)} />}
       {section === "ventures" && <VentureSettings integrations={integrations} />}
+      {section === "skills" && isOwner && <SkillSettings />}
+      {askSection && <ConfirmDialog title={leaveWords()?.title ?? "Discard your changes?"} body={leaveWords()?.body ?? "Your edits are not saved yet."}
+        confirm="Discard changes" cancel="Keep editing" danger onClose={() => setAskSection(null)}
+        onConfirm={() => { setLeaveGuard(null); setSection(askSection); setAskSection(null); }} />}
       {section === "memory" && <MemorySettings openPeople={() => setSection("people")} />}
       {section === "orch-feedback" && isOwner && <OrchFeedbackSettings />}
       {section === "people" && isOwner && <People />}

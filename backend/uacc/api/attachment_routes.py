@@ -33,28 +33,34 @@ class _InMemoryParser(MultiPartParser):
     spool_max_size = BODY_BYTES
 
 
-async def _body(request: Request) -> bytes:
+TOO_BIG = "too big (10 MB per file)"
+
+
+async def _body(request: Request, max_bytes: int = BODY_BYTES, too_big: str = TOO_BIG) -> bytes:
     declared = request.headers.get("content-length")
-    if declared and declared.isdigit() and int(declared) > BODY_BYTES:
-        raise HTTPException(413, "too big (10 MB per file)")
+    if declared and declared.isdigit() and int(declared) > max_bytes:
+        raise HTTPException(413, too_big)
     body = bytearray()
     async for chunk in request.stream():
         body += chunk
-        if len(body) > BODY_BYTES:
-            raise HTTPException(413, "too big (10 MB per file)")
+        if len(body) > max_bytes:
+            raise HTTPException(413, too_big)
     return bytes(body)
 
 
-async def _file(request: Request) -> attachments.Upload:
+async def read_upload(request: Request, max_bytes: int = BODY_BYTES, too_big: str = TOO_BIG) -> attachments.Upload:
+    """The one file of a multipart upload (field `file`), parsed from memory: the whole body at most `max_bytes`
+    (the file plus its framing; else 413 `too_big`). Chat's attachments, a skill's import (Release 3.9)."""
     if not request.headers.get("content-type", "").startswith("multipart/form-data"):
         raise HTTPException(422, "send the file as multipart/form-data in the field 'file'")
-    body = await _body(request)
+    body = await _body(request, max_bytes, too_big)
 
     async def stream():
         yield body
     try:
-        form = await _InMemoryParser(request.headers, stream(), max_files=1, max_fields=4,
-                                     max_part_size=4096).parse()
+        parser = _InMemoryParser(request.headers, stream(), max_files=1, max_fields=4, max_part_size=4096)
+        parser.spool_max_size = max(max_bytes, BODY_BYTES)  # never spooled to a temporary file
+        form = await parser.parse()
     except MultiPartException as exc:
         raise HTTPException(400, str(exc)) from None
     upload = form.get("file")
@@ -79,7 +85,7 @@ async def upload(conv_id: UUID, request: Request, principal: Principal = Depends
     if not conv:
         raise HTTPException(404, "conversation not found")
     async with _uploads():  # bounds the memory of uploads in flight (the body is read inside)
-        file = await _file(request)
+        file = await read_upload(request)
         async with pool.connection() as conn:
             try:
                 row = await attachments.store(conn, principal.user_id, conv_id, file)

@@ -312,27 +312,39 @@ def _source_taint(kind: str, row: dict, registry) -> tuple[list[str], str]:
 
 
 async def conversation_origins(conn, conv_id) -> list[str]:
-    """The email/Apollo origins anything in this conversation carries: the turns behind its orchestrator answers and the
-    taint of the owner's own messages (a quote of such an answer). An engine reads the whole conversation, so its replies
-    (and a document it saves) carry them too."""
+    """The mark origins (email, Apollo, calendar) anything in this conversation carries: the turns behind its
+    orchestrator answers and the taint of the owner's own messages (a quote of such an answer). An engine reads the whole
+    conversation, so its replies (and a document it saves) carry them too. Release 3.8: an agent's reply to a task that
+    carried the calendar mark (an agent its owner lets see the calendar may quote it back) adds "calendar"; only the
+    calendar, so the email/Apollo rules stay as they were."""
     rows = await (await conn.execute(
         """select t.tainted_by as taint from chat_messages m join orchestrator_turns t on t.id = m.loki_turn_id
            where m.conversation_id = %s
            union all
            select m.tainted_by from chat_messages m where m.conversation_id = %s and m.role = 'owner'""",
         (conv_id, conv_id))).fetchall()
-    return agent_tools.outside_origins([t for r in rows for t in r["taint"] or []])
+    agents = await (await conn.execute(
+        """select t.outside_sources from chat_messages m join tasks t on t.id = m.task_id
+           where m.conversation_id = %s and m.role = 'agent'""", (conv_id,))).fetchall()
+    return agent_tools.outside_origins([t for r in rows for t in r["taint"] or []]
+                                       + [o for r in agents for o in agent_tools.calendar_taint(r["outside_sources"])])
 
 
 async def _with_origins(conn, conv_id, row: dict) -> dict:
-    """A quoted or copied message with its email/Apollo origins: an orchestrator answer's from its own turn, an engine
-    reply's from the whole conversation (fail closed), none for an agent's reply or an attachment."""
+    """A quoted or copied message with its mark origins: an orchestrator answer's from its own turn, an engine reply's
+    from the whole conversation (fail closed), an agent's reply only the calendar mark of its task (Release 3.8), none
+    for an attachment."""
     if row.get("role") == "loki" and row.get("loki_turn_id"):
         t = await (await conn.execute("select tainted_by from orchestrator_turns where id = %s",
                                       (row["loki_turn_id"],))).fetchone()
         return {**row, "outside": agent_tools.outside_origins((t or {}).get("tainted_by"))}
     if row.get("role") in ENGINES:
         return {**row, "outside": await conversation_origins(conn, conv_id)}
+    if row.get("role") == "agent" and row.get("task_id"):
+        t = await (await conn.execute("select outside_sources from tasks where id = %s",
+                                      (row["task_id"],))).fetchone()
+        marks = agent_tools.calendar_taint((t or {}).get("outside_sources"))
+        return {**row, "outside": agent_tools.outside_origins(marks)} if marks else row
     return row
 
 
@@ -342,7 +354,7 @@ async def taint_sources(conn, conv_id, user_id, attachment_ids=()) -> list[dict]
     (("message"|"attachment", id)), `kind` and the row itself."""
     out = []
     for m in await (await conn.execute(
-            """select id, role, text, agent_integration_id, agent_profile_key, loki_turn_id from chat_messages
+            """select id, role, text, agent_integration_id, agent_profile_key, loki_turn_id, task_id from chat_messages
                where conversation_id = %s and role <> 'owner' and status = 'done' order by created_at, id""",
             (conv_id,))).fetchall():
         out.append({"key": ("message", str(m["id"])), "kind": "message", "text": m["text"],
@@ -375,8 +387,9 @@ async def message_taint(conn, conv_id, user_id, quotes: list, registry, *, rows:
     for kind, ref in missing:
         if kind == "message":
             row = await (await conn.execute(
-                """select id, role, text, agent_integration_id, agent_profile_key, loki_turn_id from chat_messages
-                   where id = %s and conversation_id = %s and role <> 'owner'""", (ref, conv_id))).fetchone()
+                """select id, role, text, agent_integration_id, agent_profile_key, loki_turn_id, task_id
+                   from chat_messages where id = %s and conversation_id = %s and role <> 'owner'""",
+                (ref, conv_id))).fetchone()
             row = await _with_origins(conn, conv_id, row) if row else None
         elif kind == "attachment":
             row = await (await conn.execute(
@@ -434,7 +447,7 @@ async def dispatch_agents(state, principal, conv_id, msg_id, text: str, agents: 
             continue
         try:
             async with state.pool.connection() as conn, conn.transaction():
-                gates = await agent_tools._open_gates(conn, ctx, iid, name, refuse=False)
+                gates = await agent_tools._open_gates(conn, ctx, iid, pkey, name, refuse=False)
                 if phrase and gates["gate_open"]:
                     r = await agent_tools.send_fixed_request(conn, ctx, iid, pkey, name, *phrase,
                                                              chat_conversation_id=conv_id, gates=gates)

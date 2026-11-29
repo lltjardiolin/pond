@@ -16,7 +16,7 @@ from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field, field_validator
 
 from .. import (agent_loop, agent_tools, audit, channels, claude_login, codex_engine, orch_runs, memvault, orchestrator,
-               vault)
+               skills, vault)
 from . import memory_routes
 from .proposal_routes import _out as proposal_out
 from .proposal_routes import with_venture_options
@@ -671,7 +671,8 @@ async def daily_cap_reached(conn, user_id) -> str | None:
         """select coalesce(sum((usage->>'cost_usd')::numeric), 0) as usd,
                   count(*) filter (where usage->>'cost_usd' is null
                                    or coalesce((usage->>'unpriced')::boolean, false)) as unpriced
-           from orchestrator_turns where user_id = %s and created_at > now() - interval '1 day'""",
+           from orchestrator_turns where user_id = %s and created_at > now() - interval '1 day'
+                and pond_agent_id is null""",
         (user_id,))).fetchone()
     if spend["usd"] >= DAILY_SPEND_CAP_USD or spend["unpriced"] >= DAILY_UNPRICED_QUESTIONS:
         return (f"daily orchestrator limit reached (${DAILY_SPEND_CAP_USD:.0f} or "
@@ -868,8 +869,8 @@ async def turn_refusals(conn, state, principal: Principal, body: AskIn) -> tuple
     thread_id, start_channel = None, None
     if body.thread_id:
         thread = await (await conn.execute(
-            "select id from orchestrator_threads where id = %s and user_id = %s and archived_at is null",
-            (body.thread_id, principal.user_id))).fetchone()
+            "select id from orchestrator_threads where id = %s and user_id = %s and archived_at is null "
+            "and pond_agent_id is null", (body.thread_id, principal.user_id))).fetchone()
         if not thread:
             raise HTTPException(404, "conversation not found")
         thread_id = thread["id"]
@@ -949,6 +950,11 @@ async def _run_ask(state, principal: Principal, body: AskIn, *, extra_taint: tup
             if thread_id else []
         recalled = await _recall(conn, principal.user_id, body.question,
                                  prior[-1]["question"] if prior else None)
+        # Release 3.9 Task 8: the orchestrator's skills (the built-in and the ones the person attached), listed after
+        # the memory
+        loki_skills = await skills.loki_skills(conn, principal.user_id)
+    skills_text = skills.skills_block(loki_skills)  # R11: the same <skills> block as a Pond agent's turn
+    skills_text = f"{skills_text}\n\n" if skills_text else ""
     history = [m for t in prior for m in ({"role": "user", "content": t["question"]},
                                           {"role": "assistant", "content": t["answer"]})]
 
@@ -956,7 +962,8 @@ async def _run_ask(state, principal: Principal, body: AskIn, *, extra_taint: tup
     ev = await orchestrator.build_evidence(state.pool, state.registry, state.hermes, principal.user_id,
                                            focus_session_id=str(body.focus_session_id) if body.focus_session_id else None)
     app_context = f"<app_context>\n{context}\n</app_context>\n\n" if context else ""
-    prompt = (f"{orchestrator.memory_block([r["content"] for r in recalled])}{orchestrator.now_line(observed_at)}"
+    prompt = (f"{orchestrator.memory_block([r["content"] for r in recalled])}"
+              f"{skills_text}{orchestrator.now_line(observed_at)}"
               f"{ev.text(observed_at)}\n\n{app_context}"
               f"{_conversation_block(filing, state.registry)}\n<question>{body.question}</question>")
     api_key = provider_secret(provider)
@@ -982,7 +989,8 @@ async def _run_ask(state, principal: Principal, body: AskIn, *, extra_taint: tup
         pool=state.pool, registry=state.registry, hermes=state.hermes, user_id=principal.user_id,
         device_id=principal.device_id, thread_id=thread_id, turn_id=turn["id"], evidence=ev,
         tainted_by=list(dict.fromkeys([*extra_taint, *initial_taint(ev, prior, filing, thread_taint=thread_taint,
-                                                                    recalled=recalled)])), batch_id=uuid.uuid4(),
+                                                                    recalled=recalled)])),
+        batch_id=uuid.uuid4(),
         steps=[dict(st) for st in pre_steps],
         email=email_allowed(getattr(state, "settings", None), via) and automation not in NO_EMAIL_AUTOMATIONS,
         via=via, automation=automation, now=now, readonly=readonly,
@@ -1416,8 +1424,10 @@ async def sweep_interrupted_turns(pool, before: datetime) -> int:
     return len(rows)
 
 
-# A conversation shows in the lists once a turn answered or acted (a card or an instruction).
-_VISIBLE_THREAD = """(exists (select 1 from orchestrator_turns a where a.thread_id = t.id and a.error is null
+# A conversation shows in the lists once a turn answered or acted (a card or an instruction). Release 3.9 (design
+# note 3): a Pond agent's conversations are its own, never the orchestrator's.
+_VISIBLE_THREAD = """t.pond_agent_id is null
+                     and (exists (select 1 from orchestrator_turns a where a.thread_id = t.id and a.error is null
                                   and a.answer is not null)
                       or exists (select 1 from proposals p where p.thread_id = t.id)
                       or exists (select 1 from tasks k where k.thread_id = t.id))"""
@@ -1473,8 +1483,8 @@ async def thread(thread_id: UUID, request: Request, principal: Principal = Depen
     registry = request.app.state.registry
     async with request.app.state.pool.connection() as conn:
         t = await (await conn.execute(
-            "select * from orchestrator_threads where id = %s and user_id = %s and archived_at is null",
-            (thread_id, principal.user_id))).fetchone()
+            "select * from orchestrator_threads where id = %s and user_id = %s and archived_at is null "
+            "and pond_agent_id is null", (thread_id, principal.user_id))).fetchone()
         if not t:
             raise HTTPException(404, "conversation not found")
         general = await _general(conn, principal.user_id)
@@ -1790,7 +1800,8 @@ async def turns(request: Request, principal: Principal = Depends(owner)):
         rows = await (await conn.execute(
             """select t.id, t.question, t.answer, t.stop_reason, t.citations, t.invalid_citations, t.evidence_count,
                       t.usage, t.error, t.created_at, t.model
-               from orchestrator_turns t where t.user_id = %s order by t.created_at desc limit 30""",
+               from orchestrator_turns t where t.user_id = %s and t.pond_agent_id is null
+               order by t.created_at desc limit 30""",
             (principal.user_id,))).fetchall()
     return {"data": [{**r, "id": str(r["id"])} for r in rows]}
 
@@ -1855,7 +1866,8 @@ async def feedback_list(request: Request, rating: int | None = None, principal: 
         rows = await (await conn.execute(
             """select f.turn_id, t.thread_id, f.rating, f.note, left(t.question, %s) as question, f.created_at
                from orchestrator_feedback f join orchestrator_turns t on t.id = f.turn_id
-               where f.user_id = %s and t.user_id = %s and (%s::smallint is null or f.rating = %s::smallint)
+               where f.user_id = %s and t.user_id = %s and t.pond_agent_id is null
+                     and (%s::smallint is null or f.rating = %s::smallint)
                order by f.created_at desc, f.turn_id limit %s""",
             (FEEDBACK_QUESTION_CHARS, principal.user_id, principal.user_id, rating, rating,
              FEEDBACK_LIST))).fetchall()

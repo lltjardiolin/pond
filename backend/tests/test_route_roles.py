@@ -56,11 +56,20 @@ SIGNED_IN = {
     ("GET", f"{S}/ideas"),
     # Release 3.6.2 Task 2: the build the server serves ("A new version of Pond is ready.")
     ("GET", f"{S}/version"),
+    # Release 3.8 Task 1: each person's own calendar connection (the outside-hosted member is refused in the route)
+    ("GET", f"{S}/calendar/status"), ("POST", f"{S}/calendar/google/connect"), ("DELETE", f"{S}/calendar/connection"),
+    # Release 3.8 Task 2: each person's own events and calendars (no route takes another person's id)
+    ("GET", f"{S}/calendar/events"), ("POST", f"{S}/calendar/events"), ("GET", f"{S}/calendar/calendars"),
+    ("PUT", f"{S}/calendar/calendars"),
+    # Release 3.9 Task 2: the agents that live in Pond (members: their ventures' agents, the safe fields only)
+    ("GET", f"{S}/pond/agents"), ("GET", f"{S}/pond/agents/{{agent_id}}"),
 }
 PUBLIC = {
     ("GET", f"{S}/auth/status"), ("POST", f"{S}/auth/register/options"), ("POST", f"{S}/auth/register/verify"),
     ("POST", f"{S}/auth/login/options"), ("POST", f"{S}/auth/login/verify"),
     ("POST", "/hooks/agent-reply/{task_id}"), ("GET", "/healthz"), ("GET", "/{path:path}"),
+    # Release 3.8 Task 1: Google's redirect back; authenticated by the single-use state (no cookie arrives)
+    ("GET", f"{S}/calendar/google/callback"),
 }
 
 
@@ -205,7 +214,7 @@ async def test_member_allowed_routes(app, client, member_of_wren):
     for path in [f"{S}/integrations", f"{S}/sessions/{sid}/messages", f"{S}/board",
                  f"{S}/weeks/{weeks.json()['current']}", f"{S}/ventures", f"{S}/notifications", f"{S}/devices",
                  f"{S}/push/key", f"{S}/push/prefs", f"{S}/push/subscription?endpoint=https://push.example/x",
-                 f"{S}/leads", f"{S}/ideas"]:
+                 f"{S}/leads", f"{S}/ideas", f"{S}/pond/agents"]:
         r = await client.get(path)
         assert r.status_code == 200, f"{path}: {r.status_code} {r.text}"
     assert (await client.post(f"{S}/notifications/read-all", headers=H)).status_code == 200

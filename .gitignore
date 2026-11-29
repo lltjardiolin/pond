@@ -55,6 +55,8 @@ deploy/*
 !deploy/ssh/
 # The memory graph job (units, proxy, probe, lock file); its runbook stays out of the export (export-exclude.txt).
 !deploy/release32a/
+# The Pond agents' sandbox helper (image, installer, units, escape tests); its runbook stays out of the export.
+!deploy/release39/
 deploy/systemd/*
 deploy/caddy/*
 deploy/openclaw/*

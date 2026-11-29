@@ -4,7 +4,8 @@ The CLI starts it (`python -P -m uacc.mcp_bridge`) for one turn. It speaks newli
 stdin/stdout and runs no tool itself: each tools/call is forwarded as one JSON line over the per-turn Unix socket
 named by UACC_TOOLS_SOCK to the app process, which runs agent_tools.call_tool with that turn's context. The tool
 list comes from agent_tools.schemas(), narrowed to the set named by UACC_TOOLSET ("agent", the default, or "chat";
-an unknown name lists nothing); nothing here opens the database. The app's socket enforces the same set.
+an unknown name lists nothing) and, when UACC_TOOL_NAMES is set (a Pond agent's turn), to those names; nothing here
+opens the database. The app's socket enforces the same set.
 """
 import asyncio
 import json
@@ -34,7 +35,11 @@ def _schemas() -> list[dict]:
     name = os.environ.get("UACC_TOOLSET", "agent")
     if name not in agent_tools.TOOLSETS:
         return []
-    return agent_tools.schemas(agent_tools.TOOLSETS[name])
+    names = agent_tools.TOOLSETS[name]
+    only = os.environ.get("UACC_TOOL_NAMES")
+    if only is not None:  # Release 3.9: a Pond agent's own tools this turn (empty: none)
+        names = names & frozenset(n for n in only.split(",") if n)
+    return agent_tools.schemas(names)
 
 
 async def handle(message: dict, forward: Callable[[str, dict], Awaitable[dict]]) -> dict | None:

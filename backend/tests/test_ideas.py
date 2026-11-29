@@ -219,23 +219,23 @@ async def test_pending_confirm_and_discard(app, client, signed_in):
 async def test_member_idea_scope(app, client, signed_in, idea_ventures):
     uid = signed_in["user_id"]
     async with app.state.pool.connection() as conn:
-        orbit, kai = await _venture(conn, "ORBIT T"), await _venture(conn, "KAI T")
+        orbit, kestrel = await _venture(conn, "ORBIT T"), await _venture(conn, "KESTREL T")
         doc = await documents.create(conn, uid, title="Write-up", body="b", source="app", untrusted=False)
     ours = await _save(app, uid, {"title": "Garden planner app", "venture_id": orbit, "document_id": doc["id"]})
-    theirs = await _save(app, uid, {"title": "Kai idea", "venture_id": kai})
+    theirs = await _save(app, uid, {"title": "Kestrel idea", "venture_id": kestrel})
     untagged = await _save(app, uid, {"title": "Untagged idea"})
     pending = await _save(app, uid, {"title": "Pending ORBIT idea", "venture_id": orbit}, pending=True)
 
     owner_list = (await client.get(f"{S}/ideas")).json()["ideas"]
     assert {r["id"] for r in owner_list} == {ours["id"], theirs["id"], untagged["id"], pending["id"]}
-    assert [r["id"] for r in (await client.get(f"{S}/ideas?venture={kai}")).json()["ideas"]] == [theirs["id"]]
+    assert [r["id"] for r in (await client.get(f"{S}/ideas?venture={kestrel}")).json()["ideas"]] == [theirs["id"]]
     assert (await client.get(f"{S}/ideas?status=wild")).status_code == 422
 
     member = await _person(app, "member", "Ora Staff", [orbit])
     _as(client, member)
     got = (await client.get(f"{S}/ideas")).json()["ideas"]
     assert [r["id"] for r in got] == [ours["id"]]
-    assert (await client.get(f"{S}/ideas?venture={kai}")).json()["ideas"] == []
+    assert (await client.get(f"{S}/ideas?venture={kestrel}")).json()["ideas"] == []
     for method, path in [("POST", f"{S}/ideas"), ("PATCH", f"{S}/ideas/{ours['id']}"),
                          ("POST", f"{S}/ideas/{pending['id']}/confirm"), ("DELETE", f"{S}/ideas/{pending['id']}")]:
         r = await client.request(method, path, headers=H, json={"title": "X Y", "kind": "money"})
@@ -270,10 +270,10 @@ async def test_member_idea_scope(app, client, signed_in, idea_ventures):
 async def test_owner_mine_filter(app, client, signed_in, idea_ventures):
     uid = signed_in["user_id"]
     async with app.state.pool.connection() as conn:
-        orbit, kai = await _venture(conn, "ORBIT T"), await _venture(conn, "KAI T")
+        orbit, kestrel = await _venture(conn, "ORBIT T"), await _venture(conn, "KESTREL T")
         await conn.execute("insert into user_ventures (user_id, venture_id) values (%s, %s)", (uid, orbit))
     a = await _save(app, uid, {"title": "Orbit idea", "venture_id": orbit})
-    await _save(app, uid, {"title": "Kai idea", "venture_id": kai})
+    await _save(app, uid, {"title": "Kestrel idea", "venture_id": kestrel})
     await _save(app, uid, {"title": "No venture"})
     mine = (await client.get(f"{S}/ideas?mine=1")).json()["ideas"]
     assert [r["id"] for r in mine] == [a["id"]]
@@ -285,8 +285,8 @@ async def test_owner_mine_filter(app, client, signed_in, idea_ventures):
 
 async def test_save_idea_untainted_is_saved(app, ctx, idea_ventures):  # noqa: F811
     async with app.state.pool.connection() as conn:
-        await _venture(conn, "CEDAR T")
-    out = await _call(ctx, "save_idea", {"title": "Garden planner app", "kind": "webapp", "venture": "cedar t",
+        await _venture(conn, "CASTLE T")
+    out = await _call(ctx, "save_idea", {"title": "Garden planner app", "kind": "webapp", "venture": "castle t",
                                          "next_step": "Sketch screens"})
     assert out["pending"] is False and out["idea_id"].startswith("G:"), out
     (row,) = await _rows(app, "select pending, created_by, venture_id is not null as tagged from ideas")
@@ -352,8 +352,8 @@ async def test_update_idea_tool(app, ctx, signed_in):  # noqa: F811
 async def test_list_ideas_evidence(app, ctx, signed_in, idea_ventures):  # noqa: F811
     uid = signed_in["user_id"]
     async with app.state.pool.connection() as conn:
-        cedar = await _venture(conn, "CEDAR T")
-    a = await _save(app, uid, {"title": "Garden app", "venture_id": cedar, "next_step": "Sketch"})
+        castle = await _venture(conn, "CASTLE T")
+    a = await _save(app, uid, {"title": "Garden app", "venture_id": castle, "next_step": "Sketch"})
     b = await _save(app, uid, {"title": "Parked one"}, status="parked", parked_by="app")
     await _save(app, uid, {"title": "Pending one"}, pending=True)
     out = await _call(ctx, "list_ideas", {})
@@ -363,7 +363,7 @@ async def test_list_ideas_evidence(app, ctx, signed_in, idea_ventures):  # noqa:
     valid, invalid = orchestrator.check_citations(f"The garden app [{gid}]", ctx.evidence)
     assert [v["id"] for v in valid] == [gid] and not invalid
     assert [r["id"] for r in (await _call(ctx, "list_ideas", {"status": "parked"}))["ideas"]] == [f"G:{b['id']}"]
-    assert [r["id"] for r in (await _call(ctx, "list_ideas", {"venture": "CEDAR T"}))["ideas"]] == [gid]
+    assert [r["id"] for r in (await _call(ctx, "list_ideas", {"venture": "CASTLE T"}))["ideas"]] == [gid]
     assert orchestrator.trust_label(gid, Evidence()) == "UNKNOWN"
 
 

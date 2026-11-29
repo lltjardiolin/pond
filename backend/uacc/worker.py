@@ -9,6 +9,7 @@ import hashlib
 import json
 import logging
 from datetime import UTC, datetime, timedelta
+from uuid import UUID
 
 from psycopg_pool import AsyncConnectionPool
 
@@ -16,7 +17,7 @@ from .connectors.base import AuthFailed, Busy, ConnectorError, ContractMismatch,
     UnsupportedCapability
 from . import dispatch_sig, instance, policy, push
 from .connectors.hermes import HermesConnector
-from .registry import Registry
+from .registry import POND, Registry
 
 log = logging.getLogger("uacc.worker")
 _BACKGROUND: set[asyncio.Task] = set()
@@ -117,7 +118,11 @@ async def notify_members(conn, registry, iid: str, pkey: str, task_id, state: st
 
 
 CARD_WHAT = {"agent_message": "an agent message", "email_send": "an email", "playbook": "a playbook",
-             "connect": "connecting a service"}
+             "connect": "connecting a service",
+             # Release 3.8 Task 5
+             "calendar_event": "a calendar event", "calendar_share": "sharing your calendar",
+             # Release 3.9 Task 8
+             "pond_agent": "a Pond agent", "pond_skill": "a skill"}
 
 
 async def card_notice(conn, user_id, card_id, thread_id, kind: str, *, chat: tuple | None = None) -> None:
@@ -161,7 +166,8 @@ async def _announced_by_review(conn, cmd: dict) -> bool:
 
 # Release 3.4 Task 6 fix round 3 (N2-a): a marked instruction's title as the worker copies it into the new session's
 # row and into its notices (orchestrator.MARKED_PLACEHOLDER; orchestrator imports this module's neighbours)
-MARKED_TITLE = "an item from a mail- or Apollo-reading turn \u2014 open it to see"
+MARKED_TITLE = ("an item from a turn that read email, Apollo, the calendar or a sandbox "
+                "\u2014 open it to see")
 
 
 async def _command(conn, command_id: str) -> dict | None:
@@ -170,7 +176,8 @@ async def _command(conn, command_id: str) -> dict | None:
                   case when t.outside_sources <> '{}' then %s else coalesce(s.title, t.title) end as session_title,
                   a.idempotency_key, a.id as attempt_id, t.id as task_id, t.origin as task_origin,
                   t.thread_id as task_thread_id, t.request_kind as task_request_kind,
-                  t.session_id_ref as task_session
+                  t.session_id_ref as task_session, t.outside_sources as task_marks,
+                  t.owner_user_id as task_owner
            from message_commands c left join sessions s on s.id = c.session_id
            join run_attempts a on a.message_command_id = c.id
            left join tasks t on t.message_command_id = c.id
@@ -337,11 +344,29 @@ async def _policy_refusal(pool: AsyncConnectionPool, registry: Registry, cmd: di
     session task (any authority) only while its session runs and is still in that task's round (Stop)."""
     from . import sessions  # sessions imports agent_tools, which imports this module
 
+    # Release 3.8 (any authority, any runtime): a task written after reading the calendar goes only to an agent its
+    # owner lets see the calendar now (a switch turned off after the card was approved stops it here)
+    # (fix round 1: EVERY owner of the calendars the task's marks name; a bare mark is the task owner's)
+    # (final fix I-1: exempt by provenance, not by the text's shape: a template with slots only when the app rendered
+    # it itself, i.e. the task's stored request_kind or the orchestrator authority, which only app code signs and
+    # which is checked below to be a fixed request; any text only as a slotless template)
+    from .agent_tools import (calendar_exempt_kind, calendar_exempt_text,  # agent_tools imports this module
+                              calendar_refusal, calendar_taint)
+    fixed = policy.fixed_request_kind(policy.hard_rule_text(text))
+    app_rendered = calendar_exempt_kind(fixed) and (cmd.get("task_request_kind") == fixed
+                                                    or cmd["authority"] == "orchestrator")
+    if calendar_taint(cmd.get("task_marks")) and not (app_rendered or calendar_exempt_text(fixed)):
+        name = registry.display_name(cmd["integration_id"], cmd["profile_key"])
+        async with pool.connection() as conn:
+            refused = await calendar_refusal(conn, cmd.get("task_marks"), cmd.get("task_owner"), cmd.get("task_owner"),
+                                             cmd["integration_id"], cmd["profile_key"], name)
+        if refused is not None:
+            return ("policy", "calendar access is off", {"codes": ["calendar"]}, "Not sent: " + refused["text"])
     if cmd["authority"] == "session":
         if cmd["effect"] != policy.Effect.INTERNAL:
             return ("policy", f"session message may not be {cmd['effect']}", {"effect": cmd["effect"]},
                     "Not sent: an agent session message may only be internal work.")
-        if registry.runtime_kind(cmd["integration_id"]) not in ("hermes", "openclaw"):
+        if registry.runtime_kind(cmd["integration_id"]) not in ("hermes", "openclaw", POND):
             return ("policy", "session authority is for company agents only", {"session": "outside_agent"},
                     "Not sent: an agent hosted outside the company gets agent session rounds only on a card.")
         if not cmd.get("task_id") or cmd.get("task_request_kind") != sessions.REQUEST_KIND \
@@ -463,10 +488,11 @@ async def handle_send(pool: AsyncConnectionPool, registry: Registry, hermes: Her
     if webhook:
         await send_webhook(pool, registry, hermes, job, cmd, payload["text"])
         return
-    if cmd["mode"] == "openclaw_cli":
+    if cmd["mode"] in ("openclaw_cli", POND):
         # Claim it (state 'sent') *before* the turn starts: if this job's lease is reclaimed later, the state check
-        # above finishes it instead of starting a second Nova turn. The claim is not delivery: delivered_at waits
-        # for evidence the agent took it (dispatch_openclaw). Runs in the background (up to 10 min).
+        # above finishes it instead of starting a second agent turn. The claim is not delivery: delivered_at waits
+        # for evidence the agent took it (dispatch_openclaw). Runs in the background (up to 10 min). Release 3.9: a
+        # Pond agent's turn runs in this process the same way (dispatch_pond); it never reaches registry.target().
         async with pool.connection() as conn:
             claimed = await (await conn.execute(
                 "update message_commands set state = 'sent', updated_at = now() "
@@ -475,7 +501,8 @@ async def handle_send(pool: AsyncConnectionPool, registry: Registry, hermes: Her
             if claimed:
                 await _track(conn, cmd, "sent")
         if claimed:
-            task = asyncio.create_task(dispatch_openclaw(pool, job, cmd, payload["text"], registry))
+            run = dispatch_pond if cmd["mode"] == POND else dispatch_openclaw
+            task = asyncio.create_task(run(pool, job, cmd, payload["text"], registry))
             _BACKGROUND.add(task)
             task.add_done_callback(_BACKGROUND.discard)
         return
@@ -893,10 +920,7 @@ async def dispatch_openclaw(pool: AsyncConnectionPool, job: dict, cmd: dict, tex
     automatically: a failure or timeout is surfaced to the owner instead of risking a second turn."""
     from .openclaw_cli import OpenClawError, run_agent_turn
 
-    async with pool.connection() as conn:
-        if cmd["task_id"]:
-            await conn.execute("update tasks set execution_state = 'running', updated_at = now() where id = %s",
-                               (cmd["task_id"],))
+    await _running(pool, cmd)
     try:
         result = await run_agent_turn(text, session_key=cmd["session_key"])
         result = {**result, "text": no_nul(result["text"])}  # also kept in raw_result (jsonb holds no \u0000)
@@ -904,12 +928,67 @@ async def dispatch_openclaw(pool: AsyncConnectionPool, job: dict, cmd: dict, tex
     except OpenClawError as exc:
         result, error = exc.raw, str(exc)
         state, native, excerpt = ("uncertain" if exc.timed_out else "failed"), exc.status, ""
+    env, agent = instance.openclaw_names()
+    await _finish_local_turn(pool, job, cmd, registry, state=state, native=native, result=result, excerpt=excerpt,
+                             error=error, company=env, agent=agent)
+
+
+async def dispatch_pond(pool: AsyncConnectionPool, job: dict, cmd: dict, text: str, registry: Registry) -> None:
+    """Release 3.9: one turn of a Pond agent for a task (via "pond_task"), in this process, in the task's own thread
+    (its session key agent:main:uacc-<task id>, or round 1's for an agent session's later rounds). The task's marks
+    taint the turn (`instructions:<origin>`); what the turn read (email, the calendar, its sandbox) is added to the
+    task's outside_sources, so whoever reads the reply is marked too. Never retried: a turn that answers is
+    acknowledged, one that fails (or is refused: the agent paused or gone) failed."""
+    from . import agent_tools, pond_agents, pond_turns  # they import this module
+
+    name = registry.display_name(POND, cmd["profile_key"])
+    await _running(pool, cmd)
+    result, marks = {}, []
+    try:
+        out = await pond_turns.run_turn(
+            pond_turns.STATE, UUID(cmd["profile_key"]), user_id=cmd["actor_user_id"], device_id=cmd["device_id"],
+            prompt=text, via="pond_task", session_key=cmd["session_key"],
+            extra_taint=tuple(agent_tools.derived_labels("instructions", cmd["task_marks"] or [])),
+            task_id=cmd["task_id"])
+        steps = len(out["steps"] or [])
+        # its turn id is the run's (delivered) once the agent answered or acted; a turn that failed before any tool
+        # ran (signed out, the model down) is kept by id only, as an OpenClaw exit before it ran
+        ran = not out["error"] or steps > 0
+        result = {"runId" if ran else "turn_id": out["turn_id"], "thread_id": out["thread_id"], "steps": steps}
+        if out["error"]:
+            state, native, excerpt, error = "failed", "failed", "", out["error"]
+        else:
+            state, native, excerpt, error = "acknowledged", "completed", no_nul(out["answer"] or ""), None
+            marks = agent_tools.outside_origins(out["tainted_by"])
+    except pond_turns.PondRefused as exc:
+        state, native, excerpt, error = "failed", "refused", "", exc.words
+    except pond_agents.AgentNotFound:
+        state, native, excerpt, error = "failed", "refused", "", f"{name} no longer exists"
+    except Exception:  # noqa: BLE001  (run_turn stored its own error; never retried, never left 'sent')
+        log.exception("Pond turn for command %s failed", cmd["id"])
+        state, native, excerpt, error = "failed", "failed", "", pond_turns.INTERNAL_ERROR
+    await _finish_local_turn(pool, job, cmd, registry, state=state, native=native, result=result, excerpt=excerpt,
+                             error=error, company="Pond", agent=name, marks=marks)
+
+
+async def _running(pool: AsyncConnectionPool, cmd: dict) -> None:
+    async with pool.connection() as conn:
+        if cmd["task_id"]:
+            await conn.execute("update tasks set execution_state = 'running', updated_at = now() where id = %s",
+                               (cmd["task_id"],))
+
+
+async def _finish_local_turn(pool: AsyncConnectionPool, job: dict, cmd: dict, registry: Registry | None, *,
+                             state: str, native: str | None, result: dict | None, excerpt: str, error: str | None,
+                             company: str, agent: str, marks=()) -> None:
+    """The end of an in-process turn (an OpenClaw main agent, a Pond agent): the command, the task, the tracker, one
+    notice ("<company> · <agent> · <title>"), the job; then the vault and an agent session's next step. `marks`: mark
+    origins the turn read, added to the task's outside_sources with the reply (Pond)."""
     # Delivered only on evidence the agent took the message: its reply, or a run it answered (a runId) even with an
     # error status. An exit before that, a timeout or a bridge failure leaves it undelivered (final review P2).
     admitted = state == "acknowledged" or bool((result or {}).get("runId"))
     in_session = cmd["session_id"] is not None and not cmd["task_id"]  # a message sent from the Sessions screen
-    env, agent = instance.openclaw_names()
-    title = cmd["session_title"] or (f"{env} conversation" if in_session else f"{env} task")
+    title = cmd["session_title"] or (f"{company} conversation" if in_session else f"{company} task")
     link = {"session_id": str(cmd["session_id"]) if cmd["session_id"] else None,
             "task_id": str(cmd["task_id"]) if cmd["task_id"] else None}
     async with pool.connection() as conn, conn.transaction():
@@ -927,6 +1006,10 @@ async def dispatch_openclaw(pool: AsyncConnectionPool, job: dict, cmd: dict, tex
                 ("completed_reported" if state == "acknowledged" else "failed", excerpt[:1500],
                  (result or {}).get("runId"), state == "acknowledged", cmd["task_id"]))
             if state == "acknowledged":
+                if marks:  # before the reply is posted or read: it carries what the turn read
+                    await conn.execute("update tasks set outside_sources = array(select distinct unnest("
+                                       "outside_sources || %s::text[])) where id = %s",
+                                       (list(marks), cmd["task_id"]))
                 await record_plan_reply(conn, cmd["task_id"], excerpt[:1500])
                 await keep_full_reply(conn, cmd["task_id"], excerpt)
         if state != "uncertain":  # an unknown outcome stays 'sent' until someone looks
@@ -936,15 +1019,15 @@ async def dispatch_openclaw(pool: AsyncConnectionPool, job: dict, cmd: dict, tex
             pass  # the weekly review's push announces it; a session round is shown in Chat
         elif state == "acknowledged" and in_session:
             await notify(conn, cmd["actor_user_id"], "completion_reported", f"{agent} replied",
-                         f"{env} · {agent} · {title}", link, f"cmd:{cmd['id']}:completed")
+                         f"{company} · {agent} · {title}", link, f"cmd:{cmd['id']}:completed")
         elif state == "acknowledged":
             kind, head, link = _reply_notice(cmd, link, default=("review_required", "Task ready for your review"))
             await notify(conn, cmd["actor_user_id"], kind, head if kind != "agent_reply" else f"{agent} replied",
-                         f"{env} · {agent} · {title}", link, f"cmd:{cmd['id']}:completed")
+                         f"{company} · {agent} · {title}", link, f"cmd:{cmd['id']}:completed")
         else:
-            await notify(conn, cmd["actor_user_id"], "send_uncertain" if state == "uncertain" else "failure",
-                         f"{env} {what} did not finish" if state == "failed" else f"{env} {what} outcome unknown",
-                         f"{agent} · {title}: {error}. It was not retried automatically.", link,
+            head = f"{company} {what} did not finish" if state == "failed" else f"{company} {what} outcome unknown"
+            await notify(conn, cmd["actor_user_id"], "send_uncertain" if state == "uncertain" else "failure", head,
+                         f"{agent} · {title}: {str(error).rstrip('.')}. It was not retried automatically.", link,
                          f"cmd:{cmd['id']}:{state}")
         await _finish(conn, job["id"])
     if state == "acknowledged":
@@ -1235,12 +1318,12 @@ async def tracker_sweep(pool: AsyncConnectionPool, registry: Registry, now: date
             if t["integration_id"] not in registry.integration_ids():
                 continue  # the agent left the registry; nothing to send to
             title = t["title"] or "instruction"
-            openclaw = registry.integration(t["integration_id"])["runtime_kind"] == "openclaw"
-            # The original's own conversation: Hermes links it from the run (tasks.session_id); OpenClaw tasks run
-            # under their fixed key agent:main:uacc-<task id>.
-            session_key = f"agent:main:uacc-{t['id']}" if openclaw and t["session_key"] == f"agent:main:uacc-{t['id']}" \
+            keyed = registry.keyed(t["integration_id"])
+            # The original's own conversation: Hermes links it from the run (tasks.session_id); OpenClaw and Pond
+            # tasks run under their fixed key agent:main:uacc-<task id>.
+            session_key = f"agent:main:uacc-{t['id']}" if keyed and t["session_key"] == f"agent:main:uacc-{t['id']}" \
                 else None
-            linked = bool(session_key) if openclaw else t["session_id"] is not None
+            linked = bool(session_key) if keyed else t["session_id"] is not None
             card = t["proposal_id"] is not None  # an approved card is never checked on automatically
             # Fix round 1: while the original run is still open, its conversation is busy; no status check.
             running = run_open(t["command_state"], t["command_updated_at"], t["command_reconciliation"], now)
@@ -1255,7 +1338,7 @@ async def tracker_sweep(pool: AsyncConnectionPool, registry: Registry, now: date
                     conn, registry, user_id=t["owner_user_id"], device_id=t["device_id"], thread_id=t["thread_id"],
                     integration_id=t["integration_id"], profile_key=t["profile_key"],
                     title=f"Status check: {title}"[:120], message=policy.render_request("task_status"),
-                    nudge_count=1, nudge_of=t["id"], session_id=None if openclaw else t["session_id"],
+                    nudge_count=1, nudge_of=t["id"], session_id=None if keyed else t["session_id"],
                     session_key=session_key)
                 await conn.execute("update tasks set nudge_count = 1, updated_at = %s where id = %s", (now, t["id"]))
                 nudged += 1

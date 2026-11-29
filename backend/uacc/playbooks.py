@@ -13,13 +13,16 @@ import uuid
 from fastapi import HTTPException
 
 from . import audit, memvault, policy, vault
-from .agent_tools import (ToolError, TurnContext, _agent, _hard_rule_block, lead_terms_for, load_personal_terms,
-                          outside_origins, outside_taint, outside_taint_error, refuse_outside_taint, taint_derived)
+from .agent_tools import (ToolError, TurnContext, _agent, _hard_rule_block, calendar_refusal, calendar_taint,
+                          hosted_origins, lead_terms_for, load_personal_terms, outside_origins, outside_taint,
+                          outside_taint_error, refuse_outside_taint, taint_derived, turn_labels, turn_origins)
 from .api import proposal_routes
+from .registry import POND
 from .worker import card_notice
 from . import instance
 
 TEXT_MAX = 4000
+NO_POND_PLAYBOOK = "Pond agents have no playbook: change how it works on its page."
 
 
 def agent_key(integration_id: str, profile_key: str) -> str:
@@ -73,6 +76,8 @@ async def read(ctx: TurnContext, args: dict) -> dict:
 async def propose(ctx: TurnContext, args: dict) -> dict:
     """Tool propose_playbook: a new version as a card. Nothing changes until the owner approves it in the app."""
     iid, pkey, name = _agent(ctx, args["agent"])
+    if iid == POND:  # Release 3.9: not in the morning plan or the playbooks (no schedules)
+        raise ToolError(NO_POND_PLAYBOOK)
     text = clean_text(args["text"])
     key = agent_key(iid, pkey)
     playbook_id = uuid.uuid4()
@@ -97,11 +102,11 @@ async def propose(ctx: TurnContext, args: dict) -> dict:
                        'internal', %s, %s, null, %s) returning id""",
             (ctx.user_id, ctx.turn_id, _json(payload), title[:120], text, proposal_routes.nonce_hash(nonce),
              vault.encrypt(nonce), f"{name}'s standing daily work: it changes only when you approve",
-             ", ".join(ctx.tainted_by) or None, ctx.thread_id))).fetchone()
+             ", ".join(turn_labels(ctx)) or None, ctx.thread_id))).fetchone()
         await conn.execute(
             """insert into playbooks (id, user_id, agent_key, text, status, proposal_id, outside_sources)
                values (%s, %s, %s, %s, 'proposed', %s, %s)""",
-            (playbook_id, ctx.user_id, key, text, card["id"], outside_origins(ctx.tainted_by)))
+            (playbook_id, ctx.user_id, key, text, card["id"], turn_origins(ctx)))
         await card_notice(conn, ctx.user_id, card["id"], ctx.thread_id, "playbook")
         await audit.record(conn, action="playbook.propose", outcome="card", actor_user_id=ctx.user_id,
                            device_id=ctx.device_id, integration_id=iid, profile_key=pkey, target=str(card["id"]),
@@ -141,9 +146,17 @@ async def approve(conn, principal, p: dict, opts: dict) -> dict:
     kind = (await (await conn.execute("select runtime_kind from integrations where id = %s",
                                       (payload.get("integration_id"),))).fetchone() or {}).get("runtime_kind")
     if kind == "webhook" and (outside_taint((p.get("taint_source") or "").split(", "))
-                              or outside_origins(row.get("outside_sources"))):
+                              or hosted_origins(row.get("outside_sources"))):
         raise HTTPException(409, f"{outside_taint_error(payload.get('agent') or 'this agent')}; it was not "
                                  "approved")
+    # Release 3.8: a playbook written after reading the calendar becomes the agent's standing work only while its owner
+    # lets that agent see the calendar (any runtime)
+    marks = [*calendar_taint((p.get("taint_source") or "").split(", ")),
+             *calendar_taint(row.get("outside_sources"))]
+    if marks and (refused := await calendar_refusal(conn, marks, p["user_id"], principal.user_id,
+                                                    payload.get("integration_id"), payload.get("profile_key"),
+                                                    payload.get("agent") or "This agent")):
+        raise HTTPException(409, f"{refused['text']} It was not approved.")
     try:
         lead = await lead_terms_for(conn, kind)
     except ToolError:

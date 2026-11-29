@@ -13,7 +13,7 @@ import httpx
 import pytest
 import respx
 
-from uacc import agent_tools, dispatch_sig, outbound, policy, registry, vault, worker
+from uacc import agent_tools, dispatch_sig, outbound, policy, pond_agents, registry, vault, worker
 from uacc.connectors import webhook
 from uacc.connectors.hermes import HermesConnector
 from uacc.orchestrator import Evidence
@@ -396,7 +396,9 @@ async def _echo_in_app(app, monkeypatch, tmp_path, *, send_verified=True, **bloc
         await conn.execute("update integrations set connectivity = 'online', contract_state = 'ok', "
                            "webhook_last_ok_at = null where id = %s", (ECHO_ID,))
         await conn.execute("update profiles set connectivity = 'online' where integration_id = %s", (ECHO_ID,))
-    monkeypatch.setattr(app.state, "registry", Registry([app.state.registry.integration(IID), loaded]))
+    keep = [app.state.registry.integration(i) for i in (IID, "pond") if i in app.state.registry.integration_ids()]
+    monkeypatch.setattr(app.state, "registry", Registry([*keep, loaded]))
+    monkeypatch.setattr(pond_agents, "REGISTRY", app.state.registry)  # Release 3.9: refresh() fills this registry
     return loaded
 
 

@@ -297,9 +297,9 @@ async def test_save_refreshes_contact_from_mail(app, signed_in):
 async def test_member_lead_scope(app, client, signed_in, lead_ventures):
     uid = signed_in["user_id"]
     async with app.state.pool.connection() as conn:
-        orbit, kai = await _venture(conn, "ORBIT T"), await _venture(conn, "KAI T")
+        orbit, kestrel = await _venture(conn, "ORBIT T"), await _venture(conn, "KESTREL T")
     ours = await _save(app, uid, {"name": "Sam Carter", "email": "mark@metro.test", "venture_id": orbit})
-    theirs = await _save(app, uid, {"name": "Kai Lead", "venture_id": kai})
+    theirs = await _save(app, uid, {"name": "Kestrel Lead", "venture_id": kestrel})
     untagged = await _save(app, uid, {"name": "Nobody Tagged"})
     pending = await _save(app, uid, {"name": "Pia Santos", "venture_id": orbit, "source": "mail"}, pending=True)
 
@@ -316,7 +316,7 @@ async def test_member_lead_scope(app, client, signed_in, lead_ventures):
     assert [r["id"] for r in got] == [ours["id"]]
     assert "email" not in got[0] and "mark@metro.test" not in str(got)
     assert "saved_by" not in got[0]
-    assert (await client.get(f"{S}/leads?venture={kai}")).json()["leads"] == []
+    assert (await client.get(f"{S}/leads?venture={kestrel}")).json()["leads"] == []
     one = await client.get(f"{S}/leads/{ours['id']}")
     assert one.status_code == 200 and "email" not in one.json()["lead"] and "saved_by" not in one.json()["lead"]
     for lead in (theirs, untagged, pending):
@@ -341,17 +341,17 @@ async def test_member_lead_scope(app, client, signed_in, lead_ventures):
 async def test_owner_mine_filter_and_stale(app, client, signed_in, lead_ventures):
     uid = signed_in["user_id"]
     async with app.state.pool.connection() as conn:
-        orbit, kai = await _venture(conn, "ORBIT T"), await _venture(conn, "KAI T")
+        orbit, kestrel = await _venture(conn, "ORBIT T"), await _venture(conn, "KESTREL T")
         await conn.execute("insert into user_ventures (user_id, venture_id) values (%s, %s)", (uid, orbit))
     now = datetime.now(UTC)
     a = await _save(app, uid, {"name": "Old Lead", "venture_id": orbit}, created_at=now - timedelta(days=9))
-    b = await _save(app, uid, {"name": "New Lead", "venture_id": kai})
+    b = await _save(app, uid, {"name": "New Lead", "venture_id": kestrel})
     await _save(app, uid, {"name": "Won Lead", "venture_id": orbit}, status="won", created_at=now - timedelta(days=30))
     try:
         mine = (await client.get(f"{S}/leads?mine=1")).json()["leads"]
         assert {r["name"] for r in mine} == {"Old Lead", "Won Lead"}
         assert [r["id"] for r in (await client.get(f"{S}/leads?stale_days=5")).json()["leads"]] == [a["id"]]
-        assert [r["id"] for r in (await client.get(f"{S}/leads?venture={kai}")).json()["leads"]] == [b["id"]]
+        assert [r["id"] for r in (await client.get(f"{S}/leads?venture={kestrel}")).json()["leads"]] == [b["id"]]
         assert {r["name"] for r in (await client.get(f"{S}/leads?status=won")).json()["leads"]} == {"Won Lead"}
         assert (await client.get(f"{S}/leads?status=deal")).status_code == 422
     finally:

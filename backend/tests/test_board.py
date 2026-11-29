@@ -170,7 +170,7 @@ async def test_send_state_agrees_with_every_gate_for_every_combination(app, ctx,
         # _open_gates (the orchestrator's request_from_agent / message_agent)
         async with app.state.pool.connection() as conn, conn.transaction():
             try:
-                await agent_tools._open_gates(conn, ctx, IID, "Wren")
+                await agent_tools._open_gates(conn, ctx, IID, PKEY, "Wren")
                 opened = True
             except agent_tools.ToolError as exc:
                 opened = False

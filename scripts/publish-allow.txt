@@ -22,3 +22,6 @@
 ^93\.184\.216\.3[45]$
 ^8\.8\.8\.8$
 ^240\.0\.0\.1$
+# Google Calendar's own id format for a shared calendar (the Calendar screen shows such an id as an opaque name), a
+# test input only:
+^[a-z0-9]+@group\.calendar\.google\.com$

@@ -344,7 +344,16 @@ def test_schemas_and_effects():
                      # release 3.6 Task 6: buttons and panels (in-app orchestrator only)
                      "show_link", "show_panel",
                      # release 3.7 Task 1: an instruction's whole reply
-                     "read_agent_reply"}
+                     "read_agent_reply",
+                     # release 3.8 Task 4: the calendar (read-only)
+                     "calendar_events",
+                     # release 3.8 Task 5: calendar cards the owner approves
+                     "propose_event", "propose_event_change", "share_calendar_with",
+                     # release 3.9 Task 3: a skill's steps or files (read-only)
+                     "read_skill",
+                     # release 3.9 Task 8: Pond agents and skills (reads; cards the owner approves)
+                     "list_pond_agents", "read_pond_agent", "list_skills", "propose_agent", "propose_agent_change",
+                     "propose_skill", "propose_skill_change", "attach_skill"}
     assert agent_tools.TOOLS["list_leads"].effect == "read"
     assert agent_tools.TOOLS["save_lead"].effect == agent_tools.TOOLS["update_lead"].effect == "internal"
     assert all(set(s) == {"name", "description", "input_schema"} for s in agent_tools.schemas())

@@ -422,8 +422,9 @@ async def codex_version(*, force: bool = False) -> str | None:
 
 
 # Every tool set an orchestrator turn can run with (agent_tools.toolset_for): in the app, the connector's ask tool and the
-# unattended 07:00/18:00 runs. ChatGPT is offered for the orchestrator only while each one has its own probe PASS.
-LOKI_TOOLSETS = tuple(sorted(name for name in agent_tools.TOOLSETS if name != TOOLSET))
+# unattended 07:00/18:00 runs. ChatGPT is offered for the orchestrator only while each one has its own probe PASS. Not
+# "pond": a Pond agent runs only on Claude.
+LOKI_TOOLSETS = tuple(sorted(name for name in agent_tools.TOOLSETS if name not in (TOOLSET, "pond")))
 
 
 async def binary_identity() -> dict:

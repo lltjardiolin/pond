@@ -21,6 +21,10 @@ deploy/release36/
 deploy/release361/
 deploy/release362/
 deploy/release37/
+# Releases 3.8 and 3.9: the original install's deploy runbooks (the README's sections are the generic version); the
+# sandbox helper's image, installer, units and escape tests in deploy/release39/pond-sandbox/ ship.
+deploy/release38/
+deploy/release39/README.md
 backend/tests/test_rollback_cleanup_33.py
 backend/tests/test_rollback34.py
 # Local tooling:

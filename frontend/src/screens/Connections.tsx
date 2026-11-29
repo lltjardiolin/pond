@@ -36,7 +36,7 @@ const GROUPS = (): { id: string; chip: string; cls: string; tools: Record<string
   { id: "read", chip: "READ", cls: "chip-read", tools: {
     search: "search your documents, sessions, tracker and memory", fetch: "read any of them",
     agents_status: "see agent status", tracker: "see the tracker", pending_cards: "see cards waiting for you",
-    recent_sessions: "see recent sessions" } },
+    recent_sessions: "see recent sessions", calendar: "read your calendar" } },
   { id: "internal", chip: "INTERNAL", cls: "chip-internal", tools: {
     save_document: "save documents", update_document: "update documents", [`ask_${orchTag().replace(/-/g, "_")}`]: `ask ${orchName()}`,
     request_from_agent: "send the app's fixed requests to agents", remember: "suggest memories you confirm" } },

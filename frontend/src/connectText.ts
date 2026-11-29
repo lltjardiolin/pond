@@ -4,12 +4,38 @@
 // Connect card itself, and only its last four characters come back from the server.
 import type { Citation, ConnectorAction, ConnectorStatus } from "./api.ts";
 import { localDay, localTime } from "./localtime.ts";
-
 import { orchName } from "./orchestrator.ts";
+
+const UUID_PART = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+/** What a label derived from the calendar was read from ("idea:calendar:<id>" -> "Idea from your calendar"). */
+const CALENDAR_FROM: Record<string, string> = {
+  idea: "Idea", history: "Earlier messages", document: "Document", memory: "Memory note", chat: "Chat",
+};
+
+/** One taint label in words. Release 3.8: a calendar mark names whose calendar it is ("calendar:<user id>"): it reads
+ * "Your calendar", and a label derived from one ("idea:calendar:<id>", "history:calendar:<id>") "Idea from your
+ * calendar", "Earlier messages from your calendar". Final fix (Task 8 m1): a mark whose owner is not `viewer` (the
+ * signed-in person's id) reads "a teammate's calendar" instead; a bare mark, or no viewer known, reads "your". A uuid
+ * is never shown. */
+function oneLabel(label: string, viewer?: string | null): string {
+  if (label === "chat") return "From Chat";
+  const raw = label.split(":");
+  const at = raw.findIndex((x) => x.trim().toLowerCase() === "calendar");
+  if (at >= 0) {
+    const owner = raw[at + 1]?.trim();
+    const theirs = !!viewer && !!owner && UUID_PART.test(owner) && owner.toLowerCase() !== viewer.toLowerCase();
+    const whose = theirs ? "a teammate's calendar" : "your calendar";
+    if (at === 0) return whose.charAt(0).toUpperCase() + whose.slice(1);
+    const from = raw[0].trim().toLowerCase();
+    return `${CALENDAR_FROM[from] ?? (from.charAt(0).toUpperCase() + from.slice(1))} from ${whose}`;
+  }
+  return raw.filter((x) => !UUID_PART.test(x.trim())).join(":").replace(/\bapollo\b/gi, "Apollo");
+}
 /** The taint sources on a card, as shown: "chat" reads "From Chat"; "apollo" (or a label derived from it, like
- * "history:apollo") is spelled "Apollo". Others stay as stored. */
-export const taintLabel = (source: string) => source.split(", ")
-  .map((t) => (t === "chat" ? "From Chat" : t.replace(/\bapollo\b/gi, "Apollo"))).join(", ");
+ * "history:apollo") is spelled "Apollo"; the calendar's labels in words (oneLabel, against `viewer`, the signed-in
+ * person's id). Others stay as stored. */
+export const taintLabel = (source: string, viewer?: string | null) =>
+  source.split(", ").map((l) => oneLabel(l, viewer)).join(", ");
 
 /** The catalog's action names in Settings' words (Figma 122:14356). An action this screen does not know keeps its
  * catalog name, so the card can never describe less than the catalog offers. */

@@ -4,8 +4,8 @@ from datetime import UTC, datetime
 
 def has_sessions(integration: dict | None) -> bool:
     """Whether an integration has native sessions to list or read: a `webhook` agent (the webhook agent) has none, so every session
-    sync, list and read skips it (Release 3.3 Task 9)."""
-    return bool(integration) and integration.get("runtime_kind") != "webhook"
+    sync, list and read skips it (Release 3.3 Task 9); nor has a Pond agent (Release 3.9: its talks are Pond's own)."""
+    return bool(integration) and integration.get("runtime_kind") not in ("webhook", "pond")
 
 
 def ts(value) -> datetime | None:

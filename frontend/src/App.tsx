@@ -7,7 +7,7 @@ import { setOrchestrator } from "./orchestrator.ts";
 import { createVersionCheck, ownBuild, updateLabel } from "./appVersion";
 import type { CurrentRun } from "./orchStream";
 import { ConfirmDialog } from "./ConfirmDialog";
-import { hasUnsaved, setLeaveGuard } from "./leaveGuard";
+import { hasUnsaved, leaveWords, setLeaveGuard } from "./leaveGuard";
 import { localTime } from "./localtime";
 import { clearPersonal, setPerson } from "./personal";
 import { sectionAllowed, tabAllowed } from "./peopleText";
@@ -28,12 +28,16 @@ import Ideas from "./screens/Ideas";
 import Week from "./screens/Week";
 import SignIn from "./screens/SignIn";
 import { orchName } from "./orchestrator.ts";
+import Calendar, { type CalendarNotice } from "./screens/Calendar";
+import { connectErrorText } from "./calendarText";
+import { TextIcon } from "./icons";
 
-type Tab = "mission" | "week" | "agents" | "sessions" | "orchestrator" | "documents" | "chat" | "decisions" | "mail" | "leads" | "ideas" | "tasks" | "inbox" | "settings";
+type Tab = "mission" | "calendar" | "week" | "agents" | "sessions" | "orchestrator" | "documents" | "chat" | "decisions" | "mail" | "leads" | "ideas" | "tasks" | "inbox" | "settings";
 /** `wideOnly`: the phone tab bar is full, so that screen is reached from More (Settings) there. `sub`: no nav item of its
  * own (Ideas is a Documents sub-tab on the desktop and a More row on a phone); the named item shows as current. */
-const TABS: { id: Tab; label: string; short?: string; icon: string; wideOnly?: boolean; sub?: Tab }[] = [
+const TABS: { id: Tab; label: string; short?: string; icon: React.ReactNode; wideOnly?: boolean; sub?: Tab }[] = [
   { id: "mission", label: "Overview", short: "Home", icon: "◎" },
+  { id: "calendar", label: "Calendar", icon: <TextIcon name="calendar" size={18} />, wideOnly: true },
   { id: "week", label: "Week", icon: "▦", wideOnly: true },
   { id: "agents", label: "Agents", icon: "◇" },
   { id: "sessions", label: "Sessions", short: "Sessions", icon: "☰" },
@@ -66,7 +70,7 @@ const readHash = (): { tab: Tab; params: URLSearchParams } => {
   const h = (name === "ask" ? "orchestrator" : name) as Tab;
   return { tab: TABS.some((t) => t.id === h) ? h : "mission", params: new URLSearchParams(q < 0 ? "" : raw.slice(q + 1)) };
 };
-const SECTIONS: SettingsSection[] = ["account", "people", "devices", "private", "connections", "chat", "notifications", "email", "automations", "ventures", "memory", "orch-feedback"];
+const SECTIONS: SettingsSection[] = ["account", "people", "devices", "private", "connections", "chat", "notifications", "email", "automations", "ventures", "memory", "orch-feedback", "calendar", "skills"];
 /** Mail thread keys are 32 hex characters (opaque, from the server). */
 const isThreadKey = (s: string | null | undefined): s is string => typeof s === "string" && /^[0-9a-f]{32}$/.test(s);
 // The consent page Claude or ChatGPT's waiting page points to: /connect?req=<id>.
@@ -97,7 +101,13 @@ export default function App() {
   const [staleLeads, setStaleLeads] = useState(0);
   const [orchLink, setOrchLink] = useState<OrchLink | null>(null);
   const [boardFocus, setBoardFocus] = useState<BoardFocus | null>(null);
+  // Release 3.9: the Pond agent page open on the Agents tab (#agents?pond=<id>; Back closes it).
+  const [pondOpen, setPondOpen] = useState<string | null>(null);
+  // Whether the open page was opened from the board in this tab: "‹ Agents" then goes back instead of adding an entry.
+  const pondFromBoard = useRef(false);
   const [section, setSection] = useState<SettingsSection>("account");
+  // Release 3.8: Google's redirect back (#calendar?connected=1 or ?calendar_error=<code>), read once.
+  const [calNotice, setCalNotice] = useState<CalendarNotice | null>(null);
   // A tab switch or a hash navigation waiting on "discard your changes?".
   // Release 3.6.2: `reload` is the update bar's Update (iOS home-screen apps never fire beforeunload, so it asks here).
   const [leaving, setLeaving] = useState<{ tab?: Tab; hash?: string; reload?: boolean } | null>(null);
@@ -160,15 +170,24 @@ export default function App() {
         setOrchLink({ thread: p("thread"), card: p("card"), task: p("task"), memory: p("memory"),
           reminders: params.get("panel") === "reminders" || undefined, n: Date.now() });
       }
+      if (t === "calendar" && params.get("connected") === "1") setCalNotice({ text: "Google Calendar is connected." });
+      else if (t === "calendar" && params.get("calendar_error")) {
+        setCalNotice({ text: connectErrorText(params.get("calendar_error") ?? ""), error: true });
+      }
       if (t === "agents" && p("session")) { setFocus(p("session")!); next = "sessions"; }
       // #agents?item=<task>&n=<n>: the board opens that item's stages (catch me up, Overview, the orchestrator's note).
       if (t === "agents" && p("item")) {
         const n = Number(params.get("n"));
         setBoardFocus({ task: p("item")!, n: Number.isInteger(n) && n >= 1 && n <= 20 ? n : null, at: Date.now() });
       }
+      // #agents?pond=<id> opens that Pond agent's page; the address keeps it, so Back (Android too) returns to the board.
+      const pond = t === "agents" ? p("pond") ?? null : null;
+      if (t === "agents") setPondOpen(pond);
+      if (pond === null) pondFromBoard.current = false;
+      const keep = pond !== null && [...params.keys()].length === 1;
       const sec = (params.get("section") || undefined) as SettingsSection | undefined;
       if (t === "settings" && sec && SECTIONS.includes(sec)) setSection(sec);
-      if ([...params.keys()].length || next !== t) history.replaceState(null, "", `${location.pathname}${location.search}#${next}`);
+      if (!keep && ([...params.keys()].length || next !== t)) history.replaceState(null, "", `${location.pathname}${location.search}#${next}`);
       setTab(next);
     };
     onHash();
@@ -268,7 +287,7 @@ export default function App() {
       <nav className="nav" aria-label="Main">
         <div className="brand"><img className="brand-logo" src="/icons/icon-192.png" alt="Pond" width={72} height={72} /></div>
         {TABS.filter((t) => !t.sub && tabAllowed(t.id, auth)).map((t) => (
-          <button key={t.id} className={`nav-item${tab === t.id || TABS.find((x) => x.id === tab)?.sub === t.id ? " active" : ""}${t.wideOnly ? " nav-wide-only" : ""}${t.id === "settings" && (tab === "documents" || tab === "chat" || tab === "decisions" || tab === "mail" || tab === "leads" || tab === "ideas" || tab === "week") ? " active-narrow" : ""}`} aria-current={tab === t.id}
+          <button key={t.id} className={`nav-item${tab === t.id || TABS.find((x) => x.id === tab)?.sub === t.id ? " active" : ""}${t.wideOnly ? " nav-wide-only" : ""}${t.id === "settings" && (tab === "documents" || tab === "chat" || tab === "decisions" || tab === "mail" || tab === "leads" || tab === "ideas" || tab === "week" || tab === "calendar") ? " active-narrow" : ""}`} aria-current={tab === t.id}
             onClick={() => go(t.id)}>
             <span className="nav-icon" aria-hidden>{t.icon}{t.id === "inbox" && unread > 0 && <b className="badge">{unread > 99 ? "99+" : unread}</b>}
               {t.id === "decisions" && ownerView && decisions > 0 && <b className="badge">{decisions > 99 ? "99+" : decisions}</b>}
@@ -295,11 +314,18 @@ export default function App() {
             Changes are blocked until you're back online.</div>
         )}
         {tab === "mission" && <MissionControl integrations={integrations} reload={loadIntegrations} openBoard={openBoard} isOwner={ownerView}
-          outsideHosted={!!auth.outside_hosted} />}
+          outsideHosted={!!auth.outside_hosted} openCalendar={tabAllowed("calendar", auth) ? () => go("calendar") : undefined} />}
+        {tab === "calendar" && <Calendar notice={calNotice} clearNotice={() => setCalNotice(null)}
+          openSettings={() => { setSection("calendar"); go("settings"); }} />}
         {tab === "week" && <Week isOwner={auth.role === "owner"} onWaiting={setWeekWaiting}
           openCard={(id) => { setOrchLink({ card: id, n: Date.now() }); go("orchestrator"); }}
           openThread={openThread} openDoc={(id) => { location.hash = `documents?doc=${id}`; }} />}
         {tab === "agents" && <Agents integrations={integrations} reload={loadIntegrations} isOwner={ownerView} outsideHosted={!!auth.outside_hosted} focus={boardFocus} clearFocus={clearBoardFocus}
+          pondOpen={pondOpen} openPond={(id) => {
+            if (id) { pondFromBoard.current = true; location.hash = `agents?pond=${id}`; }
+            else if (pondFromBoard.current) history.back();  // the board is the entry before: no new entry
+            else location.hash = "agents";
+          }}
           openSession={openSession} openThread={openThread}
           openSessions={(p) => { setScope({ integrationId: p.integration_id, profileKey: p.profile_key }); go("sessions"); }} />}
         {tab === "sessions" && <Sessions integrations={integrations} scope={scope} setScope={setScope} isOwner={ownerView}
@@ -341,10 +367,12 @@ export default function App() {
           openMail={ownerView ? () => go("mail") : undefined} integrations={integrations} openWeek={() => go("week")} weekWaiting={weekWaiting}
           openLeads={tabAllowed("leads", auth) ? () => go("leads") : undefined} staleLeads={ownerView ? staleLeads : 0}
           openIdeas={tabAllowed("ideas", auth) ? () => go("ideas") : undefined}
+          openCalendar={tabAllowed("calendar", auth) ? () => go("calendar") : undefined}
           openCard={(id) => { setOrchLink({ card: id, n: Date.now() }); go("orchestrator"); }} />}
       </main>
       {leaving && (
-        <ConfirmDialog title="Discard your changes?" body="Your edits to this document are not saved yet. Leaving now drops them."
+        <ConfirmDialog title={leaveWords()?.title ?? "Discard your changes?"}
+          body={leaveWords()?.body ?? "Your edits to this document are not saved yet. Leaving now drops them."}
           confirm="Discard changes" cancel="Keep editing" danger onClose={() => setLeaving(null)}
           onConfirm={() => {
             const l = leaving;

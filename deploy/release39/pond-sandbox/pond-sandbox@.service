@@ -1,0 +1,29 @@
+[Unit]
+Description=Pond sandbox helper (one request from Pond, runs as root, the only thing that talks to Docker)
+
+[Service]
+User=root
+ExecStart=/usr/bin/python3 -I /usr/local/lib/pond-sandbox/helper.py
+StandardInput=socket
+StandardOutput=socket
+StandardError=journal
+SyslogIdentifier=pond-sandbox
+# 120 s per command, then up to a minute to remove its container. pond-sandbox-reap.timer removes any container
+# a helper killed here left behind.
+RuntimeMaxSec=200
+NoNewPrivileges=yes
+CapabilityBoundingSet=CAP_SYS_ADMIN CAP_CHOWN CAP_DAC_OVERRIDE CAP_DAC_READ_SEARCH CAP_FOWNER
+RestrictAddressFamilies=AF_UNIX
+IPAddressDeny=any
+SystemCallArchitectures=native
+LockPersonality=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+MemoryMax=256M
+TasksMax=128
+UMask=0077
+# No option that gives this unit its own mount namespace (ProtectSystem, ProtectHome, PrivateTmp, PrivateDevices,
+# ReadWritePaths, ProtectKernel*, ProtectControlGroups, PrivateMounts and the like), on purpose: the helper
+# loop-mounts each agent's 500 MB image at /srv/pond-sandbox/work/<agent>. A mount made inside a private mount
+# namespace is invisible to dockerd, which would then bind the bare folder (no size limit), and the mount would be
+# gone when this instance ends. The helper must see and make the real mounts.

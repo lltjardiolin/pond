@@ -31,7 +31,8 @@ from fastapi import HTTPException
 
 from . import audit, board, documents, instance, memvault, policy, scheduler, vault, ventures
 from .agent_tools import (DRAFT_FIRST, ToolError, TurnContext, _agent, _untrusted, call_tool, delivery,
-                          load_personal_terms, make_agent_card, outside_origins, taint_derived)
+                          calendar_taint, load_personal_terms, make_agent_card, outside_origins, qualify, taint_derived,
+                          taint_words, turn_labels)
 from .api import proposal_routes
 from . import orchestrator
 from .orchestrator import _esc
@@ -473,9 +474,15 @@ async def _weekly_card(conn, user_id, week: date) -> dict | None:
            order by created_at limit 1""", (user_id, week.isoformat()))).fetchone()
 
 
-def _taint_detail(tainted_by) -> list[str]:
-    """What a card made from this text was suggested after reading ("agent:the planner" -> "the planner")."""
-    return [t.split(":", 1)[1] if t.startswith("agent:") else t for t in tainted_by]
+async def _taint_detail(ctx: TurnContext) -> list[str]:
+    """What a card made from this text was suggested after reading ("agent:the planner" -> "the planner"). Final fix: a
+    calendar mark is stored in words ("your calendar", "Ana's calendar (a document)"), never as its raw
+    calendar:<user id> label."""
+    out = []
+    for t in ctx.tainted_by:
+        label = t.split(":", 1)[1] if t.startswith("agent:") else t
+        out.append(await taint_words(ctx, [label]) if calendar_taint([label]) else label)
+    return list(dict.fromkeys(out))
 
 
 def _why_not(out: dict) -> str:
@@ -491,7 +498,7 @@ async def _outside_card(ctx: TurnContext, agent: str, text: str, expires: dateti
     first (the operator): when message_agent asks for the exact draft, the card asks the agent to prepare one and
     send nothing (payload draft_only: approved, it goes out with the standing drafts-only TASK_FOOTER). (card id, why
     not). Release 3.7 (spec Part 1, rule 2): the card is for the plan's venture, which the venture's agent is in."""
-    detail = _taint_detail(ctx.tainted_by)
+    detail = await _taint_detail(ctx)
     out = await call_tool(ctx, "message_agent", {"agent": agent, "title": text[:120], "message": text,
                                                  "venture": venture["title"]})
     if out.get("error") == DRAFT_FIRST:
@@ -687,7 +694,8 @@ async def _insert_card(conn, ctx: TurnContext, week: date, expires: datetime, pl
                            %s, %s, 'proposed', %s, %s)""",
                 (v["plan_id"], ctx.user_id, v["venture_id"], week, ctx.user_id, v["venture_id"], week,
                  json.dumps(v["items"], ensure_ascii=False), drafted_by, card["id"],
-                 outside_origins([*ctx.tainted_by, taint or ""])))  # Task 6 fix round 1: the durable mark
+                 # Task 6 fix round 1: the durable mark (3.8: calendar marks name their owner)
+                 outside_origins(qualify([*ctx.tainted_by, *(taint or "").split(", ")], ctx.user_id))))
         await audit.record(conn, action="orchestrator.weekly_plan", outcome="card", actor_user_id=ctx.user_id,
                            device_id=ctx.device_id, target=str(card["id"]),
                            detail={"week_start": week.isoformat(), "drafted_by": drafted_by,
@@ -863,7 +871,7 @@ async def propose_tool(ctx: TurnContext, args: dict) -> dict:
         proposals[UUID(v["id"])] = e.get("items") or []
     now = _ctx_now(ctx)
     return await make_card(ctx, week_start=_monday(local_date(now)) + timedelta(days=7), proposals=proposals,
-                           drafted_by="loki", taint=", ".join(ctx.tainted_by), now=now)
+                           drafted_by="loki", taint=", ".join(turn_labels(ctx)), now=now)
 
 
 # --- the Friday 17:00 weekly review run (Task 6) -------------------------------------------------------------------

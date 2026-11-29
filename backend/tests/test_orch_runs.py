@@ -4,6 +4,7 @@ per-person registry keeps the run's event log in memory, and GET /runs/{turn_id}
 import asyncio
 import hashlib
 import json
+import re
 import secrets as pysecrets
 from datetime import UTC, datetime, timedelta
 from uuid import UUID
@@ -144,7 +145,10 @@ async def test_step_event_carries_the_stored_step_not_raw_args(app, client, sign
     assert step_started == {"seq": step_started["seq"], "type": "STEP_STARTED", "stepName": "message_agent"}
     assert step_finished["stepName"] == "message_agent" and step_finished["step"] == seen["step"]
     assert step_finished["step"]["args"]["message"].startswith("[redacted")
-    assert "4111" not in json.dumps(events)
+    # the card's digits nowhere: ids and times are taken out first, as a random id or a time could hold "4111"
+    shown = re.sub(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", "<id>", json.dumps(events))
+    shown = re.sub(r"\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(\.\d+)?([+-]\d{2}:\d{2}|Z)?", "<time>", shown)
+    assert "4111" not in shown
 
 
 async def test_run_survives_the_viewer_leaving(app, client, signed_in, engines):

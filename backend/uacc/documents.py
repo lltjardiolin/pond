@@ -13,8 +13,9 @@ from uuid import UUID
 
 MAX_BODY_BYTES = 200 * 1024  # UTF-8 bytes; the table enforces the same limit
 MAX_TITLE_CHARS = 200
-# 'other': a connector app that is neither (migration 021); 'chat': saved from a Chat attachment (migration 032)
-SOURCES = ("app", "loki", "claude", "chatgpt", "other", "chat")
+# 'other': a connector app that is neither (migration 021); 'chat': saved from a Chat attachment (migration 032);
+# 'pond': saved by a Pond agent (migration 054, always untrusted)
+SOURCES = ("app", "loki", "claude", "chatgpt", "other", "chat", "pond")
 SIMILAR_LIMIT = 3
 SEARCH_MAX = 50
 SNIPPET_CHARS = 200

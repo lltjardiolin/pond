@@ -68,7 +68,8 @@ APPS = {"claude.ai": "claude", "claude.com": "claude", "chatgpt.com": "chatgpt"}
 # What a connection can do, for the consent screens (the MCP server in connector.py is the source of truth).
 ASK_TOOL = instance.orchestrator_tool()  # the question tool, named after the orchestrator (instance.py)
 CONNECTOR_TOOLS = ("search", "fetch", "agents_status", "tracker", "pending_cards", "recent_sessions",
-                   "save_document", "update_document", "request_from_agent", "remember", ASK_TOOL, "message_agent")
+                   "calendar", "save_document", "update_document", "request_from_agent", "remember", ASK_TOOL,
+                   "message_agent")
 
 
 # In-process hooks (connector.Runtime registers them). ON_REVOKE(connection_id) is told inside the revoking

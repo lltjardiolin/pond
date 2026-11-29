@@ -340,7 +340,7 @@ async def test_sync_replaces_the_local_sent_copy(app, setup):
 async def test_forwarding_a_whole_received_message_is_refused(app, setup):
     s = setup
     long_body = ("Dear Owner, attached are the full terms of the agreement between our companies, including the "
-                 "payment schedule and the delivery dates we discussed last week with your whole team in Makati.")
+                 "payment schedule and the delivery dates we discussed last week with your whole team in Riverside.")
     key = await _inbound(app, s["account"], body=long_body)
     ctx = _ctx(app, s)
     quoted = "Forwarding this:\n\n" + "\n".join(f"> {line}" for line in textwrap.wrap(long_body, 40))
@@ -976,7 +976,7 @@ async def _sent(app, acc, body, *, to="alice@client.example", subject="Proposal"
 
 
 ALICE_NEW = ("Thanks Owner, the board approved the budget for the assessment yesterday, so please go ahead with the "
-             "December start and send the purchase order details to our finance team in Cebu.")
+             "December start and send the purchase order details to our finance team in Harbor.")
 
 
 @pytest.mark.parametrize("shape", ["quoted", "on_wrote", "outlook_header", "raw_signature"])

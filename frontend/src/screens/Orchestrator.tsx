@@ -653,7 +653,7 @@ export function ClaudeSignIn({ provider, reload, models, inUse }: {
   );
 }
 
-/** the orchestrator on the owner's ChatGPT sign-in from Chat (spec 15.5): offered only after the safety check passed for this Codex. */
+/** The orchestrator on the owner's ChatGPT sign-in from Chat (spec 15.5): offered only after the safety check passed for this Codex. */
 /** Release 3.5 Task 5: "Use as backup" on a model that is not the orchestrator's main one; the backup answers a turn when the
  * main model fails before it changed anything. One backup at a time: choosing another replaces it. */
 function BackupToggle({ provider, reload, big }: { provider: Provider; reload: () => void; big?: boolean }) {

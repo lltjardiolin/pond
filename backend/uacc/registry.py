@@ -24,6 +24,8 @@ from .outbound import LOOPBACK_V4, LOOPBACK_V6, TAILNET_V4, TAILNET_V6, address_
 
 log = logging.getLogger(__name__)
 
+POND = "pond"  # Release 3.9: the synthetic integration whose main agents are the agents that live in Pond
+POND_VERSION = "pond-1"
 ROLES = ("planner",)  # the integration-level `role`: absent, or the one weekly planner (the planner)
 WEBHOOK_ONLINE_FOR = timedelta(hours=24)  # without a health_url: online after a 2xx POST this recent
 
@@ -243,9 +245,66 @@ async def sync_config(pool: AsyncConnectionPool, integrations: list[dict]) -> No
     await memvault.hook_stubs(pool)  # Release 3.2a: agent stubs in each vault follow the registry (never raises)
 
 
+def lock_key(iid: str, pkey: str) -> str:
+    """The text of an agent's advisory lock (hashtext), shared by _open_gates, card approval and Ask for status: the
+    integration id (one main agent each), or `pond:<agent id>` for a Pond agent (one lock per agent, R1)."""
+    return f"{POND}:{pkey}" if iid == POND else iid
+
+
+KEYED_KINDS = ("openclaw", POND)  # work keeps a session key agent:main:uacc-<task id>, not a native session id
+
+
+def mode_for(runtime_kind: str | None, session_id=None) -> str:
+    """The message_commands mode for work sent to an agent of this runtime (Registry.dispatch_mode by kind, for
+    callers holding an integrations row rather than the registry)."""
+    if runtime_kind == "openclaw":
+        return "openclaw_cli"
+    if runtime_kind == POND:
+        return POND
+    return "session" if session_id else "new_session"
+
+
+def task_session_key(runtime_kind: str | None, task_id) -> str | None:
+    """A keyed agent's (OpenClaw, Pond) session key for a new task's own conversation; None for the others."""
+    return f"agent:main:uacc-{task_id}" if runtime_kind in KEYED_KINDS else None
+
+
 class Registry:
     def __init__(self, integrations: list[dict]):
         self._by_id = {i["id"]: i for i in integrations}
+
+    def set_pond(self, rows: list[dict]) -> None:
+        """Release 3.9: the agents that live in Pond become the profiles of the `pond` entry, each a main agent
+        (`rows`: {id, name, status, description}; archived ones are left out). Called by pond_agents.refresh."""
+        profiles = [{"key": str(r["id"]), "display_name": r["name"], "role": r.get("description"),
+                     "status": r["status"]} for r in rows if r["status"] != "archived"]
+        self._by_id[POND] = {"id": POND, "runtime_kind": POND, "display_name": "Pond", "profiles": profiles,
+                             "main_profile": None, "send_verified": True, "status_only": False,
+                             "pinned_version": POND_VERSION}
+
+    def _pond_profile(self, pkey) -> dict | None:
+        i = self._by_id.get(POND)
+        return next((p for p in i["profiles"] if p["key"] == str(pkey)), None) if i else None
+
+    def pond_status(self, pkey) -> str | None:
+        """A live Pond agent's status ("active" or "paused"); None for an archived or unknown one."""
+        p = self._pond_profile(pkey)
+        return p["status"] if p else None
+
+    def is_main(self, iid: str | None, pkey: str | None) -> bool:
+        """Whether (iid, pkey) is a main agent: the integration's main profile, or a live Pond agent."""
+        if iid == POND:
+            return self._pond_profile(pkey) is not None
+        return iid is not None and self.main_targets().get(iid) == pkey
+
+    def keyed(self, iid: str | None) -> bool:
+        """Whether work for this integration keeps a session key (agent:main:uacc-<task id>) instead of a native
+        session id: OpenClaw and Pond agents."""
+        return self.runtime_kind(iid) in KEYED_KINDS
+
+    def dispatch_mode(self, iid: str | None, session_id) -> str:
+        """The message_commands mode for work sent to this integration."""
+        return mode_for(self.runtime_kind(iid), session_id)
 
     def integration_ids(self) -> list[str]:
         return list(self._by_id)
@@ -284,9 +343,10 @@ class Registry:
         return self._by_id[integration_id]
 
     def runtime_kind(self, integration_id: str | None) -> str | None:
-        """hermes, openclaw or webhook; None for an integration that is not (or no longer) registered."""
-        i = self._by_id.get(integration_id) if integration_id else None
-        return i["runtime_kind"] if i else None
+        """hermes, openclaw, webhook or pond; None for an integration that is not (or no longer) registered."""
+        if not integration_id or integration_id not in self._by_id:
+            return None
+        return self.integration(integration_id)["runtime_kind"]  # the one read keyed and dispatch_mode share
 
     def reply_public(self) -> bool:
         """Whether any webhook agent takes its replies on the public host (`webhook.reply_public`): only then does the
@@ -314,14 +374,20 @@ class Registry:
         outside person and never an outside object of an action."""
         names = set(policy.COMPANY_NAMES)
         for i in self._by_id.values():
-            names.add(i["display_name"])
+            if i["id"] != POND:  # "Pond" stays out on purpose (policy.COMPANY_NAMES); its agents' names count
+                names.add(i["display_name"])
             names.update(p["display_name"] for p in i["profiles"])
         return names
 
-    def main_agents(self) -> dict[str, tuple[str, str]]:
-        """Lower-case main-agent display name -> (integration_id, profile_key), e.g. "atlas" -> ORBIT's default."""
+    def main_agents(self, *, include_pond: bool = True) -> dict[str, tuple[str, str]]:
+        """Lower-case main-agent display name -> (integration_id, profile_key), e.g. "atlas" -> ORBIT's default.
+        Release 3.9: every live (active or paused) Pond agent is one too, unless include_pond is False."""
         out = {}
         for i in self._by_id.values():
+            if i["id"] == POND:
+                if include_pond:
+                    out.update({p["display_name"].lower(): (POND, p["key"]) for p in i["profiles"]})
+                continue
             p = next((p for p in i["profiles"] if p["key"] == i.get("main_profile")), None)
             if p:
                 out[p["display_name"].lower()] = (i["id"], p["key"])
@@ -361,6 +427,8 @@ async def resolved_problem(url: str) -> str | None:
 
 async def probe(pool: AsyncConnectionPool, registry: Registry, hermes: HermesConnector, integration_id: str) -> dict:
     """Health + version pin + per-profile capability check. Connectivity is stored, never inferred."""
+    if registry.runtime_kind(integration_id) == POND:  # Release 3.9: Pond's own agents; nothing to call
+        return {"integration_id": integration_id, "connectivity": "online", "pond": True}
     now = datetime.now(UTC)
     if registry.integration(integration_id).get("status_only"):
         return await _probe_status_only(pool, registry, hermes, integration_id, now)

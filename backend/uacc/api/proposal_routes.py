@@ -16,8 +16,14 @@ card's plans the active weekly plans and sends nothing.
 {"detail": {"confirm_required": true, "message"}} otherwise); the approval queues one signed send_email job.
 Release 3.7: an open agent_message card of an agent in several ventures can be set to one of them or to Shared
 (PATCH /{id}/venture, nonce-checked); approval uses the stored venture and checks it again.
-Snooze hides a card from Decisions until then; it does not move its 24 h expiry, so a card snoozed past expiry comes
-back expired ("Expired: ask again") and can never be approved.
+Release 3.8 Task 5: `calendar_event` (an Add or a Change of the card's own person's Google Calendar) and
+`calendar_share` (let one agent see that calendar) are approved by uacc.calendar.approve_event / approve_share; the
+card's payload is returned as is (_out) for the UI to show as text.
+Release 3.9 Task 8: `pond_agent` (a new agent, a change of one, or a skill attached to an agent or to the orchestrator)
+and `pond_skill` (a new skill or a change of one) are approved by uacc.pond_agents.approve_card /
+uacc.skills.approve_card: nothing is created or changed before; each checks the card's base version, the fields and the
+limits again. Snooze hides a card from Decisions until then; it does not move its 24 h expiry, so a card snoozed past
+expiry comes back expired ("Expired: ask again") and can never be approved.
 """
 import hashlib
 import logging
@@ -30,6 +36,7 @@ from pydantic import BaseModel, Field, StrictBool
 
 from .. import audit, dispatch_sig, policy, reminders, vault
 from ..auth import Principal
+from ..registry import POND, lock_key, mode_for, task_session_key
 from ..worker import enqueue
 from .deps import owner
 from .. import instance
@@ -192,17 +199,26 @@ async def check_daily_cap(conn, p: dict) -> None:
 async def _check_caps(conn, p: dict) -> dict:
     # Serialize approvals per agent (shared with message_agent's daily cap); the per-person cap and lock were taken
     # by _approve_one before the kind's approver ran.
-    await conn.execute("select pg_advisory_xact_lock(hashtext(%s))", (p["integration_id"],))
+    from .. import pond_agents  # holds the app's registry (pond_agents imports agent_tools, which imports this module)
+
+    registry = pond_agents.REGISTRY  # only a Pond agent's status is read from it (R1); the others' from their row
+    await conn.execute("select pg_advisory_xact_lock(hashtext(%s))",
+                       (lock_key(p["integration_id"], p["profile_key"]),))
     integ = await (await conn.execute("select * from integrations where id = %s", (p["integration_id"],))).fetchone()
-    if not integ or integ["main_profile"] != p["profile_key"]:
+    main = bool(integ) and (registry is not None and registry.is_main(POND, p["profile_key"])
+                            if p["integration_id"] == POND else integ["main_profile"] == p["profile_key"])
+    if not integ or not main:
         raise HTTPException(409, "target is not a company's main agent")
     # agent_tools.send_state, the one source of Can send (message_agent's rule: enabled, online always, and a full
     # (not status-only) agent also needs a matching contract). No busy check: card commands carry authority 'card'
     # and wait in the worker queue while the agent works; the cap was counted when the card was made.
     from .. import agent_tools  # agent_tools imports the worker and (lazily) this module; keep this import lazy
 
-    state = await agent_tools.send_state(conn, None, p["integration_id"], p["profile_key"], integ=integ)
+    state = await agent_tools.send_state(conn, registry if p["integration_id"] == POND else None,
+                                         p["integration_id"], p["profile_key"], integ=integ)
     if state["code"] == "not_enabled":
+        if p["integration_id"] == POND:  # Release 3.9: a paused Pond agent's card waits until it is resumed
+            raise HTTPException(409, f"{state['reason']}; nothing was sent")
         raise HTTPException(409, f"dispatch to {integ['display_name']} is not enabled yet")
     if not state["gate_open"]:
         raise HTTPException(409, f"{integ['display_name']} is not reachable or its version changed")
@@ -220,7 +236,7 @@ async def consume_card(conn, principal: Principal, p: dict, task_id: UUID | None
 
 
 def card_origins(p: dict) -> list[str]:
-    """A card's email/Apollo origins (from its taint_source), kept on the task it becomes (Task 6 fix round 2)."""
+    """A card's mark origins (email, Apollo, calendar) (from its taint_source), kept on the task it becomes (Task 6 fix round 2)."""
     from .. import agent_tools  # agent_tools imports the worker and (lazily) this module; keep this import lazy
 
     return agent_tools.outside_origins((p.get("taint_source") or "").split(", "))
@@ -245,6 +261,31 @@ async def _outside_hosted_recheck(conn, p: dict, integ: dict) -> None:
     if "lead_name" in policy.outside_hosted_violations(f"{p['title']}\n{p['instructions']}", [], lead):
         raise HTTPException(409, f"this card names a lead, and leads are never sent to {name}, which is hosted "
                                  "outside the company; nothing was sent")
+
+
+async def calendar_recheck(conn, p: dict, name: str, me) -> None:
+    """Release 3.8, at Approve (every runtime): a card written after reading a calendar (its taint_source carries
+    calendar marks) goes only to an agent that EVERY owner of those calendars lets see them now (fix round 1: the
+    marks name their owners; a bare one is the card's person's), whoever approves (`me` only words the refusal); a
+    switch turned off since the card was made refuses it (409, the card stays open). The app's own fixed template
+    with no slot (a greyed "@atlas status" card) passes, as it would have been sent; a text shaped like a template
+    with slots (weekly_scorecard's venture rows) does not (final fix I-1). The worker checks again before the send."""
+    from .. import agent_tools  # agent_tools imports the worker and (lazily) this module
+
+    labels = (p.get("taint_source") or "").split(", ")
+    if not agent_tools.calendar_taint(labels) or agent_tools.calendar_exempt_text(
+            policy.fixed_request_kind(policy.hard_rule_text(p.get("instructions") or ""))):
+        return
+    refused = await agent_tools.calendar_refusal(conn, labels, p["user_id"], me, p["integration_id"],
+                                                 p["profile_key"], name)
+    if refused is not None:
+        raise HTTPException(409, f"{refused['text']} Nothing was sent.")
+
+
+async def _agent_name(conn, p: dict, integ: dict) -> str:
+    prof = await (await conn.execute("select display_name from profiles where integration_id = %s "
+                                     "and profile_key = %s", (p["integration_id"], p["profile_key"]))).fetchone()
+    return prof["display_name"] if prof else integ["display_name"]
 
 
 async def _card_venture(conn, p: dict) -> UUID | None:
@@ -277,6 +318,7 @@ async def _approve_agent_message(conn, principal: Principal, p: dict, opts: dict
     except sessions.SessionClosed as exc:
         raise HTTPException(409, str(exc)) from None
     integ = await _check_caps(conn, p)
+    await calendar_recheck(conn, p, await _agent_name(conn, p, integ), principal.user_id)
     if integ["runtime_kind"] == "webhook":
         await _outside_hosted_recheck(conn, p, integ)
     chat_conv = p.get("chat_conversation_id")
@@ -307,9 +349,8 @@ async def _approve_agent_message(conn, principal: Principal, p: dict, opts: dict
         # Fix round 1 (task 14): only for emails and replies, not brief/post/remind.
         draft_send = policy.is_draft_send(p["instructions"])
         text = (policy.DRAFT_APPROVAL_PREFIX if draft_send else "") + p["instructions"] + CARD_FOOTER
-    openclaw = integ["runtime_kind"] == "openclaw"
-    mode = "openclaw_cli" if openclaw else "new_session"
-    session_key = f"agent:main:uacc-{task['id']}" if openclaw else None
+    mode = mode_for(integ["runtime_kind"])  # Release 3.9: 'pond' for a Pond agent, as OpenClaw's own mode
+    session_key = task_session_key(integ["runtime_kind"], task["id"])
     effect = p["effect"] or "external"  # a card from before effect classes: it needed a tap, so outside work
     cmd = await (await conn.execute(
         """insert into message_commands (client_command_id, actor_user_id, device_id, session_id, content_digest,
@@ -399,7 +440,8 @@ def register_after_approve(kind: str, fn) -> None:
 
 
 def register_approver(kind: str, fn: Approver) -> None:
-    if kind in NOT_APPROVABLE or kind not in ("email_send", "playbook", "morning_plan", "weekly_plan"):
+    if kind in NOT_APPROVABLE or kind not in ("email_send", "playbook", "morning_plan", "weekly_plan",
+                                                "calendar_event", "calendar_share", "pond_agent", "pond_skill"):
         raise ValueError(f"cards of kind {kind!r} cannot have an approver")
     APPROVERS[kind] = fn
 

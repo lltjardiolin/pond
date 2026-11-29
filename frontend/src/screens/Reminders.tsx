@@ -6,6 +6,7 @@ import { api, errorText, type Reminder } from "../api";
 import { ConfirmDialog } from "../ConfirmDialog";
 import { Empty } from "../components";
 import { taintLabel } from "../connectText";
+import { currentPerson } from "../personal";
 import { Icon } from "../icons";
 import { localClock, localDay, localDaysAhead, localLabel } from "../localtime";
 import { SnoozeChip } from "../Snooze";
@@ -29,7 +30,7 @@ export function ReminderCard({ r, onChanged }: { r: Reminder; onChanged: () => v
       <p className="eyebrow card-eyebrow"><Icon name="bellGold" size={14} />Reminder · due {localDaysAhead(r.next_at, Date.now()) === 0
         ? localClock(r.next_at) : localLabel(r.next_at)}</p>
       <h3>{r.text}</h3>
-      {r.taint_source && <p className="card-suggested"><Icon name="alert" size={14} /><span>Suggested after reading: {taintLabel(r.taint_source)}</span></p>}
+      {r.taint_source && <p className="card-suggested"><Icon name="alert" size={14} /><span>Suggested after reading: {taintLabel(r.taint_source, currentPerson())}</span></p>}
       <p className="small muted">Set on {localDay(r.created_at)}{r.snoozed_until ? `, snoozed to ${localLabel(r.snoozed_until)}` : ""}.</p>
       <div className="card-actions">
         <button className="primary big" disabled={busy} onClick={done}>{busy ? "Saving…" : "Done"}</button>
@@ -80,7 +81,7 @@ function ReminderRow({ r, onChanged }: { r: Reminder; onChanged: () => void }) {
       ) : (
         <div className="grow rem-main">
           <p className="rem-text">{r.text}</p>
-          {r.taint_source && <p className="card-suggested bare small"><Icon name="alert" size={14} /><span>Suggested after reading: {taintLabel(r.taint_source)}</span></p>}
+          {r.taint_source && <p className="card-suggested bare small"><Icon name="alert" size={14} /><span>Suggested after reading: {taintLabel(r.taint_source, currentPerson())}</span></p>}
           <p className={`small ${open ? "rem-when" : "muted"}`}>{open ? (r.due ? `Due ${localLabel(r.next_at)}` : localLabel(r.next_at))
             : `Done ${r.done_at ? localDay(r.done_at) : ""}`}</p>
           {r.due && open && <div className="rem-snooze"><SnoozeChip note={COMES_BACK}

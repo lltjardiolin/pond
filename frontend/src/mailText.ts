@@ -1,6 +1,6 @@
 // Pure helpers for the Mail tab and Settings (Notifications, Email, Automations), kept apart from components so
 // `npm run check` can test them. Mail text is untrusted: nothing here turns it into markup or links.
-import { localDay, localDaysAhead, localNoon, localTime } from "./localtime.ts";
+import { localDay, localDaysAhead, localNoon, localOffsetMs, localTime } from "./localtime.ts";
 
 /** "412 KB", "1.2 MB", "38 bytes". */
 export function fileSize(bytes: number): string {
@@ -77,7 +77,7 @@ export function presetHosts(p: { imap_host: string | null; imap_port: number | n
 /** "Every day 07:00 · next Wed 07:00" / "· next today 18:00", from the last run and local now. */
 export function nextRun(at: string, cutoff: string, lastRunDate: string | null, paused: boolean, now: number): string {
   if (paused) return `Every day ${at} · paused`;
-  const today = new Date(now + 8 * 3600_000).toISOString().slice(0, 10);
+  const today = new Date(now + localOffsetMs()).toISOString().slice(0, 10);
   const nowHm = localTime(now);
   const ranToday = lastRunDate === today;
   if (!ranToday && nowHm < at) return `Every day ${at} · next today ${at}`;

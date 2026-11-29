@@ -203,13 +203,21 @@ def _luhn_card(text: str) -> bool:
     return False
 
 
+def looks_secret(text: str) -> bool:
+    """Whether the text holds a key, token, password, app password or PEM block: filter_body's 'secret' refusal (Release
+    3.9: also for a Pond agent's fields, skills and the sandbox text Pond writes)."""
+    check = _UUID.sub(" ", _norm(text))
+    return bool(_SECRET_CS.search(check) or _SECRET_KV.search(check) or _SECRET_CI.search(check)
+                or _has_app_password(check))
+
+
 def filter_body(text: str, personal_terms: list[str]) -> tuple[str | None, str | None]:
     """(filtered text, None), or (None, reason) when the note must be refused: 'secret' (a key, token, password,
     app password or PEM block), 'card_number', 'bank_details', or 'personal_info' (a personal term that could not be
     redacted). Amounts become [amount], email addresses [email], personal terms [personal]."""
     text = _norm(text)
     check = _UUID.sub(" ", text)  # citation ids are not card numbers
-    if _SECRET_CS.search(check) or _SECRET_KV.search(check) or _SECRET_CI.search(check) or _has_app_password(check):
+    if looks_secret(text):
         return None, "secret"
     # Cards, e-wallet numbers and the vault's bank rule see phone numbers as they are (fix round 3, M-a: "BDO
     # 0900-000-0001 savings" is an account); only policy's looser bank rule runs with them masked (R5: "account
@@ -629,7 +637,8 @@ def _id_filter(col: str, db_id, *, as_uuid: bool = True) -> tuple[str, dict]:
 _ITEM_BY = {"owner": f"confirmed by {instance.owner()}", "agent": "reported by the agent"}
 # Release 3.4 Task 6 fix round 3 (N2-b): a marked instruction or plan item in the evening report note, as in the
 # starting context (orchestrator.MARKED_PLACEHOLDER)
-MARKED = "an item from a mail- or Apollo-reading turn \u2014 open it to see"
+MARKED = ("an item from a turn that read email, Apollo, the calendar or a sandbox "
+          "\u2014 open it to see")
 
 
 async def _day_summary(conn, ctx: _Ctx, day: date, posted: datetime) -> dict:

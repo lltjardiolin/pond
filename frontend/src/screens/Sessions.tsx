@@ -42,13 +42,14 @@ function ReadError({ error }: { error: unknown }) {
 }
 
 export default function Sessions({ integrations, scope, setScope, focus, clearFocus, askAbout, isOwner = true }: {
-  /** Release 3.4: a member reads sessions of their ventures' agents only, and never sends (no message box, no the orchestrator). */
+  /** Release 3.4: a member reads sessions of their ventures' agents only, and never sends (no message box, no orchestrator). */
   isOwner?: boolean;
   integrations: Integration[]; scope: Scope | null; setScope: (s: Scope) => void;
   focus: string | null; clearFocus: () => void; askAbout: (s: { id: string; title: string }) => void;
 }) {
+  // Release 3.9 (R14): Pond's own agents have no native sessions; their conversations are on their page.
   const readable = useMemo(() => integrations.flatMap((i) =>
-    (i.status_only && i.runtime_kind !== "openclaw" ? [] : mainProfiles(i)).filter((p) => p.connectivity === "online").map((p) => ({ i, p }))), [integrations]);
+    (i.runtime_kind === "pond" || (i.status_only && i.runtime_kind !== "openclaw") ? [] : mainProfiles(i)).filter((p) => p.connectivity === "online").map((p) => ({ i, p }))), [integrations]);
   const current = scope ?? (readable[0] ? { integrationId: readable[0].i.id, profileKey: readable[0].p.profile_key } : null);
 
   const [list, setList] = useState<SessionSummary[]>([]);

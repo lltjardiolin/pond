@@ -134,6 +134,12 @@ const TOKEN: Record<Tone, string> = {
   ok: "var(--ok)", idle: "var(--idle)", "on-accent": "var(--accent-text)",
 };
 
+/** Decorative icon in the surrounding text colour (the nav's items, which change colour when current). */
+export function TextIcon({ name, size }: { name: IconName; size: number }) {
+  const style = { width: size, height: size, background: "currentColor", "--icon": `url("${ICONS[name]}")` };
+  return <span className="icon" aria-hidden style={style as CSSProperties} />;
+}
+
 /** Decorative icon at the given size, in its tone's colour for the current theme. */
 export function Icon({ name, size }: { name: IconName; size: number }) {
   const style = { width: size, height: size, background: TOKEN[TONE[name] ?? "muted"], "--icon": `url("${ICONS[name]}")` };

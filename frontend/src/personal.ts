@@ -13,6 +13,9 @@ let person: string | null = null;
 /** Set from /auth/status (user_id); null when signed out. */
 export const setPerson = (id: string | null) => { person = id; };
 
+/** The signed-in person's id (null when signed out): whose calendar a mark names is said against it. */
+export const currentPerson = () => person;
+
 /** The storage key for this person, or null when nobody is signed in (then nothing is stored). */
 export const personKey = (base: string) => (person ? `${base}:${person}` : null);
 

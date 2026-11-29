@@ -59,6 +59,8 @@ async def integrations(request: Request, mine: bool = False, principal: Principa
     for p in profs:
         by_int.setdefault(p["integration_id"], []).append(p)
     reg = request.app.state.registry
+    # Release 3.9: Pond's profiles rows keep archived agents (tasks reference them); the list shows the live ones
+    by_int["pond"] = [p for p in by_int.get("pond", []) if reg.is_main("pond", p["profile_key"])]
     if not viewer.is_owner:  # a member gets statuses, not where an agent lives (never a URL, spec 17.0a)
         ints = [{k: v for k, v in i.items() if k not in MEMBER_HIDDEN} for i in ints]
     return {"data": [{**i, "profiles": by_int.get(i["id"], []),
@@ -81,10 +83,10 @@ async def list_sessions(request: Request, integration_id: str, profile_key: str,
                         principal: Principal = Depends(signed_in)):
     state = request.app.state
     # the audit names a known main agent only, never the caller's own text
-    known = state.registry.main_targets().get(integration_id) == profile_key
+    known = state.registry.is_main(integration_id, profile_key)
     await _check_scope(request, principal, integration_id, profile_key,
                        f"{integration_id}:{profile_key}" if known else "unknown agent")
-    if state.registry.main_targets().get(integration_id) != profile_key:
+    if not known:
         raise HTTPException(403, "only a company's main agent is managed by the command center")
     if not has_sessions(state.registry.integration(integration_id)):  # a webhook agent: nothing to list
         return {"data": [], "has_more": False, "observed_at": datetime.now(UTC)}
@@ -176,7 +178,7 @@ async def session_messages(session_id: UUID, request: Request, principal: Princi
         await _check_scope(request, principal, row["integration_id"] if row else None,
                            row["profile_key"] if row else None, str(session_id), session_id=session_id if row else None)
     row = await _session_row(request, session_id)
-    if state.registry.main_targets().get(row["integration_id"]) != row["profile_key"]:
+    if not state.registry.is_main(row["integration_id"], row["profile_key"]):
         raise HTTPException(403, "only a company's main agent is managed by the command center")
     if not has_sessions(state.registry.integration(row["integration_id"])):
         raise HTTPException(404, "session not found")

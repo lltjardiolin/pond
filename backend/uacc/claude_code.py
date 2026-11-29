@@ -419,18 +419,22 @@ async def ask(model: str, system_prompt: str, history: list[dict], prompt: str, 
 
 # --- Acting orchestrator: the app's own tools over a private MCP bridge ------------------------------------
 
-def bridge_server(sock_path: str, toolset: str = "agent") -> dict:
+def bridge_server(sock_path: str, toolset: str = "agent", tool_names: frozenset | None = None) -> dict:
     """How to start uacc.mcp_bridge for one turn, talking back to this process over sock_path and listing only the
-    named tool set. -P (not -I) so PYTHONPATH still finds uacc while the CLI's cwd is never put on sys.path."""
+    named tool set. -P (not -I) so PYTHONPATH still finds uacc while the CLI's cwd is never put on sys.path.
+    `tool_names` (Release 3.9, a Pond agent's own tools this turn) narrows the set further: UACC_TOOL_NAMES,
+    comma-separated (empty lists nothing)."""
     env = {"UACC_TOOLS_SOCK": sock_path, "PYTHONPATH": str(BACKEND_DIR)}
     if toolset != "agent":
         env["UACC_TOOLSET"] = toolset
+    if tool_names is not None:
+        env["UACC_TOOL_NAMES"] = ",".join(sorted(tool_names))
     return {"command": sys.executable, "args": ["-P", "-m", "uacc.mcp_bridge"], "env": env}
 
 
-def mcp_config(sock_path: str, toolset: str = "agent") -> dict:
+def mcp_config(sock_path: str, toolset: str = "agent", tool_names: frozenset | None = None) -> dict:
     """The one MCP server the agent CLI may use: uacc.mcp_bridge (see bridge_server)."""
-    return {"mcpServers": {BRIDGE: bridge_server(sock_path, toolset)}}
+    return {"mcpServers": {BRIDGE: bridge_server(sock_path, toolset, tool_names)}}
 
 
 def build_agent_argv(model: str, system_prompt: str, mcp_config: dict, *, stream: bool = False,
@@ -517,14 +521,15 @@ async def stop_tools_server(server: asyncio.AbstractServer) -> None:
 
 async def run_agent(model: str, system_prompt: str, history: list[dict], prompt: str, ctx, *,
                     oauth_token: str | None, toolset: str = "agent", allowed: frozenset | None = None,
-                    timeout_s: float | None = None, images: list[Image] | tuple = (), live: bool = False):
+                    timeout_s: float | None = None, images: list[Image] | tuple = (), live: bool = False,
+                    tool_names: frozenset | None = None):
     """One acting turn on the subscription: the CLI may call the app's tools (and only those) through the bridge.
     `toolset` names the set the bridge lists and `allowed` the set the socket runs (the Chat tab passes "chat" and
     agent_tools.CHAT_TOOLS); `timeout_s` defaults to TIMEOUT_S. `images` (Chat) go in a stream-json user message.
     `live` (the orchestrator, Release 3.6 Task 3): stream-json in and out with partial messages; the answer text goes to the
     turn's viewers as it is written (orch_runs.TextOut). Every stream-json run (live, or Chat with images) is
     checked event by event as it arrives (Watch) and killed on a breach. Cancelling the task kills the CLI's
-    process group."""
+    process group. `tool_names` (Release 3.9, a Pond agent's turn) is the only part of `toolset` the bridge lists."""
     from .agent_loop import TurnResult, _stopped
     from .orch_runs import TextOut
 
@@ -537,7 +542,8 @@ async def run_agent(model: str, system_prompt: str, history: list[dict], prompt:
         env = _token_env(_base_env() | {"UACC_TOOLS_SOCK": sock}, oauth_token, workdir)
         text = render_prompt(history, prompt)
         stream = live or bool(images)
-        cli = (build_agent_argv(model, system_prompt, mcp_config(sock, toolset), stream=stream, live=live), env,
+        config = mcp_config(sock, toolset, tool_names)
+        cli = (build_agent_argv(model, system_prompt, config, stream=stream, live=live), env,
                workdir, stream_input(text, list(images)) if stream else text.encode())
         kw = ({} if timeout_s is None else {"timeout_s": timeout_s}) | (
             {"watch": Watch(allowed, TextOut(ctx) if live else None)} if stream else {})

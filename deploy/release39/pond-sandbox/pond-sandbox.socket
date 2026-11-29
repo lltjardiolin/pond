@@ -1,0 +1,15 @@
+[Unit]
+Description=Pond sandbox helper socket (only the pond-sandbox group may connect)
+
+[Socket]
+ListenStream=/run/pond-sandbox/pond-sandbox.sock
+SocketUser=root
+SocketGroup=pond-sandbox
+SocketMode=0660
+DirectoryMode=0755
+Accept=yes
+# Pond runs at most 2 commands at once (the helper's slots); 8 leaves room for file and usage calls beside them.
+MaxConnections=8
+
+[Install]
+WantedBy=sockets.target

@@ -3,11 +3,19 @@ import {
   agentOf, api, ApiError, companyOf, errorText, type EmailPayload, type Integration, type PlanAgent,
   type PlaybookPayload, type Proposal,
 } from "./api";
+import {
+  calendarCardOf, cardTitle, cardWhen, changeRows, guestsSeeLine, inviteLine, NO_EMAIL_LINE, outsideLine, safeLink,
+  shareCardLine, shareOf, type CalCard,
+} from "./calendarText";
 import { emailOf, kindOf, KIND_LABEL, localToday, planOf, playbookOf, weeklyOf } from "./cardText";
 import { When } from "./components";
 import ConnectCard from "./ConnectCard";
+import { PondCard } from "./PondCard";
+import { pondApproved } from "./pondText";
 import { taintLabel } from "./connectText";
+import { currentPerson } from "./personal";
 import { Icon } from "./icons";
+import { withStepUp } from "./passkey";
 import { lineDiff, localDate, localDay, localTime, untilLabel } from "./localtime";
 import { SnoozeChip } from "./Snooze";
 import { orchName } from "./orchestrator.ts";
@@ -22,10 +30,11 @@ import { dayWithYear, errorVenture, weeklyEditProblem, WEEKLY_ITEMS_MAX } from "
  * tainted one needs a second tap), playbook (an agent's standing daily work), morning_plan (today's changes, per agent),
  * and cards snoozed past their 24 hours ("Expired: ask again"). Release 3.3: weekly_plan (next week's plan per venture,
  * approving sends nothing). Everything shown is text, never HTML. */
-/** Release 3.1 (Task 8 review M-9): a card from a Chat tag names what was read ("Chat (Claude)") in its payload. */
+/** Release 3.1 (Task 8 review M-9): a card from a Chat tag names what was read ("Chat (Claude)") in its payload. A
+ * weekly plan's outside cards carry raw labels there: each is put in words (Release 3.8: the calendar, never a uuid). */
 const taintDetail = (p: Proposal): string | null => {
   const d = p.payload?.taint_detail;
-  return Array.isArray(d) && d.length ? d.filter((x) => typeof x === "string").join(", ") : null;
+  return Array.isArray(d) && d.length ? d.filter((x): x is string => typeof x === "string").map((x) => taintLabel(x, currentPerson())).join(", ") : null;
 };
 
 const SNOOZE_NOTE = "It leaves Decisions until then.";
@@ -114,11 +123,15 @@ export default function ProposalCard({ p, integrations, onChange, onTrack, onAsk
   if (p.status !== "proposed") {
     // A card snoozed past its expiry and then cleared comes back from the server as dismissed: word it neutrally.
     const cleared = p.label === "Cleared" || (p.status === "dismissed" && !!p.snoozed_until && Date.parse(p.snoozed_until) >= Date.parse(p.expires_at));
+    // Release 3.8: a calendar card writes or shares, it sends nothing
+    const nothing = kind === "calendar_event" ? "Nothing was written to your calendar."
+      : kind === "calendar_share" ? "Your calendar was not shared."
+      : kind === "pond_agent" || kind === "pond_skill" ? "Nothing was created or changed." : "Nothing was sent.";
     const why = p.label === "Replaced" ? "Closed: you sent an edited message instead. Nothing was sent from this card."
-      : cleared ? "Cleared. Nothing was sent."
-      : p.status === "dismissed" ? (kind === "morning_plan" ? "Skipped. Nothing was sent to the agents." : "You said no. Nothing was sent.")
-      : p.status === "expired" ? "Expired after 24 hours. Nothing was sent."
-      : `Not allowed: ${p.refusal_reason ?? "refused"}. Nothing was sent.`;
+      : cleared ? `Cleared. ${nothing}`
+      : p.status === "dismissed" ? (kind === "morning_plan" ? "Skipped. Nothing was sent to the agents." : `You said no. ${nothing}`)
+      : p.status === "expired" ? `Expired after 24 hours. ${nothing}`
+      : `Not allowed: ${p.refusal_reason ?? "refused"}. ${nothing}`;
     return (
       <div className="card-closed">
         <p className="small"><b>{titleOf(p, integrations)}</b>{kind === "agent_message" && <> · to {agentOf(p, integrations).agent}</>}</p>
@@ -145,6 +158,14 @@ export default function ProposalCard({ p, integrations, onChange, onTrack, onAsk
     return <EmailCard p={p} head={head()} busy={busy} setBusy={setBusy} setError={setError} approve={approve}
       dismiss={() => dismiss()} onEdit={onEdit} notes={notes} />;
   }
+  if (kind === "calendar_event") {
+    return <CalendarEventCard p={p} head={head(<Icon name="calendar" size={14} />)} busy={busy} setBusy={setBusy}
+      setError={setError} approve={approve} dismiss={() => dismiss()} notes={notes} />;
+  }
+  if (kind === "calendar_share") {
+    return <CalendarShareCard p={p} head={head(<Icon name="calendar" size={14} />)} busy={busy} setBusy={setBusy}
+      setError={setError} approve={approve} dismiss={() => dismiss()} notes={notes} />;
+  }
   if (kind === "playbook") {
     const pb = playbookOf(p);
     return (
@@ -163,6 +184,10 @@ export default function ProposalCard({ p, integrations, onChange, onTrack, onAsk
         {notes}
       </div>
     );
+  }
+  if (kind === "pond_agent" || kind === "pond_skill") {  // Release 3.9 Task 10
+    return <PondCard p={p} head={head(<Icon name={kind === "pond_skill" ? "playbook" : "plus"} size={14} />)} busy={busy}
+      setBusy={setBusy} setError={setError} approve={approve} dismiss={() => dismiss()} onEdit={onEdit} notes={notes} />;
   }
   if (kind === "weekly_plan") {
     return <WeeklyCard p={p} busy={busy} setBusy={setBusy} setError={setError} approve={approve}
@@ -213,7 +238,7 @@ export default function ProposalCard({ p, integrations, onChange, onTrack, onAsk
         <p className="card-reason"><Icon name="out" size={14} /><span>{p.reason ?? p.rationale}</span></p>
       )}
       {p.taint_source && (
-        <p className="card-suggested"><Icon name="alert" size={14} /><span>Suggested after reading: {taintDetail(p) ?? taintLabel(p.taint_source)}</span></p>
+        <p className="card-suggested"><Icon name="alert" size={14} /><span>Suggested after reading: {taintDetail(p) ?? taintLabel(p.taint_source, currentPerson())}</span></p>
       )}
       {!p.taint_source && p.from_agent_content && !p.effect && (
         <p className="card-suggested"><Icon name="alert" size={14} /><span>Based partly on text written by agents or other people</span></p>
@@ -239,6 +264,13 @@ function eyebrowOf(p: Proposal, integrations: Integration[]): string {
   if (kind === "email_send") { const e = emailOf(p); return e ? `Send email · from ${e.account_address}` : "Send email"; }
   if (kind === "morning_plan") return "Morning plan · 07:00";
   if (kind === "weekly_plan") return "Weekly plan · Fri 17:00";
+  if (kind === "calendar_event") {
+    const c = calendarCardOf(p.payload);
+    return c?.op === "change" ? "Change calendar event" : "Add to calendar";
+  }
+  if (kind === "calendar_share") return "Share your calendar";
+  if (kind === "pond_agent") return `Pond agent · drafted by ${orchName()}`;
+  if (kind === "pond_skill") return `Skill · drafted by ${orchName()}`;
   if (kind === "playbook") {
     const pb = playbookOf(p);
     const company = pb ? companyOf(pb.integration_id, integrations) : "";
@@ -258,6 +290,14 @@ function titleOf(p: Proposal, integrations: Integration[]): string {
   if (kind === "morning_plan") {
     const plan = planOf(p);
     if (plan) return `Today's changes for ${plan.agents.length} agent${plan.agents.length === 1 ? "" : "s"}`;
+  }
+  if (kind === "calendar_event") {
+    const c = calendarCardOf(p.payload);
+    if (c) return cardTitle(c.op === "add" ? c.title : c.before.title);
+  }
+  if (kind === "calendar_share") {
+    const s = shareOf(p.payload);
+    if (s) return shareCardLine(s.agent, false);
   }
   void integrations;
   return p.title;
@@ -303,7 +343,21 @@ function Approved({ p, kind, integrations, result, onTrack }: {
   }, [isEmail, sendId, p.id]);
 
   let status: string, detail: string = p.title;
-  if (kind === "email_send") {
+  let link: string | null = null;
+  let open: { label: string; hash: string } | null = null;  // Release 3.9: where an approved Pond card's result is
+  if (kind === "calendar_event") {
+    const c = calendarCardOf(p.payload);
+    const ev = result?.event as { html_link?: unknown } | undefined;
+    link = safeLink(typeof ev?.html_link === "string" ? ev.html_link : null);
+    status = result?.existing === true
+      ? (c?.op === "change" ? "Already changed in your calendar" : "Already in your calendar") + " · nothing new was written"
+      : c?.op === "change" ? "Changed in your calendar" : "Added to your calendar";
+    detail = c ? calendarDetail(c) : p.title;
+  } else if (kind === "calendar_share") {
+    const agent = typeof result?.agent === "string" ? result.agent : shareOf(p.payload)?.agent ?? "The agent";
+    status = `Approved · ${agent} can see your calendar`;
+    detail = "Read only. Turn it off in Settings → Calendar.";
+  } else if (kind === "email_send") {
     const e = emailOf(p);
     status = send ? (SEND_WORDS[send.state] ?? send.state) : sendId ? "Approved · sending" : "Approved";
     detail = `${e ? `From ${e.account_address} to ${[...e.to, ...e.cc, ...e.bcc].length} recipient(s)` : p.title}`
@@ -312,6 +366,11 @@ function Approved({ p, kind, integrations, result, onTrack }: {
     const pb = playbookOf(p);
     status = "Approved · active from today";
     detail = `${pb?.agent ?? "The agent"}'s playbook${typeof result?.version === "number" ? `, version ${result.version}` : ""}`;
+  } else if (kind === "pond_agent" || kind === "pond_skill") {
+    const done = pondApproved(p, result);
+    status = done.status;
+    detail = done.detail;
+    open = done.open;
   } else if (kind === "weekly_plan") {
     return <WeeklyApproved p={p} result={result} />;
   } else if (kind === "morning_plan") {
@@ -327,6 +386,8 @@ function Approved({ p, kind, integrations, result, onTrack }: {
       <div className="grow">
         <p className="card-approved-status">{status}</p>
         <p className="small muted">{detail}{p.decided_at && <> · <When iso={p.decided_at} /></>}</p>
+        {link && <a className="cal-card-open" href={link} target="_blank" rel="noreferrer">Open in Google Calendar <Icon name="ext" size={14} /></a>}
+        {open && <button type="button" className="link strong" onClick={() => { location.hash = open.hash; }}>{open.label}</button>}
       </div>
       {onTrack && p.task_id && <button className="link strong" onClick={() => onTrack(p.task_id!)}>Track</button>}
     </div>
@@ -406,6 +467,181 @@ function EmailCard({ p, head, busy, setBusy, setError, approve, dismiss, onEdit,
         <div className="card-actions">
           <button className="primary big" disabled={busy || !e || !p.nonce} onClick={() => send(false)}>{busy ? "Sending…" : "Send"}</button>
           {onEdit && <button className="big no" disabled={busy} onClick={() => onEdit(`Change the email on card ${p.id}: `, p)}>Edit</button>}
+          <button className="big no" disabled={busy || !p.nonce} onClick={dismiss}>No</button>
+        </div>
+      )}
+      {notes}
+    </div>
+  );
+}
+
+// --- calendar (release 3.8) ----------------------------------------------------------------------------------
+
+/** "Lunch with Ana · Wed 18 Nov, 12:00–13:00" (add) or the event's title and what changes (change). */
+function calendarDetail(c: CalCard): string {
+  if (c.op === "add") return `${cardTitle(c.title)} · ${cardWhen(c.start, c.end, c.all_day)}`;
+  const rows = changeRows(c);
+  return `${cardTitle(c.before.title)}${rows.length ? ` · ${rows.map((r) => r.label.toLowerCase()).join(", ")} changed` : ""}`;
+}
+
+/** The second tap: armed after a pause (a double-click must not pass it), lapsing after 30 s, and asked again when the
+ * card changes underneath. `message` is the server's own words for what to check. */
+function useSecondTap(p: Proposal) {
+  const [message, setMessage] = useState<string | null>(null);
+  const [armed, setArmed] = useState(false);
+  useEffect(() => {
+    setArmed(false);
+    if (message === null) return;
+    const arm = window.setTimeout(() => setArmed(true), CONFIRM_ARM_MS);
+    const lapse = window.setTimeout(() => setMessage(null), CONFIRM_LAPSE_MS);
+    return () => { window.clearTimeout(arm); window.clearTimeout(lapse); };
+  }, [message]);
+  const sig = `${p.status}|${p.nonce}|${JSON.stringify(p.payload ?? {})}`;
+  useEffect(() => { setMessage(null); }, [sig]);
+  return { message, armed, ask: (m: string) => setMessage(m), cancel: () => setMessage(null) };
+}
+
+const confirmMessage = (e: unknown, fallback: string) => {
+  const d = e instanceof ApiError ? e.detail : null;
+  const m = typeof d === "object" && d !== null ? (d as { message?: unknown }).message : null;
+  return typeof m === "string" && m ? m : fallback;
+};
+
+/** Suggested after reading (the card's taint source in words), or, for a card the server counts as tainted without
+ * one, that it was written after reading outside text. */
+function CalendarTaint({ p, tainted }: { p: Proposal; tainted: boolean }) {
+  if (p.taint_source) {
+    return <p className="card-suggested"><Icon name="alert" size={14} /><span>Suggested after reading: {taintDetail(p) ?? taintLabel(p.taint_source, currentPerson())}</span></p>;
+  }
+  if (!tainted) return null;
+  return <p className="card-suggested"><Icon name="alert" size={14} /><span>Written after reading outside text: check the details</span></p>;
+}
+
+interface CalCardProps {
+  p: Proposal; head: React.ReactNode; busy: boolean; setBusy: (b: boolean) => void; setError: (e: string | null) => void;
+  approve: Approve; dismiss: () => void; notes: React.ReactNode;
+}
+
+/** Add to or change the owner's own Google Calendar: exactly what will be written, as text. A tainted card needs a second
+ * tap (the server's 409 confirm_required); a refusal (the event changed, Google access ended, Google refused) shows the
+ * server's words and the card stays open. */
+function CalendarEventCard({ p, head, busy, setBusy, setError, approve, dismiss, notes }: CalCardProps) {
+  const c = calendarCardOf(p.payload);
+  const tap = useSecondTap(p);
+  const verb = c?.op === "change" ? "change" : "add";
+
+  async function write(confirm: boolean) {
+    setBusy(true);
+    setError(null);
+    try {
+      await approve(confirm ? { confirm: true } : {});
+    } catch (ex) {
+      if (!confirm && confirmRequired(ex)) tap.ask(confirmMessage(ex, "Written after reading outside text: check the details, then confirm"));
+      else { tap.cancel(); setError(errorText(ex, "Couldn't write to your calendar. Nothing was changed.")); }
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <div className={`proposal cal-card${tap.message !== null ? " confirming" : ""}`}>
+      {head}
+      {!c ? <>
+        <h3>{p.title}</h3>
+        <p className="small bad">This card's details are missing, so it can't be approved.</p>
+      </> : c.op === "add" ? <>
+        <h3>{cardTitle(c.title)}</h3>
+        <dl className="email-rcpt cal-card-fields">
+          <div className="email-rcpt-row"><dt>When</dt><dd>{cardWhen(c.start, c.end, c.all_day)}</dd></div>
+          {c.location.trim() && <div className="email-rcpt-row"><dt>Where</dt><dd className="cal-card-text">{c.location}</dd></div>}
+          {c.notes.trim() && <div className="email-rcpt-row"><dt>Notes</dt><dd className="cal-card-text cal-card-notes">{c.notes}</dd></div>}
+          {c.guests.length > 0 && <div className="email-rcpt-row"><dt>Guests</dt>
+            <dd>{c.guests.map((g) => <span key={g} className="email-addr"><span className="email-addr-text">{g}</span></span>)}</dd></div>}
+        </dl>
+        {c.guests.length > 0 && <p className={c.email_guests ? "card-suggested cal-card-invite" : "small muted"}>
+          {c.email_guests && <Icon name="mail" size={14} />}<span>{c.email_guests ? inviteLine(c.guests) : NO_EMAIL_LINE}</span></p>}
+      </> : <>
+        <h3>{cardTitle(c.before.title)}</h3>
+        {!changeRows(c).some((r) => r.label === "When") && c.before.start && (
+          <p className="small muted">{cardWhen(c.before.start, c.before.end, c.before.all_day === true)}</p>)}
+        {changeRows(c).length ? (
+          <dl className="email-rcpt cal-card-fields cal-change">
+            {changeRows(c).map((r) => (
+              <div key={r.label} className="email-rcpt-row cal-change-row"><dt>{r.label}</dt>
+                <dd><span className={`cal-before${r.beforeEmpty ? " cal-placeholder" : ""}`}><span className="sr-only">Before: </span>{r.before}</span>
+                  <span className={`cal-after${r.afterEmpty ? " cal-placeholder" : ""}`}><span aria-hidden>→ </span><span className="sr-only">After: </span>{r.after}</span></dd></div>
+            ))}
+          </dl>
+        ) : <p className="small muted">This card changes nothing.</p>}
+        <p className="small muted">Nobody is emailed.</p>
+      </>}
+      {c?.seen_by_guests && <p className="card-reason"><Icon name="out" size={14} /><span>{guestsSeeLine(c.op)}</span></p>}
+      <CalendarTaint p={p} tainted={c?.tainted ?? true} />
+      {tap.message !== null ? <>
+        <p className="small confirm-line">{tap.message}</p>
+        <div className="card-actions">
+          <button className="primary big" disabled={busy || !tap.armed} onClick={() => write(true)}>
+            {busy ? "Writing…" : verb === "add" ? "Tap again to add" : "Tap again to change"}</button>
+          <button className="big no wide-no" disabled={busy} onClick={tap.cancel}>Cancel</button>
+        </div>
+      </> : (
+        <div className="card-actions">
+          <button className="primary big" disabled={busy || !c || !p.nonce} onClick={() => write(false)}>
+            {busy ? "Writing…" : verb === "add" ? "Add to calendar" : "Change event"}</button>
+          <button className="big no" disabled={busy || !p.nonce} onClick={dismiss}>No</button>
+        </div>
+      )}
+      {notes}
+    </div>
+  );
+}
+
+/** Let one agent see the owner's calendar (read only). An agent hosted outside Pond says so and, like a card asked after
+ * reading outside text, takes a second tap (the server's 409 confirm_required); an outside agent then asks for the
+ * passkey. */
+function CalendarShareCard({ p, head, busy, setBusy, setError, approve, dismiss, notes }: CalCardProps) {
+  const s = shareOf(p.payload);
+  const tap = useSecondTap(p);
+
+  async function allow(confirm: boolean) {
+    setBusy(true);
+    setError(null);
+    try {
+      await (confirm ? withStepUp(() => approve({ confirm: true })) : approve({}));
+    } catch (ex) {
+      if (!confirm && confirmRequired(ex)) tap.ask(confirmMessage(ex, `Check that you want ${s?.agent ?? "this agent"} to see your calendar, then confirm`));
+      else { tap.cancel(); setError(errorText(ex, "Couldn't share your calendar. Nothing was changed.")); }
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <div className={`proposal cal-card${tap.message !== null ? " confirming" : ""}`}>
+      {head}
+      {s ? <>
+        <h3>{shareCardLine(s.agent, false)}</h3>
+        <p className="small muted">{s.agent} could read your events: titles, times, places, notes and guests. It can't change
+          them. You can turn this off in Settings → Calendar.</p>
+        {s.outside && <p className="card-suggested"><Icon name="extMuted" size={14} /><span>{outsideLine(s.agent)}</span></p>}
+      </> : <>
+        <h3>{p.title}</h3>
+        <p className="small bad">This card's details are missing, so it can't be approved.</p>
+      </>}
+      <CalendarTaint p={p} tainted={s?.tainted ?? true} />
+      {tap.message !== null ? <>
+        {/* An outside agent's confirm message is the warning already on the card: say what the tap does instead. */}
+        <p className="small confirm-line">{s && tap.message === outsideLine(s.agent) ? `Tap again to let ${s.agent} see your calendar.` : tap.message}</p>
+        {s?.outside && <p className="small muted">Asks for your passkey.</p>}
+        <div className="card-actions">
+          <button className="primary big" disabled={busy || !tap.armed} onClick={() => allow(true)}>
+            {busy ? "Sharing…" : "Tap again to share"}</button>
+          <button className="big no wide-no" disabled={busy} onClick={tap.cancel}>Cancel</button>
+        </div>
+      </> : (
+        <div className="card-actions">
+          <button className="primary big" disabled={busy || !s || !p.nonce} onClick={() => allow(false)}>
+            {busy ? "Sharing…" : `Let ${s?.agent ?? "them"} see it`}</button>
           <button className="big no" disabled={busy || !p.nonce} onClick={dismiss}>No</button>
         </div>
       )}

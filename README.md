@@ -51,6 +51,13 @@ TypeScript in front, systemd units to run it, and Tailscale (or any private netw
   and your private terms redacted) and indexed in PostgreSQL. The orchestrator, Chat and the connector search it
   with `search_memory` / `memory_links` and cite `V:` ids. An optional local link graph (Graphify on your own
   Ollama) adds links between notes. See [Memory vault and link graph](#memory-vault-and-link-graph).
+- **Calendar (optional).** Each person connects their own Google Calendar: Month, Week and Agenda views, Add event,
+  and the orchestrator can read it and propose adds, changes and sharing on cards. No agent sees the calendar until
+  you switch it on for that agent. See [Google Calendar](#google-calendar).
+- **Pond agents and skills.** Describe an agent in one box and the orchestrator drafts it on a card (name, steps,
+  tool groups, skills); nothing exists until you tap Create. Each agent has its own page (Talk, How it works,
+  Skills, Tools, Files, Versions), and skills are short how-tos agents and the orchestrator follow. An agent may
+  get a sealed sandbox for commands and files. See [Pond agents and the sandbox](#pond-agents-and-the-sandbox).
 - **Connector (optional).** Claude.ai and ChatGPT can reach Pond as an MCP connector (OAuth, per user), with the
   same rules: reads, and cards that wait for you.
 
@@ -367,6 +374,63 @@ outside Pond's set; the verdict comes from the CLI's own event stream, never fro
 recorded in the secrets directory. Run the probes as the user the service runs as, after you signed in from the
 app (your user id: `select id, display_name from users;` in the database). A CLI update, a changed tool set or a changed lock-down turns the feature off
 by itself until you run the probe again.
+
+## Google Calendar
+
+Each person connects their own Google Calendar through one Google OAuth app that an owner sets up once. Pond copies
+each connected calendar every 10 minutes (7 days back to 30 days ahead) and reads other months live from Google.
+**Add event** is the person's own action; the orchestrator's adds, changes and "let this agent see my calendar" are
+cards. Per main agent, Settings -> Calendar has one switch, off by default: text read from the calendar never goes to
+an agent whose switch is off (an agent hosted outside Pond also needs a confirm and the passkey). The 07:00 plan gets
+busy times only, never titles, places, guests or notes, and the connector gets a read-only `calendar` tool.
+
+To set it up:
+
+1. In the Google Cloud console, make a project for Pond and enable the **Google Calendar API**.
+2. OAuth consent screen: user type **External**, and exactly these two scopes:
+   `https://www.googleapis.com/auth/calendar.events` and
+   `https://www.googleapis.com/auth/calendar.calendarlist.readonly`. Add your people's Google accounts as test users.
+3. Credentials -> **OAuth client ID** -> **Web application**, with one authorized redirect URI:
+   `<your Pond origin>/api/v2/calendar/google/callback` (Settings -> Calendar shows the exact address with a Copy
+   button). No JavaScript origins are needed.
+4. As an owner, paste the client ID and secret into Settings -> Calendar (it asks for your passkey). The secret is
+   sealed in the database and never shown again. Each person then taps **Connect**.
+
+While the Google app is in **Testing**, Google ends each connection after 7 days and people tap **Connect again**;
+publishing the app (In production) stops that. Replacing the client means everyone connects again. Event times use
+the instance's `utc_offset_minutes`. The calendar adds orchestrator tools, so re-run the orchestrator probe (see
+[Probe gates](#probe-gates)) if you use ChatGPT as the orchestrator's engine.
+
+## Pond agents and the sandbox
+
+Agents that live in Pond run on Claude (the server's sign-in) with the tool groups you switch on: Read Pond, notes
+and documents, reminders, leads and ideas, read email, draft emails, calendar, Apollo lookups and the sandbox. Every
+saved change is a new version (Restore, and a short Undo). The built-in `build-an-agent` skill is what the
+orchestrator follows when it drafts an agent; Settings -> Skills (owners) adds, changes and archives the others.
+Members see a Pond agent's name, description, status, model and skill names only.
+
+The **sandbox** is optional: without it an agent's Tools tab says "Sandbox not set up yet" and everything else works.
+With it, an agent gets its own container with no network at all, no view of Pond's data, the server's files or
+another agent's files, a plain user with no capabilities, and hard limits (120 s per command, 500 MB of files per
+agent, 3 GB for all agents, 1 GB of memory, 64 MB of scratch space, two commands at once on the server). The app
+never talks to Docker: a small root helper does, over a socket only the `pond-sandbox` group may use, and it
+accepts a fixed list of requests (none can choose the image, a mount, a user or the network). Its files are in
+`deploy/release39/pond-sandbox/` (the helper itself is `backend/pond_sandbox/helper.py`):
+
+1. Have Docker running, and make sure the app user (`uacc` in the unit files) is **not** in the `docker` group.
+   Keep about 6 GB free on `/`.
+2. Pull `node:24.22.1-bookworm-slim`, note its digest (`docker image inspect --format '{{index .RepoDigests 0}}'`)
+   and build the image from it: `docker build --pull=false --build-arg BASE=node:24.22.1-bookworm-slim@sha256:<digest>
+   -t pond-sandbox:3.9.0 deploy/release39/pond-sandbox`.
+3. Run `install.sh` as root from a root-owned copy of the release. It checks the image and the groups, makes the
+   `pond-sandbox` group, the root-only folders under `/srv/pond-sandbox`, `/etc/pond-sandbox/config.json` (the
+   image id and the app user's uid, no secret) and the socket, helper and reap units. It expects the hardened layout
+   (`/opt/uacc/releases/<release>`); adjust its first check if yours differs. Restart Pond so it picks up the group.
+4. Run the escape tests as the app user: `python3 -I deploy/release39/pond-sandbox/escape_tests.py` (from the
+   installed copy). Every line must be PASS; on any FAIL, `systemctl disable --now pond-sandbox.socket`.
+
+The new orchestrator tools (list and read Pond agents and skills, and the cards that build them) also call for a
+fresh orchestrator probe if you use ChatGPT as its engine; Pond agents themselves need none.
 
 ## Development
 

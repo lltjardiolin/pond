@@ -7,6 +7,13 @@ let OFFSET_MS = 0;
 export function setLocalZone(minutes: number): void {
   if (Number.isFinite(minutes) && Math.abs(minutes) <= 14 * 60) OFFSET_MS = minutes * 60_000;
 }
+/** The instance's offset from UTC, in milliseconds. */
+export const localOffsetMs = (): number => OFFSET_MS;
+/** The instance's offset as an ISO suffix ("+08:00", "-05:30", "+00:00"). */
+export function localOffsetText(): string {
+  const off = Math.round(OFFSET_MS / 60_000), sign = off < 0 ? "-" : "+", abs = Math.abs(off);
+  return `${sign}${pad(Math.floor(abs / 60))}:${pad(abs % 60)}`;
+}
 const DAYS = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
 const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
 const pad = (n: number) => String(n).padStart(2, "0");
@@ -93,8 +100,7 @@ export function snoozePresets(now: number): SnoozePreset[] {
 export function localInputToIso(value: string): string | null {
   const r = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})$/.exec(value);
   if (!r) return null;
-  const off = Math.round(OFFSET_MS / 60_000), sign = off < 0 ? "-" : "+", abs = Math.abs(off);
-  return `${r[1]}-${r[2]}-${r[3]}T${r[4]}:${r[5]}:00${sign}${pad(Math.floor(abs / 60))}:${pad(abs % 60)}`;
+  return `${r[1]}-${r[2]}-${r[3]}T${r[4]}:${r[5]}:00${localOffsetText()}`;
 }
 
 /** An instant as a datetime-local value in local time (for the picker's min/max/default). */

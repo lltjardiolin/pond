@@ -458,7 +458,7 @@ async def test_orchestrator_search_label_counts_further_untrusted_hits(app, ctx)
 async def test_orchestrator_card_after_untrusted_read_names_the_document(app, ctx, monkeypatch, tmp_path):
     monkeypatch.setattr(vault, "MASTER_FILE", tmp_path / "master.key")
     vault.init_master()
-    async def gates(conn, ctx_, iid, name, *, refuse=True):
+    async def gates(conn, ctx_, iid, pkey, name, *, refuse=True):
         return None
     monkeypatch.setattr(agent_tools, "_open_gates", gates)
     monkeypatch.setattr(agent_tools, "DAILY_AGENT_CAP", 10_000)

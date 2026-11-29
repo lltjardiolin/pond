@@ -1,5 +1,5 @@
 """Release 3.4 Task 2 (spec 18.4, Review Focus 2): ventures per person and the server-side member views. A member
-assigned ORBIT's agent (here Wren) gets nothing of NORTHWIND's (here Kai) from any list, and a direct read of one of
+assigned ORBIT's agent (here Wren) gets nothing of NORTHWIND's (here Kestrel) from any list, and a direct read of one of
 its records is a 403 with exactly one `scope.denied` audit row; an untagged document is invisible to every member;
 an outside-hosted member (Echo) gets statuses, counts and app-written titles only; an owner's own venture filter
 (`mine=1`) hides and never refuses; members get a text-free push for board changes of their agents."""
@@ -23,11 +23,11 @@ from .test_week_routes import NEXT_WEEK, _at, _store
 H = {"x-uacc-request": "1"}
 S = "/api/v2"
 W1, W2 = date(2026, 10, 19), date(2026, 10, 12)  # weeks no other test stores a review for
-WREN, KAI = ("hermes-test", "wren"), ("hermes-kai", "default")
-KAI_INT = {"id": "hermes-kai", "runtime_kind": "hermes", "display_name": "Kai Co", "host": "t", "operator": "t",
-       "base_url": "http://kai.test", "pinned_version": "0.21.5", "use_profile_prefix": False, "send_verified": True,
+WREN, KESTREL = ("hermes-test", "wren"), ("hermes-kestrel", "default")
+KAI_INT = {"id": "hermes-kestrel", "runtime_kind": "hermes", "display_name": "Kestrel Co", "host": "t", "operator": "t",
+       "base_url": "http://kestrel.test", "pinned_version": "0.21.5", "use_profile_prefix": False, "send_verified": True,
        "main_profile": "default",
-       "profiles": [{"key": "default", "display_name": "Kai", "role": None, "secret_ref": None}]}
+       "profiles": [{"key": "default", "display_name": "Kestrel", "role": None, "secret_ref": None}]}
 
 
 async def _person(app, role: str, name: str, ventures=(), *, outside: bool = False) -> dict:
@@ -60,25 +60,25 @@ async def _denied(app, user_id) -> list[dict]:
 
 @pytest.fixture
 async def world(app, client, signed_in, isolated_ventures, monkeypatch):  # noqa: F811
-    """Two main agents, Wren (venture ORBIT-T) and Kai (venture KAI-T); the signed-in owner; an owner's instruction to
-    each; owner documents tagged to each, untagged and untrusted; a member assigned ORBIT-T only."""
+    """Two main agents, Wren (venture ORBIT-T) and Kestrel (venture KESTREL-T); the signed-in owner; an owner's
+    instruction to each; owner documents tagged to each, untagged and untrusted; a member assigned ORBIT-T only."""
     secret = next(p["secret_ref"] for p in app.state.registry.integration("hermes-test")["profiles"]
-                  if p["key"] == "wren")  # Kai uses the test key, so its sessions can be listed
-    kai = {**KAI_INT, "profiles": [{**KAI_INT["profiles"][0], "secret_ref": secret}]}
-    await sync_config(app.state.pool, [kai])
-    monkeypatch.setattr(app.state, "registry", Registry(list(app.state.registry._by_id.values()) + [kai]))
+                  if p["key"] == "wren")  # Kestrel uses the test key, so its sessions can be listed
+    kestrel = {**KAI_INT, "profiles": [{**KAI_INT["profiles"][0], "secret_ref": secret}]}
+    await sync_config(app.state.pool, [kestrel])
+    monkeypatch.setattr(app.state, "registry", Registry(list(app.state.registry._by_id.values()) + [kestrel]))
     owner = {"user_id": signed_in["user_id"], "device_id": signed_in["device_id"], "token": signed_in["token"]}
     w = {"owner": owner}
     async with app.state.pool.connection() as conn:
         w["orbit"] = await _venture(conn, "ORBIT T", [":".join(WREN)])
-        w["kai"] = await _venture(conn, "KAI T", [":".join(KAI)])
+        w["kestrel"] = await _venture(conn, "KESTREL T", [":".join(KESTREL)])
         w["wren_task"] = await _task(conn, owner, WREN, title="Brief for Stark", excerpt="Wren reply words")
-        w["kai_task"] = await _task(conn, owner, KAI, title="Kai secret plan", excerpt="Kai reply words")
+        w["kai_task"] = await _task(conn, owner, KESTREL, title="Kestrel secret plan", excerpt="Kestrel reply words")
         w["kai_session"] = (await _one(conn, """insert into sessions (integration_id, profile_key, native_session_id,
-                                                   source, title) values ('hermes-kai', 'default', %s, 'api_server',
-                                                   'Kai chat') returning id""", f"kai-{uuid.uuid4()}"))["id"]
+                                                   source, title) values ('hermes-kestrel', 'default', %s, 'api_server',
+                                                   'Kestrel chat') returning id""", f"kestrel-{uuid.uuid4()}"))["id"]
         docs = {}
-        for key, venture, untrusted in [("shared", w["orbit"], False), ("foreign", w["kai"], False),
+        for key, venture, untrusted in [("shared", w["orbit"], False), ("foreign", w["kestrel"], False),
                                         ("untagged", None, False), ("tainted", w["orbit"], True)]:
             d = await documents.create(conn, owner["user_id"], title=f"Owner doc {key}", body=f"{key} body",
                                        source="app", untrusted=untrusted)
@@ -91,11 +91,11 @@ async def world(app, client, signed_in, isolated_ventures, monkeypatch):  # noqa
     async with app.state.pool.connection() as conn, conn.transaction():
         await conn.execute("delete from user_ventures")
         await conn.execute("update documents set venture_id = null where venture_id is not null")
-        await conn.execute("delete from sessions where integration_id = 'hermes-kai'")
-        await conn.execute("delete from tasks where integration_id = 'hermes-kai'")
-        await conn.execute("delete from message_commands where integration_id = 'hermes-kai'")
-        await conn.execute("delete from profiles where integration_id = 'hermes-kai'")
-        await conn.execute("delete from integrations where id = 'hermes-kai'")
+        await conn.execute("delete from sessions where integration_id = 'hermes-kestrel'")
+        await conn.execute("delete from tasks where integration_id = 'hermes-kestrel'")
+        await conn.execute("delete from message_commands where integration_id = 'hermes-kestrel'")
+        await conn.execute("delete from profiles where integration_id = 'hermes-kestrel'")
+        await conn.execute("delete from integrations where id = 'hermes-kestrel'")
 
 
 async def test_integrations_carry_no_software_versions_for_members(app, client, world):
@@ -121,7 +121,7 @@ async def test_member_sees_only_their_ventures(app, client, world, monkeypatch):
     b = (await client.get(f"{S}/board")).json()
     assert [a["name"] for a in b["agents"]] == ["Wren"]
     text = json.dumps(b)
-    assert "Kai" not in text and "Kai secret plan" not in text
+    assert "Kestrel" not in text and "Kestrel secret plan" not in text
     item = next(i for i in b["agents"][0]["working_on"] if i["task_id"] == str(world["wren_task"]))
     assert item["title"] == "Brief for Stark" and item["asked_by"] == "Owner"
     assert not {"thread_id", "session_id", "snoozed_until"} & set(item)  # no action fields
@@ -132,12 +132,12 @@ async def test_member_sees_only_their_ventures(app, client, world, monkeypatch):
     assert [p["profile_key"] for p in ints[0]["profiles"]] == ["wren"]
     assert "base_url" not in ints[0] and "host" not in ints[0]
 
-    # sessions: Wren's list works; Kai's list and a Kai session's messages are 403, one audit row each
+    # sessions: Wren's list works; Kestrel's list and a Kestrel session's messages are 403, one audit row each
     respx.get("http://hermes.test/p/wren/api/sessions").respond(json={"data": [], "has_more": False})
     assert (await client.get(f"{S}/sessions?integration_id=hermes-test&profile_key=wren")).status_code == 200
-    r = await client.get(f"{S}/sessions?integration_id=hermes-kai&profile_key=default")
+    r = await client.get(f"{S}/sessions?integration_id=hermes-kestrel&profile_key=default")
     assert r.status_code == 403 and r.json()["detail"] == "not in your ventures"
-    assert await _denied(app, m["user_id"]) == [{"target": "hermes-kai:default", "detail": {"what": "session"}}]
+    assert await _denied(app, m["user_id"]) == [{"target": "hermes-kestrel:default", "detail": {"what": "session"}}]
     r = await client.get(f"{S}/sessions/{world['kai_session']}/messages")
     assert r.status_code == 403
     assert (await _denied(app, m["user_id"]))[1:] == [{"target": str(world["kai_session"]),
@@ -195,13 +195,13 @@ async def test_member_week_rows(app, client, world, monkeypatch):
                                       "needs_reply": None},
                           "labels": {}, "items": [{"n": 1, "text": f"{title} item", "stage": "planned",
                                                    "label": "OWNER-CONFIRMED", "line": "planned"}]}
-                         for vid, title in [(world["orbit"], "ORBIT T"), (world["kai"], "KAI T")]]}
+                         for vid, title in [(world["orbit"], "ORBIT T"), (world["kestrel"], "KESTREL T")]]}
     async with app.state.pool.connection() as conn:
         turn = (await _one(conn, """insert into orchestrator_turns (user_id, device_id, model, question, answer)
                                     values (%s, %s, 'app', 'q', '<agent_content>Remy: a steady week</agent_content>')
                                     returning id""", owner["user_id"], owner["device_id"]))["id"]
         await _plan(conn, owner["user_id"], world["orbit"], ["Orbit next"], week=W1 + timedelta(days=7))
-        await _plan(conn, owner["user_id"], world["kai"], ["Kai next"], week=W1 + timedelta(days=7))
+        await _plan(conn, owner["user_id"], world["kestrel"], ["Kestrel next"], week=W1 + timedelta(days=7))
     await _store(app, owner["user_id"], W1, card, assessment_turn_id=turn, drafted_by="planner")
     _as(client, m)
     weeks = (await client.get(f"{S}/weeks")).json()["weeks"]
@@ -217,7 +217,7 @@ async def test_member_week_rows(app, client, world, monkeypatch):
     assert [p["venture"] for p in body["next_plan"]] == ["ORBIT T"]
     assert body["next_plan"][0]["items"] == [{"n": 1, "text": "Orbit next"}]
     assert not {"card", "notes", "notes_doc_id", "thread_id", "scorecard_doc_id"} & set(body)
-    assert "KAI T" not in json.dumps(body)
+    assert "KESTREL T" not in json.dumps(body)
     # a second owner with a review that week: the member must name the owner
     other = await _person(app, "owner", "Kim")
     await _store(app, other["user_id"], W1, card)
@@ -351,10 +351,10 @@ async def test_owner_mine_filter(app, client, world):
                                                                         "expected_version": 1})).status_code == 422
 
     full = [a["name"] for a in (await client.get(f"{S}/board")).json()["agents"]]
-    assert full == ["Kai", "Wren"]
+    assert full == ["Kestrel", "Wren"]
     assert [a["name"] for a in (await client.get(f"{S}/board?mine=1")).json()["agents"]] == ["Wren"]
     assert {i["id"] for i in (await client.get(f"{S}/integrations?mine=1")).json()["data"]} == {"hermes-test"}
-    assert "hermes-kai" in {i["id"] for i in (await client.get(f"{S}/integrations")).json()["data"]}
+    assert "hermes-kestrel" in {i["id"] for i in (await client.get(f"{S}/integrations")).json()["data"]}
     assert [v["id"] for v in (await client.get(f"{S}/ventures?mine=1")).json()["ventures"]] == [str(world["orbit"])]
     mine_docs = {d["id"] for d in (await client.get(f"{S}/documents?mine=1")).json()["data"]}
     assert mine_docs == {str(world["docs"]["shared"]), str(world["docs"]["tainted"]), str(doc)}
@@ -377,11 +377,11 @@ async def test_people_ventures_rules(app, client, world):
     p = f"{S}/people/{m['user_id']}"
     assert (await client.patch(p, headers=H, json={"venture_ids": [str(archived)]})).status_code == 422
     assert (await client.patch(p, headers=H, json={"venture_ids": [str(uuid.uuid4())]})).status_code == 422
-    r = await client.patch(p, headers=H, json={"venture_ids": [str(world["orbit"]), str(world["kai"])],
+    r = await client.patch(p, headers=H, json={"venture_ids": [str(world["orbit"]), str(world["kestrel"])],
                                                "outside_hosted": True})
     assert r.status_code == 200, r.text
     people = {x["id"]: x for x in (await client.get(f"{S}/people")).json()["data"]}
-    assert set(people[str(m["user_id"])]["venture_ids"]) == {str(world["orbit"]), str(world["kai"])}
+    assert set(people[str(m["user_id"])]["venture_ids"]) == {str(world["orbit"]), str(world["kestrel"])}
     assert people[str(m["user_id"])]["outside_hosted"] is True
     assert people[str(owner["user_id"])]["outside_hosted"] is False
     # an owner is never outside-hosted
@@ -425,10 +425,10 @@ async def test_people_ventures_rules(app, client, world):
     assert [g["venture_id"] for g in got] == [world["orbit"]]
 
     # a member reads their own ventures and cannot change them
-    _as(client, await _person(app, "member", "Staff", [world["kai"]]))
+    _as(client, await _person(app, "member", "Staff", [world["kestrel"]]))
     me = (await client.get(f"{S}/people/me/ventures")).json()
-    assert me["venture_ids"] == [str(world["kai"])] and me["can_edit"] is False
-    assert [v["title"] for v in me["ventures"]] == ["KAI T"]
+    assert me["venture_ids"] == [str(world["kestrel"])] and me["can_edit"] is False
+    assert [v["title"] for v in me["ventures"]] == ["KESTREL T"]
     assert (await client.put(f"{S}/people/me/ventures", headers=H, json={"venture_ids": []})).status_code == 403
 
 
@@ -437,7 +437,7 @@ async def test_people_ventures_rules(app, client, world):
 async def test_member_push(app, client, world):
     owner = world["owner"]
     orbit_member = world["member"]
-    kai_member = await _person(app, "member", "Kai Staff", [world["kai"]])
+    kai_member = await _person(app, "member", "Kestrel Staff", [world["kestrel"]])
     off = await _person(app, "member", "Off Staff", [world["orbit"]])
     async with app.state.pool.connection() as conn:
         await conn.execute("update users set disabled_at = now() where id = %s", (off["user_id"],))
@@ -474,10 +474,10 @@ async def test_weekly_scorecard_never_reaches_a_member(app, client, world):
     owner, m = world["owner"], world["member"]
     async with app.state.pool.connection() as conn:
         weekly_task = await _task(conn, owner, WREN, title="Weekly scorecard, week of 9 Nov",
-                                  request_kind="weekly_scorecard", excerpt="KAI T had a weak week")
+                                  request_kind="weekly_scorecard", excerpt="KESTREL T had a weak week")
         await conn.execute("update tasks set updated_at = now() + interval '1 minute' where id = %s", (weekly_task,))
         nudge = await _task(conn, owner, WREN, title="Status check", nudge_of=weekly_task,
-                            excerpt="KAI T still weak")
+                            excerpt="KESTREL T still weak")
         native = f"weekly-{uuid.uuid4()}"
         sid = (await _one(conn, """insert into sessions (integration_id, profile_key, native_session_id, source,
                                    title) values ('hermes-test', 'wren', %s, 'api_server', 'Weekly') returning id""",
@@ -485,7 +485,7 @@ async def test_weekly_scorecard_never_reaches_a_member(app, client, world):
         await conn.execute("update tasks set session_id = %s where id = %s", (sid, weekly_task))
     _as(client, m)
     text = json.dumps((await client.get(f"{S}/board")).json())
-    assert str(weekly_task) not in text and str(nudge) not in text and "KAI T" not in text
+    assert str(weekly_task) not in text and str(nudge) not in text and "KESTREL T" not in text
     respx.get("http://hermes.test/p/wren/api/sessions").respond(json={"data": [
         {"id": native, "source": "api_server", "title": "Weekly", "message_count": 2, "started_at": 1.0,
          "last_active": 2.0, "ended_at": None, "parent_session_id": None}], "has_more": False})
@@ -618,7 +618,7 @@ async def test_concurrent_refusals_do_not_starve_the_pool(app, client, world, mo
         finally:
             held.reset(token)
     monkeypatch.setattr(app.state.pool, "connection", tracked)
-    paths = [f"{S}/sessions?integration_id=hermes-kai&profile_key=default"] * 6 + \
+    paths = [f"{S}/sessions?integration_id=hermes-kestrel&profile_key=default"] * 6 + \
         [f"{S}/documents/{world['docs']['foreign']}"] * 6
     before = len(await _denied(app, m["user_id"]))
     answers = await asyncio.wait_for(asyncio.gather(*(client.get(p) for p in paths)), timeout=15)
@@ -741,25 +741,25 @@ async def test_weekly_hiding_is_time_bounded(app, client, world):
     """R2-1: the unlinked branch only counts a weekly request from the last 2 days that was not refused before
     admission, so an old or never-admitted one does not hide Remy's sessions with no start time."""
     owner = world["owner"]
-    m = await _person(app, "member", "Kai Staff", [world["kai"]])  # Kai: no other test's weekly request
+    m = await _person(app, "member", "Kestrel Staff", [world["kestrel"]])  # Kestrel: no other test's weekly request
     async with app.state.pool.connection() as conn:
-        old = await _task(conn, owner, KAI, title="Weekly old", request_kind="weekly_scorecard")
+        old = await _task(conn, owner, KESTREL, title="Weekly old", request_kind="weekly_scorecard")
         await conn.execute("update tasks set created_at = now() - interval '3 days' where id = %s", (old,))
-        refused = await _task(conn, owner, KAI, title="Weekly refused", request_kind="weekly_scorecard",
+        refused = await _task(conn, owner, KESTREL, title="Weekly refused", request_kind="weekly_scorecard",
                               state="failed")
         await conn.execute("update tasks set tracker_state = 'failed' where id = %s", (refused,))
     native = f"nostart-{uuid.uuid4()}"
-    respx.get("http://kai.test/api/sessions").respond(json={"data": [
+    respx.get("http://kestrel.test/api/sessions").respond(json={"data": [
         {"id": native, "source": "api_server", "title": "Remy chat", "message_count": 1, "started_at": None,
          "last_active": None, "ended_at": None, "parent_session_id": None}], "has_more": False})
     _as(client, m)
     listed = {x["native_session_id"] for x in
-              (await client.get(f"{S}/sessions?integration_id=hermes-kai&profile_key=default")).json()["data"]}
+              (await client.get(f"{S}/sessions?integration_id=hermes-kestrel&profile_key=default")).json()["data"]}
     assert native in listed
     async with app.state.pool.connection() as conn:  # the same session is hidden while a fresh request waits
-        fresh = await _task(conn, owner, KAI, title="Weekly fresh", request_kind="weekly_scorecard")
+        fresh = await _task(conn, owner, KESTREL, title="Weekly fresh", request_kind="weekly_scorecard")
     listed = {x["native_session_id"] for x in
-              (await client.get(f"{S}/sessions?integration_id=hermes-kai&profile_key=default")).json()["data"]}
+              (await client.get(f"{S}/sessions?integration_id=hermes-kestrel&profile_key=default")).json()["data"]}
     assert native not in listed
     async with app.state.pool.connection() as conn:
         await conn.execute("delete from tasks where id = %s", (fresh,))
@@ -818,3 +818,23 @@ async def test_dispatch_link_failure_never_requeues(app, ctx, online, monkeypatc
         assert (await _one(conn, "select status from jobs where id = %s", job["id"]))["status"] == "done"
         assert (await _one(conn, "select state from message_commands where id = %s",
                            t["message_command_id"]))["state"] == "sent"
+
+
+async def test_member_board_hides_titles_from_someone_elses_calendar(app, client, world):
+    """Final fix M-5: a member sees worker.MARKED_TITLE for a task written after reading an owner's calendar (the
+    spec's member anti-goal); an email-marked title stays (the 3.4 precedent), and the owner sees the title."""
+    owner, m = world["owner"], world["member"]
+    async with app.state.pool.connection() as conn:
+        cal = await _task(conn, owner, WREN, title="Prep for the Acme call Thu 15:00")
+        mail = await _task(conn, owner, WREN, title="Reply to the supplier email")
+        await conn.execute("update tasks set outside_sources = %s where id = %s",
+                           ([agent_tools.calendar_label(owner["user_id"])], cal))
+        await conn.execute("update tasks set outside_sources = '{email}' where id = %s", (mail,))
+    _as(client, m)
+    a = next(x for x in (await client.get(f"{S}/board")).json()["agents"] if x["name"] == "Wren")
+    titles = {i["task_id"]: i["title"] for i in a["working_on"] + a["stuck"] + a["done_week"]}
+    assert titles[str(cal)] == worker.MARKED_TITLE and titles[str(mail)] == "Reply to the supplier email"
+    assert "Acme" not in json.dumps(a)
+    _as(client, owner)
+    a = next(x for x in (await client.get(f"{S}/board")).json()["agents"] if x["name"] == "Wren")
+    assert {i["task_id"]: i["title"] for i in a["working_on"]}[str(cal)] == "Prep for the Acme call Thu 15:00"

@@ -508,7 +508,7 @@ async def test_review_focus_2_saved_attachment_taints_orchestrator_and_labels_th
     doc = (await _save(client, att["id"])).json()
     assert doc["untrusted"] is True and doc["source"] == "chat"
 
-    async def gates(conn, ctx_, iid, name, *, refuse=True):
+    async def gates(conn, ctx_, iid, pkey, name, *, refuse=True):
         return None
     monkeypatch.setattr(agent_tools, "_open_gates", gates)
     monkeypatch.setattr(agent_tools, "DAILY_AGENT_CAP", 10_000)
