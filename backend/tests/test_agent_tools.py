@@ -349,11 +349,16 @@ def test_schemas_and_effects():
                      "calendar_events",
                      # release 3.8 Task 5: calendar cards the owner approves
                      "propose_event", "propose_event_change", "share_calendar_with",
+                     # release 3.10 Task 2 (F1): a Document from the orchestrator's in-app turns (never the unattended
+                     # runs)
+                     "save_document",
                      # release 3.9 Task 3: a skill's steps or files (read-only)
                      "read_skill",
                      # release 3.9 Task 8: Pond agents and skills (reads; cards the owner approves)
                      "list_pond_agents", "read_pond_agent", "list_skills", "propose_agent", "propose_agent_change",
-                     "propose_skill", "propose_skill_change", "attach_skill"}
+                     "propose_skill", "propose_skill_change", "attach_skill",
+                     # release 3.10 Task 4: a venture's brand note (read; the request and the keep are cards)
+                     "read_brand_note", "ask_for_brand", "save_brand_note"}
     assert agent_tools.TOOLS["list_leads"].effect == "read"
     assert agent_tools.TOOLS["save_lead"].effect == agent_tools.TOOLS["update_lead"].effect == "internal"
     assert all(set(s) == {"name", "description", "input_schema"} for s in agent_tools.schemas())
@@ -880,7 +885,9 @@ def test_memory_tools_are_read_and_in_every_set():
     assert MEMORY <= agent_tools.AGENT_TOOLS and MEMORY <= agent_tools.CHAT_TOOLS
     assert not MEMORY & agent_tools.CHAT_ONLY_TOOLS and not MEMORY & orchestrator_routes.NON_TAINTING_TOOLS
     # no tool writes the vault (spec 19: no write_note)
-    assert not {n for n in agent_tools.TOOLS if "note" in n and n != "memory_links"} - {"remember"}
+    # (Release 3.10 Task 4: the brand note tools read and card a venture's brand note, not the vault)
+    assert not {n for n in agent_tools.TOOLS if "note" in n and n != "memory_links"} - {"remember", "read_brand_note",
+                                                                                         "save_brand_note"}
 
 
 async def test_a_chat_turn_runs_both_and_nothing_else_new(app, vault_on):

@@ -14,14 +14,20 @@ audited by path and size, never its content; no command or text holding a key is
 import asyncio
 import base64
 import binascii
+import fcntl
 import json
 import logging
+import os
 import shlex
+import socket
+import stat
 import time
+from dataclasses import dataclass
 from pathlib import Path
 
 from . import audit, memvault
-from .agent_tools import SANDBOX_TAINT, ToolError, _taint, _untrusted
+from .agent_tools import (_CARRIER_WORDS, BASELINE_TAINT, SANDBOX_TAINT, ToolError, _label_origins, _taint,
+                          _untrusted)
 from .orchestrator import _esc
 from .pond_agents import KEY_REFUSED
 from .registry import POND
@@ -30,7 +36,11 @@ log = logging.getLogger("uacc.sandbox")
 
 SOCKET: Path | None = None  # main.py: settings.sandbox_socket
 NOT_SET_UP = "Sandbox not set up yet"
+# Release 3.10 Task 6: the helper has no Studio image (its config has no studio_image): the Studio group is off
+STUDIO_NOT_SET_UP = "Studio not set up yet"
 NO_ANSWER = "The sandbox did not answer. Try again in a minute."
+# Release 3.10 Task 7: open_file's descriptor is not the size the helper hashed (deliveries.CHANGED_BEFORE)
+FILE_CHANGED = "The file changed since it was made; ask the agent to hand it over again."
 TURN_SECONDS = 240  # sandbox time per answer
 COMMAND_TIMEOUT_MAX = 120
 COMMAND_TIMEOUT_DEFAULT = 60
@@ -129,14 +139,14 @@ def forget_ready() -> None:
 
 
 async def status() -> dict:
-    """{ready, set_up, words, total_bytes, free_bytes, caps} for the Tools and Files tabs and Settings. `set_up` is
-    false only when there is no helper (NOT_SET_UP); a helper that is there but slow or busy is not ready, set up,
-    with its own words."""
+    """{ready, set_up, words, total_bytes, free_bytes, caps, studio} for the Tools and Files tabs and Settings (an
+    owner route). `set_up` is false only when there is no helper (NOT_SET_UP); a helper that is there but slow or
+    busy is not ready, set up, with its own words. `studio` (Release 3.10): the helper has the Studio image."""
     try:
         u = await _request({"op": "usage"}, READY_TIMEOUT_S)
     except SandboxError as exc:
         return {"ready": False, "set_up": exc.code != "not_set_up", "words": exc.words, "total_bytes": None,
-                "free_bytes": None, "caps": None}
+                "free_bytes": None, "caps": None, "studio": False}
     caps = u.get("caps") or {}
     words = u.get("words") if isinstance(u.get("words"), str) and u.get("words") else None  # the helper's own
     if words is None:  # fallback copies of the helper's words (pond_sandbox.helper.WORDS)
@@ -146,7 +156,7 @@ async def status() -> dict:
         elif u.get("total_bytes", 0) >= caps.get("total_bytes", float("inf")):
             words = TOTAL_FULL
     return {"ready": True, "set_up": True, "words": words, "total_bytes": u.get("total_bytes"), "free_bytes": u.get("free_bytes"),
-            "caps": caps}
+            "caps": caps, "studio": u.get("studio") is True}
 
 
 # --- the operations -------------------------------------------------------------------------------------------------
@@ -156,9 +166,11 @@ async def ensure(agent_id) -> dict:
     return await call("ensure", agent=str(agent_id))
 
 
-async def exec_command(agent_id, command: str, timeout_s: float) -> dict:
-    """{exit_code, output, truncated, timed_out, seconds}."""
-    return await call("exec", agent=str(agent_id), command=command, timeout=timeout_s)
+async def exec_command(agent_id, command: str, timeout_s: float, *, profile: str = "default") -> dict:
+    """{exit_code, output, truncated, timed_out, seconds}. `profile` "studio" runs it in the Studio image (Release
+    3.10); the default sends no profile, as 3.9 did."""
+    extra = {} if profile == "default" else {"profile": profile}
+    return await call("exec", agent=str(agent_id), command=command, timeout=timeout_s, **extra)
 
 
 async def read_bytes(agent_id, path: str) -> bytes:
@@ -196,6 +208,121 @@ async def sync_skills(agent_id, skills: list[dict]) -> dict:
                 raise SandboxError("busy", SYNC_BUSY) from None
             await asyncio.sleep(pause)
     raise AssertionError("unreachable")
+
+
+@dataclass
+class OpenedFile:
+    """A file in an agent's sandbox, opened by the helper (Release 3.10 Task 7): its read-only
+    descriptor, its size and SHA-256 (hex) when the helper hashed it. The caller closes `fd`."""
+    fd: int
+    size: int
+    sha256: str
+
+
+OPEN_ANSWER_BYTES = 65536  # an open_file answer is one short line
+
+
+def _read_fd_answer(sock: socket.socket) -> tuple[object, list[int]]:
+    """One answer line and every descriptor that came with it (a blocking socket). The descriptors are close-on-exec
+    at once, so none reaches a program Pond starts (the engine's CLI)."""
+    buf, fds = bytearray(), []
+    flags = getattr(socket, "MSG_CMSG_CLOEXEC", 0)
+    try:
+        while b"\n" not in buf and len(buf) <= OPEN_ANSWER_BYTES:
+            data, got, _flags, _addr = socket.recv_fds(sock, OPEN_ANSWER_BYTES, 1, flags)
+            for fd in got:
+                os.set_inheritable(fd, False)
+            fds.extend(got)
+            if not data:
+                break
+            buf.extend(data)
+    except BaseException:
+        for fd in fds:
+            os.close(fd)
+        raise
+    line = bytes(buf).partition(b"\n")[0]
+    try:
+        return json.loads(line), fds
+    except ValueError:
+        return None, fds
+
+
+def _close_all(fds) -> None:
+    for fd in fds:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+
+
+def _check_opened(resp, fds: list[int]) -> OpenedFile:
+    """The helper's open_file answer as an OpenedFile, or SandboxError (every descriptor closed): a refusal in the
+    helper's words; an ok answer without exactly one descriptor, or one that is not a regular file of the size the
+    answer says, or not opened read-only, is no_answer."""
+    if not isinstance(resp, dict):
+        _close_all(fds)
+        raise SandboxError("no_answer", NO_ANSWER)
+    if not resp.get("ok"):
+        _close_all(fds)
+        raise SandboxError(str(resp.get("error") or "docker"), str(resp.get("words") or NO_ANSWER))
+    size, digest = resp.get("size"), resp.get("sha256")
+    good = (len(fds) == 1 and isinstance(size, int) and not isinstance(size, bool) and isinstance(digest, str)
+            and len(digest) == 64 and all(c in "0123456789abcdef" for c in digest))
+    changed = False
+    if good:
+        try:
+            st = os.fstat(fds[0])
+            good = stat.S_ISREG(st.st_mode) and fcntl.fcntl(fds[0], fcntl.F_GETFL) & os.O_ACCMODE == os.O_RDONLY
+            changed = good and st.st_size != size  # rewritten between the helper's hash and now
+        except OSError:
+            good = False
+    if changed:
+        _close_all(fds)
+        raise SandboxError("changed", FILE_CHANGED)
+    if not good:
+        _close_all(fds)
+        log.warning("sandbox: open_file got an answer without a usable descriptor")
+        raise SandboxError("no_answer", NO_ANSWER)
+    return OpenedFile(fd=fds[0], size=size, sha256=digest)
+
+
+def _open_blocking(path: Path, req: dict, timeout_s: float) -> OpenedFile:
+    sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM | socket.SOCK_CLOEXEC)
+    try:
+        sock.settimeout(timeout_s)
+        try:
+            sock.connect(str(path))
+        except (FileNotFoundError, ConnectionRefusedError, NotADirectoryError):
+            raise SandboxError("not_set_up", NOT_SET_UP) from None
+        sock.sendall(json.dumps(req).encode() + b"\n")
+        resp, fds = _read_fd_answer(sock)
+    except SandboxError:
+        raise
+    except (TimeoutError, OSError, ValueError) as exc:
+        log.warning("sandbox: open_file got no answer (%s)", type(exc).__name__)
+        raise SandboxError("no_answer", NO_ANSWER) from None
+    finally:
+        sock.close()
+    return _check_opened(resp, fds)
+
+
+async def open_file(agent_id, path: str) -> OpenedFile:
+    """The file at `path` in the agent's sandbox, opened by the helper (Release 3.10 Task 7): a blocking socket in a
+    thread, since the descriptor comes with the answer line (SCM_RIGHTS). The caller closes `fd`."""
+    if SOCKET is None:
+        raise SandboxError("not_set_up", NOT_SET_UP)
+    job = asyncio.ensure_future(asyncio.to_thread(
+        _open_blocking, SOCKET, {"op": "open_file", "agent": str(agent_id), "path": path}, SOCKET_MARGIN_S))
+    try:
+        return await asyncio.shield(job)
+    except asyncio.CancelledError:
+        job.add_done_callback(_close_late)  # the thread still finishes: its descriptor is closed, never leaked
+        raise
+
+
+def _close_late(job: asyncio.Future) -> None:
+    if not job.cancelled() and job.exception() is None:
+        os.close(job.result().fd)
 
 
 async def wipe(agent_id) -> dict:
@@ -250,7 +377,8 @@ async def _exec(ctx, command: str, asked_s: int, *, audit_text: str | None = Non
     started = time.monotonic()
     try:
         await ensure(pond.agent_id)
-        r = await exec_command(pond.agent_id, command, timeout)
+        r = await exec_command(pond.agent_id, command, timeout,
+                               profile="studio" if getattr(pond, "studio", False) else "default")
     except SandboxError as exc:
         spent = time.monotonic() - started
         pond.sandbox_left_s = max(0.0, left - spent)
@@ -305,11 +433,129 @@ def _fit(text: str, budget: int = RESULT_TEXT_CHARS) -> tuple[str, int]:
     return _untrusted(text[:kept] + "\n" + OUTPUT_CUT), kept
 
 
+# --- Release 3.10 Task 7 fix round 1: the workspace's own mark --------------------------------------------------
+# A file written in the workspace outlives the turn and the thread that wrote it. A turn that is not clean (it read
+# outside text or another agent's words) and writes there (write_file, edit_file, run_command, a sync of
+# agent-written brand notes) leaves its labels on the agent (pond_workspace_marks); a later delivery is marked while
+# any are set, and only a wipe of the agent's files clears them.
+
+_CLEAN_CARRIERS = frozenset(_CARRIER_WORDS) | {"instructions", "instruction"}
+
+
+def outside_labels(tainted_by, own_name: str) -> list[str]:
+    """The labels of a turn that are not clean (deliveries.delivery_marked's rule). Clean: the turn's own
+    `agent:<own name>`, `sandbox`, and a sandbox mark carried by Pond's own records (`history:sandbox`,
+    `instructions:sandbox`, `skill:sandbox`, `document:sandbox`, `memory:sandbox`, `lead:sandbox`...: every part but
+    the last a carrier word, the last `sandbox`). Anything else (an outside origin, another agent, the tracker, an
+    agent session, an agent-written document or note, a label this rule does not know) is outside: fail closed."""
+    own = f"agent:{str(own_name).strip().lower()}"
+    out = []
+    for label in tainted_by or []:
+        low = str(label).strip().lower()
+        if low == own:
+            continue
+        parts = [p.strip() for p in low.split(":")]
+        if (parts[-1] == SANDBOX_TAINT and all(p in _CLEAN_CARRIERS for p in parts[:-1])
+                and _label_origins(low) == {SANDBOX_TAINT}):
+            continue
+        out.append(str(label))
+    return out
+
+
+def passed_on_labels(labels, own_name: str) -> list[str]:
+    """Final review C1 and its follow-up (N1): the labels of an earlier turn (a card's taint_source, a thread's
+    history) that a Pond turn reading its words must carry. The orchestrator's baseline labels
+    (agent_tools.BASELINE_TAINT: `evidence`, `history`, `filing`, set before any tool reads anything) are dropped: they
+    say only that the orchestrator's own context held earlier answers, and their outside origins travel as
+    `history:<origin>`... labels already. The rest goes through outside_labels (another agent, the tracker, an agent
+    session, Chat, a document, an outside origin)."""
+    if isinstance(labels, str):
+        labels = labels.split(", ")
+    kept = [t for t in labels or [] if str(t).strip() and str(t).strip().lower() not in BASELINE_TAINT]
+    return outside_labels(kept, own_name)
+
+
+def from_agents(outside_sources) -> list[str]:
+    """Follow-up 2 (R1): the labels of a record (an agent version, a skill version) that are not a mark origin:
+    another agent's words, the tracker, an agent session, Chat... a card wrote into it (record_marks). They stay on
+    the record until the owner saves its text as their own (own_marks); a turn that runs it carries them."""
+    return [o for o in outside_sources or [] if not _label_origins(o)]
+
+
+def record_marks(taint_source, own_name: str) -> list[str]:
+    """What a record a card writes keeps (follow-up 2, R1): the mark origins of the card's turn (as before) and the
+    labels passed on to a Pond agent (passed_on_labels) that are not an origin."""
+    if isinstance(taint_source, str):
+        taint_source = taint_source.split(", ")
+    from .agent_tools import outside_origins
+    return sorted(set(outside_origins(taint_source)) | set(from_agents(passed_on_labels(taint_source, own_name))))
+
+
+def own_marks(outside_sources) -> list[str]:
+    """A record's marks once the owner saves its text themselves: the mark origins only (the labels of another agent's
+    words clear, as a brand note saved as their own does)."""
+    return [o for o in outside_sources or [] if _label_origins(o)]
+
+
+async def mark_workspace_in(conn, agent_id, labels) -> None:
+    """mark_workspace inside the caller's transaction (a card's approval). The workspace lock is taken first: call it
+    before the agent's row lock (a turn's mark_workspace takes the workspace lock, then a key-share lock on the row)."""
+    labels = sorted(set(labels))
+    if not labels:
+        return
+    await lock_workspace(conn, agent_id)  # Task 9 fix round 1: never interleaved with a wipe's clearing
+    await conn.execute(
+        """insert into pond_workspace_marks (agent_id, labels) values (%s, %s)
+           on conflict (agent_id) do update set
+               labels = array(select distinct unnest(pond_workspace_marks.labels || excluded.labels) order by 1),
+               marked_at = now()""", (agent_id, labels))
+
+
+async def mark_workspace(pool, agent_id, labels) -> None:
+    """Add `labels` to the agent's workspace mark (one statement: concurrent turns' labels are all kept)."""
+    if not set(labels):
+        return
+    async with pool.connection() as conn, conn.transaction():
+        await mark_workspace_in(conn, agent_id, labels)
+
+
+async def workspace_marks(conn, agent_id) -> list[str]:
+    row = await (await conn.execute("select labels from pond_workspace_marks where agent_id = %s",
+                                    (agent_id,))).fetchone()
+    return list(row["labels"]) if row else []
+
+
+async def clear_workspace_marks(conn, agent_id) -> None:
+    await conn.execute("delete from pond_workspace_marks where agent_id = %s", (agent_id,))
+
+
+async def lock_workspace(conn, agent_id) -> None:
+    """Release 3.10 Task 9: the agent's workspace lock, for the rest of `conn`'s transaction. A wipe holds it while it
+    removes the files and clears the marks; deliver_file holds it from opening the file to storing the row, so a
+    delivery reads the marks of the very files it opened (a wipe in between never leaves an outside-text file
+    recorded as clean)."""
+    await conn.execute("select pg_advisory_xact_lock(hashtext('pond_workspace:' || %s::text))", (str(agent_id),))
+
+
+async def _mark_if_outside(ctx) -> None:
+    """Before a tool writes the workspace: an unclean turn leaves its labels there (fail closed: also when the
+    write then fails). Task 9 fix round 1: called again once the write or command has run, so a wipe that cleared
+    the marks in between never leaves what the turn wrote unmarked."""
+    pond = _pond(ctx)
+    labels = outside_labels(ctx.tainted_by, pond.name)
+    if labels:
+        await mark_workspace(ctx.pool, pond.agent_id, labels)
+
+
 async def run_command(ctx, args: dict) -> dict:
     _pond(ctx)
     command = args["command"]
     await _refuse_key_exec(ctx, command)
-    r = await _exec(ctx, command, args.get("timeout_s") or COMMAND_TIMEOUT_DEFAULT)
+    await _mark_if_outside(ctx)
+    try:
+        r = await _exec(ctx, command, args.get("timeout_s") or COMMAND_TIMEOUT_DEFAULT)
+    finally:
+        await _mark_if_outside(ctx)
     _taint(ctx, SANDBOX_TAINT)
     raw = r.get("output") or ""
     output, kept = _fit(raw)
@@ -356,6 +602,8 @@ async def _write_text(ctx, path: str, text: str) -> dict:
         r = await write_bytes(pond.agent_id, path, data)
     except SandboxError as exc:
         raise ToolError(exc.words) from None
+    finally:
+        await _mark_if_outside(ctx)
     await _audit(ctx, "sandbox.write", "ok", {"agent_id": str(pond.agent_id), "path": path[:300],
                                               "bytes": len(data), "via": "agent"})
     return {"path": path, "size": r.get("size", len(data))}
@@ -364,6 +612,7 @@ async def _write_text(ctx, path: str, text: str) -> dict:
 async def write_file(ctx, args: dict) -> dict:
     _pond(ctx)
     _refuse_key(args["path"], args["text"])
+    await _mark_if_outside(ctx)
     return await _write_text(ctx, args["path"], args["text"])
 
 
@@ -378,6 +627,7 @@ async def edit_file(ctx, args: dict) -> dict:
         raise ToolError(f"old_text was found {found} times in {path}; it must be found exactly once.{more}")
     edited = text.replace(old, new, 1)
     _refuse_key(edited)  # a key can be made by joining new_text to the text around it
+    await _mark_if_outside(ctx)
     return await _write_text(ctx, path, edited)
 
 

@@ -6,7 +6,7 @@ from uuid import UUID
 from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel, Field
 
-from .. import audit, dispatch_sig, memvault, ventures
+from .. import audit, deliveries, dispatch_sig, memvault, ventures
 from ..openclaw_cli import sendable
 from ..auth import Principal
 from ..worker import enqueue
@@ -136,8 +136,14 @@ async def tasks(request: Request, principal: Principal = Depends(owner)):
                join integrations i on i.id = t.integration_id left join sessions s on s.id = t.session_id
                where t.owner_user_id = %s order by t.created_at desc limit 200""",
             (principal.user_id,))).fetchall()
-    return {"data": [{**r, "id": str(r["id"]), "session_id": str(r["session_id"]) if r["session_id"] else None,
-                      "message_command_id": None, "owner_user_id": None} for r in rows]}
+        files = await deliveries.for_tasks(conn, [r["id"] for r in rows], principal.user_id)
+        drive = await deliveries.drive_state(conn, principal.user_id) if files else None
+    out = {"data": [{**r, "id": str(r["id"]), "session_id": str(r["session_id"]) if r["session_id"] else None,
+                     "message_command_id": None, "owner_user_id": None,
+                     "deliveries": files.get(str(r["id"]), [])} for r in rows]}
+    if drive is not None:  # Release 3.10 Task 12: what the viewer's Drive needs, for a waiting delivery's line
+        out["drive"] = drive
+    return out
 
 
 async def _decide(request: Request, principal: Principal, task_id: UUID, accept: bool, reason: str | None):

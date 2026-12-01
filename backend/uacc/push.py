@@ -65,7 +65,7 @@ MUTE_MAX_MINUTES = 24 * 60
 # Every notification kind can be pushed; each can be turned off per person. Order breaks ties in the summary.
 PUSH_KINDS = ("agent_reply", "card", "mail_vip", "reminder", "morning_plan", "evening_report", "weekly_review",
               "board_change", "review_required", "completion_reported", "failure", "send_uncertain", "connectivity_lost",
-              "security")
+              "security", "file_ready", "file_saved", "file_wait")
 _LABELS = {
     "agent_reply": ("agent reply", "agent replies"),
     "card": ("card", "cards"),
@@ -81,11 +81,16 @@ _LABELS = {
     "send_uncertain": ("unconfirmed send", "unconfirmed sends"),
     "connectivity_lost": ("connection alert", "connection alerts"),
     "security": ("security alert", "security alerts"),
+    # Release 3.10 Task 7: a Pond agent's delivered file
+    "file_ready": ("file ready", "files ready"),
+    "file_saved": ("file saved", "files saved"),
+    "file_wait": ("file waiting", "files waiting"),
 }
 # Tapping the notification opens this screen (hash routes of the app). Mixed kinds open the Inbox.
 _LINKS = {"agent_reply": "/#orchestrator", "card": "/#orchestrator", "reminder": "/#orchestrator",
           "morning_plan": "/#orchestrator", "evening_report": "/#orchestrator", "mail_vip": "/#mail",
-          "weekly_review": "/#week", "board_change": "/#agents"}
+          "weekly_review": "/#week", "board_change": "/#agents", "file_ready": "/#agents", "file_saved": "/#agents",
+          "file_wait": "/#agents"}
 DEFAULT_LINK = "/#inbox"
 DEFAULT_QUIET = (time(21, 0), time(6, 30))
 _B64U = re.compile(r"^[A-Za-z0-9_-]+={0,2}$")

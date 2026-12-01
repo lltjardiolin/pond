@@ -12,7 +12,7 @@ import pytest
 from uacc import orch_runs, vault
 from uacc.connectors import apollo
 
-from .test_orchestrator_backup import _add, _answers, engines  # noqa: F401
+from .test_orchestrator_backup import _add, _answers
 
 H = {"x-uacc-request": "1"}
 API = "/api/v2/orchestrator"
@@ -127,7 +127,7 @@ async def test_cannot_rate_an_unanswered_or_stopped_turn(app, client, signed_in)
         assert await _feedback_row(app, t["id"]) is None
 
 
-async def test_feedback_never_reaches_a_prompt(app, client, signed_in, engines):  # noqa: F811
+async def test_feedback_never_reaches_a_prompt(app, client, signed_in, engines):
     await _add(client, "anthropic", "claude-opus-5-5", "sk-ant-main-123456789")
     engines["script"]["claude-opus-5-5"] = _answers("ORBIT is up.")
     r = await client.post(f"{API}/ask", headers=H, json={"question": "Is ORBIT up?"})

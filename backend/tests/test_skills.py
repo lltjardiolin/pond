@@ -270,7 +270,7 @@ async def test_resolve_pins_latest_and_missing(app, signed_in, clean):
     assert out[3]["name"] == "gone"
 
 
-async def test_orchestrator_skills_and_attach_check(app, signed_in, clean):
+async def test_orchestrator_skills_and_attach_check(app, signed_in, clean, builtin_only):
     me = signed_in["user_id"]
     async with app.state.pool.connection() as conn:
         s = await skills.create(conn, me, _fields(), via="screen")
@@ -328,7 +328,7 @@ async def test_read_skill_tool(app, signed_in, clean):
 
 # --- the routes ----------------------------------------------------------------------------------------------------
 
-async def test_builtin_listed_first_and_read_only(app, client, signed_in, clean):
+async def test_builtin_listed_first_and_read_only(app, client, signed_in, clean, builtin_only):
     r = await client.post(f"{API}/skills", headers=H, json={"name": "follow-up", "description": "Use after a call",
                                                             "body": "1. Chase."})
     assert r.status_code == 201, r.text

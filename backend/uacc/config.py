@@ -156,6 +156,8 @@ class Settings(BaseSettings):
     # graph.json schema_version the import accepts. The app never runs Graphify (its own unit does, Task 3).
     # Release 3.9: the pond-sandbox helper's socket (root-run, socket-activated); missing = "Sandbox not set up yet"
     sandbox_socket: Path = Path("/run/pond-sandbox/pond-sandbox.sock")
+    # Release 3.10: skill packs a deploy step fetches (not in git), read with skills_builtin/ (uacc.shipped_skills)
+    shipped_skills_dir: Path = Path("/var/lib/uacc/skills-shipped")
     vault_dir: Path = SECRETS_DIR / "vault"
     graph_dir: Path = Path("/var/lib/uacc-graph")
     graphify: Path | None = None

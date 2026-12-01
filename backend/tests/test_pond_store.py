@@ -220,9 +220,9 @@ def test_tool_groups_are_shared_with_agent_tools():
     from uacc import agent_tools, documents
     assert pond_agents.TOOL_GROUPS is agent_tools.POND_GROUP_TOOLS
     assert list(pond_agents.TOOL_GROUPS) == ["read_pond", "save", "reminders", "leads_ideas", "read_email",
-                                             "draft_email", "calendar", "apollo", "sandbox"]
+                                             "draft_email", "calendar", "apollo", "sandbox", "studio"]
     assert set(pond_agents.GROUP_LABELS) == set(pond_agents.TOOL_GROUPS)
     assert pond_agents.TOOL_GROUPS["apollo"] == tuple(sorted(agent_tools.APOLLO_TOOLS))
     assert "pond" in documents.SOURCES and agent_tools.SOURCE_NAMES["pond"] == "a Pond agent"
-    # every group but the sandbox (its tools come in Task 5) maps to tools that exist today
-    assert all(t in agent_tools.TOOLS for g, ts in pond_agents.TOOL_GROUPS.items() if g != "sandbox" for t in ts)
+    # every group maps to tools that exist (Release 3.10 Task 7: the Studio's deliver_file too)
+    assert all(t in agent_tools.TOOLS for g, ts in pond_agents.TOOL_GROUPS.items() for t in ts)

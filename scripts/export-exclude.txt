@@ -25,6 +25,14 @@ deploy/release37/
 # sandbox helper's image, installer, units and escape tests in deploy/release39/pond-sandbox/ ship.
 deploy/release38/
 deploy/release39/README.md
+# Release 3.10: the original install's deploy runbook and its one-off rollback and restore scripts, with the tests that
+# read them (the README's "Studio" section is the generic version); the Studio image and its escape tests in
+# deploy/release310/ ship.
+deploy/release310/README.md
+deploy/release310/rollback_studio.sql
+deploy/release310/restore_studio.sql
+backend/tests/test_release310_runbook.py
+backend/tests/test_release310_rollback.py
 backend/tests/test_rollback_cleanup_33.py
 backend/tests/test_rollback34.py
 # Local tooling:

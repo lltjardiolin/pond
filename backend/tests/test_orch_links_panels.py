@@ -15,7 +15,7 @@ from uacc.agent_loop import TurnResult
 from uacc.api import orchestrator_routes
 from uacc.connectors import apollo
 
-from .test_orchestrator_backup import _add, engines  # noqa: F401
+from .test_orchestrator_backup import _add
 
 H = {"x-uacc-request": "1"}
 API = "/api/v2/orchestrator"

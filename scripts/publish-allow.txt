@@ -1,5 +1,5 @@
 # Matches publish-check would otherwise flag, known to be fine. One regular expression per line, matched against
-# the flagged text itself (an email, an IP, a host name).
+# the flagged text itself (an email, an IP, a host name). "in:GLOB REGEX" allows a match only in the files GLOB names.
 # Push-service and OAuth hosts used as test inputs for SSRF and redirect checks (not anyone's account):
 ^user@fcm\.googleapis\.com$
 ^user@claude\.ai$
@@ -25,3 +25,9 @@
 # Google Calendar's own id format for a shared calendar (the Calendar screen shows such an id as an opaque name), a
 # test input only:
 ^[a-z0-9]+@group\.calendar\.google\.com$
+# The ISO/IEC 29500 (Office Open XML) schemas shipped with the docx and pptx skills: the standard's own element and
+# type names for justification and luminance, as published:
+in:backend/uacc/skills_builtin/*/scripts/office/schemas/*.xsd ^[Jj]c$
+in:backend/uacc/skills_builtin/*/scripts/office/schemas/*.xsd ^l[u]m$
+# A userinfo URL on Google's API host that the Drive client must refuse (a test input, not anyone's account):
+in:backend/tests/test_drive_google.py ^user@www\.googleapis\.com$

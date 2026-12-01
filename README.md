@@ -58,6 +58,12 @@ TypeScript in front, systemd units to run it, and Tailscale (or any private netw
   tool groups, skills); nothing exists until you tap Create. Each agent has its own page (Talk, How it works,
   Skills, Tools, Files, Versions), and skills are short how-tos agents and the orchestrator follow. An agent may
   get a sealed sandbox for commands and files. See [Pond agents and the sandbox](#pond-agents-and-the-sandbox).
+- **The Studio and a skill pack (optional).** Pond ships read-only sales and marketing skills (posts, outreach,
+  follow-ups, newsletters, ad copy, case studies, proposals, pitch decks, speaker notes and more) for the
+  orchestrator and your agents. The Studio, a Pond agent with a bigger sandbox, makes PowerPoint, Word and PDF files
+  from the orchestrator's briefs or your own words. Files stay in Pond with Download and a PDF preview, and can save
+  themselves into a Pond folder in your Google Drive; a file made from outside text waits for your tap. Each venture
+  gets a brand note and a logo. See [The Studio, files and Drive](#the-studio-files-and-drive).
 - **Connector (optional).** Claude.ai and ChatGPT can reach Pond as an MCP connector (OAuth, per user), with the
   same rules: reads, and cards that wait for you.
 
@@ -380,7 +386,7 @@ by itself until you run the probe again.
 Each person connects their own Google Calendar through one Google OAuth app that an owner sets up once. Pond copies
 each connected calendar every 10 minutes (7 days back to 30 days ahead) and reads other months live from Google.
 **Add event** is the person's own action; the orchestrator's adds, changes and "let this agent see my calendar" are
-cards. Per main agent, Settings -> Calendar has one switch, off by default: text read from the calendar never goes to
+cards. Per main agent, Settings -> Google has one switch, off by default: text read from the calendar never goes to
 an agent whose switch is off (an agent hosted outside Pond also needs a confirm and the passkey). The 07:00 plan gets
 busy times only, never titles, places, guests or notes, and the connector gets a read-only `calendar` tool.
 
@@ -391,9 +397,9 @@ To set it up:
    `https://www.googleapis.com/auth/calendar.events` and
    `https://www.googleapis.com/auth/calendar.calendarlist.readonly`. Add your people's Google accounts as test users.
 3. Credentials -> **OAuth client ID** -> **Web application**, with one authorized redirect URI:
-   `<your Pond origin>/api/v2/calendar/google/callback` (Settings -> Calendar shows the exact address with a Copy
+   `<your Pond origin>/api/v2/calendar/google/callback` (Settings -> Google shows the exact address with a Copy
    button). No JavaScript origins are needed.
-4. As an owner, paste the client ID and secret into Settings -> Calendar (it asks for your passkey). The secret is
+4. As an owner, paste the client ID and secret into Settings -> Google (it asks for your passkey). The secret is
    sealed in the database and never shown again. Each person then taps **Connect**.
 
 While the Google app is in **Testing**, Google ends each connection after 7 days and people tap **Connect again**;
@@ -432,6 +438,74 @@ accepts a fixed list of requests (none can choose the image, a mount, a user or 
 The new orchestrator tools (list and read Pond agents and skills, and the cards that build them) also call for a
 fresh orchestrator probe if you use ChatGPT as its engine; Pond agents themselves need none.
 
+## The Studio, files and Drive
+
+**The skill pack.** Pond ships a set of read-only skills, listed first in Settings -> Skills with the badge "Shipped
+with Pond": social posts, LinkedIn outreach, first touch and follow-up, newsletters, landing and ad copy, case
+studies, campaign plans, discovery-call prep, objection handling, meeting recaps, proposals, pitch decks, speaker
+notes and notes-to-slides, plus the Studio's own how-tos for decks and documents. They are plain how-tos for any
+business: they ask which venture a piece is for, write in that venture's voice, leave prices and claims for you to
+fill in, and save their work as Documents or drafts. Nothing is sent or posted by them. Each owner can switch any of
+them off for their own orchestrator; Pond agents attach them by name. A skill you made earlier with the same name
+as a shipped one keeps working where it is attached and is marked "Hidden by a skill shipped with Pond: rename it."
+Extra skill packs can be put in `UACC_SHIPPED_SKILLS_DIR` (default `/var/lib/uacc/skills-shipped`) by your deploy;
+the copy skills work without anything else set up.
+
+**The Studio.** A Pond agent whose sandbox image has LibreOffice, python-pptx and python-docx, pptxgenjs and docx,
+Poppler, pandoc and open fonts. It makes decks (`.pptx`), Word documents (`.docx`) and their PDFs, with no network:
+it builds, validates and checks each file in its own files, then hands it over. Once the image is built, the Agents
+tab shows **Add Studio** (one tap, owners only). The orchestrator briefs it on a card ("Ask Studio to make this
+deck?") with fixed lines (venture, file, audience, slides or outline, deadline), or you talk to it on its own page.
+The Studio takes briefs only from a conversation a person started: no automation, playbook, weekly run, connector
+call or session wrap-up can brief it. At most three agents may have the Studio group.
+
+**Files in Pond.** A finished file shows on the agent's Files tab, in Tasks, the Inbox and Catch-up, with Download
+(and Preview for a PDF). Every owner sees every delivery; members see no files, previews, Drive links, Brand pages or Studio
+status. Limits: 200 MB per file, 20 files per agent per day.
+
+**Google Drive (optional).** Each owner may let Pond save the files it made into a **Pond** folder in their own
+Drive (Pond > Decks, Pond > Documents). Pond asks only for `drive.file`, so it sees the files it made and nothing
+else in your Drive. A file made in a turn that read outside text (mail, Apollo, the calendar, another agent's reply,
+or a brand answer an agent wrote) is not saved by itself: it waits with "Made with outside text: tap to save it".
+Everything else saves on its own, one save at a time per owner, retried for up to 15 minutes. Moving or renaming the
+Pond folder is fine; trashing it makes Pond create a new one on the next save. Without Drive, files still appear in
+Pond with Download.
+
+**A brand per venture.** Settings -> Ventures -> <venture> -> Brand (owners only) holds a brand note (voice,
+colours, fonts, tagline, boilerplate; at most 4,000 characters) and one logo (PNG or JPG, at most 2 MB). You can
+write the note yourself, or the orchestrator asks the venture's own agent for it on a card and keeps the answer, on
+another card, as outside text until you save it as yours. The Studio uses the brand of the venture each brief names.
+A note older than 90 days is marked "may be stale".
+
+To set it up (Pond works without any of it; until the image is built, the Studio switch says "Studio not set up
+yet" and the copy skills, Brand pages and Settings -> Google work as usual):
+
+1. **Migrations.** `uv run uacc-admin migrate` applies `055_release_3_10_studio` and
+   `056_release_3_10_delivery_code`. Run Pond as **one** uvicorn process (never `--workers`): the per-owner Drive
+   save lock and the sweep that resumes saves after a restart assume a single process.
+2. **Google Cloud,** in the project you made for the calendar: enable the **Google Drive API**
+   (`drive.googleapis.com`), and add the scope `https://www.googleapis.com/auth/drive.file` to the OAuth consent
+   screen next to the two calendar scopes. Keep the app **In production**: in Testing, Google ends each connection
+   after 7 days, which stops the automatic save every week. `drive.file` is a non-sensitive scope.
+3. **Each owner reconnects Google.** In Settings -> Google, tap **Connect again to allow Drive** and allow Drive on
+   Google's page. Reconnecting the same account keeps the calendar as it is.
+4. **Build the Studio image** from the same pinned Node base as the sandbox (it needs the sandbox from
+   [Pond agents and the sandbox](#pond-agents-and-the-sandbox) first, and about 6 GB free on `/`; the image is about
+   2.5 GB). The build is the only time anything is downloaded:
+   `docker build --pull=false --build-arg BASE=node:24.22.1-bookworm-slim@sha256:<digest> -t pond-studio:3.10.0
+   deploy/release310/pond-studio`. It refuses a base without a digest and a Node other than 24.22.1.
+5. **Run `install.sh` again** (`deploy/release39/pond-sandbox/install.sh`, as root, while no agent command runs): it
+   now records the Studio image too and ends with a `Studio image sha256:...` line. Restart Pond.
+6. **Run the escape tests** as the app user, 3.9's first and then the Studio's (about 6 minutes; it makes two test
+   agents and wipes them): `python3 -I deploy/release39/pond-sandbox/escape_tests.py`, then
+   `python3 -I deploy/release310/studio_escape_tests.py` (from the installed copy). Every line must be PASS. The
+   Studio script usually cannot read the journal as the app user and then prints one SKIP line with a command: run
+   that command as root; it must print `0`. On any FAIL, do not tap Add Studio: remove the image (`docker image rm pond-studio:3.10.0`), run
+   `install.sh` again and restart Pond, which turns the Studio off.
+
+The new orchestrator tools (`read_brand_note`, `ask_for_brand`, `save_brand_note`, and `save_document` in its in-app
+turns) call for a fresh orchestrator probe if you use ChatGPT as its engine.
+
 ## Development
 
 ```bash
@@ -455,11 +529,14 @@ backend/uacc/          FastAPI app: api/ routes, connectors/ (Hermes, webhook, A
 backend/tests/         pytest suite (needs PostgreSQL)
 frontend/src/          React PWA: screens/, api.ts, localtime.ts (the instance wall clock)
 config/                integrations.example.json (copy to integrations.json); connectors.json (the outside-service catalog)
-deploy/                systemd, Caddy, SSH and OpenClaw bridge templates (*.example); release32a/ the link graph job
+deploy/                systemd, Caddy, SSH and OpenClaw bridge templates (*.example); release32a/ the link graph job;
+                       release39/ the sandbox helper's image and units; release310/ the Studio image and its escape tests
 scripts/               publish-check, export-public
 ```
 
 ## License
 
-MIT, see [LICENSE](LICENSE). Security reports: [SECURITY.md](SECURITY.md). Contributions:
+MIT, see [LICENSE](LICENSE). The `pptx` and `docx` skills in `backend/uacc/skills_builtin/` are Anthropic's, under
+the Apache-2.0 licence in their own `LICENSE.txt`. The Studio image installs Remotion (video, used from a later
+release), which is free for individuals and small companies; check its licence for yours. Security reports: [SECURITY.md](SECURITY.md). Contributions:
 [CONTRIBUTING.md](CONTRIBUTING.md).

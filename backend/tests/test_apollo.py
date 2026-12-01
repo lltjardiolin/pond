@@ -623,6 +623,9 @@ async def test_purge_of_later_turns_follows_its_threads_apollo_answer(app, signe
         await turn("elsewhere", ["memory:apollo"], t0 + timedelta(hours=1), th=other)
         await turn("plain", ["evidence", "email"], t0 + timedelta(hours=1), th=other)
         await turn("before", ["history:apollo"], t0 - timedelta(hours=1))  # older than the Apollo turn
+        # last round (M-2): an agent called Apollonia is not Apollo; a whole part is ("history: Apollo ")
+        await turn("apollonia", ["agent:apollonia"], t0 + timedelta(hours=2))
+        await turn("spaced", ["history: Apollo "], t0 + timedelta(hours=2))
         await apollo.purge_turns(conn, t0 + timedelta(hours=24))  # the job runs on time
         # a second thread: its Apollo turn purged late (the job ran 30 minutes after the 24 h), a turn made in the gap
         # could still replay it
@@ -634,7 +637,8 @@ async def test_purge_of_later_turns_follows_its_threads_apollo_answer(app, signe
         await turn("after_purge", ["history:apollo"], t0 + timedelta(hours=24, minutes=40), th=third)
         await apollo.purge_turns(conn, datetime.now(UTC))
     for key, purged in (("direct", True), ("within", True), ("after_24h", False), ("lead", False),
-                        ("elsewhere", False), ("plain", False), ("before", False), ("late_direct", True),
+                        ("elsewhere", False), ("plain", False), ("before", False), ("apollonia", False),
+                        ("spaced", True), ("late_direct", True),
                         ("gap", True), ("after_purge", False)):
         t = await _turn(app, ids[key])
         assert (t["apollo_purged_at"] is not None) is purged, key

@@ -11,11 +11,13 @@ from fastapi import Depends, FastAPI, Request
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
-from . import (calendar, calendar_google, catalog, chat, connector, daily_runs, ideas, instance, leads, orch_runs, mail,
+from . import (calendar, calendar_google, catalog, chat, connector, daily_runs, deliveries, drive_save, ideas, instance,
+               leads, orch_runs, mail,
                memvault, outbound, pond_agents, pond_turns, push, reminders, sandbox, scheduler, sessions,
                skills, version, weekly, worker)
 # pond_agents and skills register the pond_agent and pond_skill card approvers when imported (Release 3.9 Task 8)
-from .api import (agent_routes, attachment_routes, auth_routes, automation_routes, board_routes, calendar_routes,
+from .api import (agent_routes, attachment_routes, auth_routes, automation_routes, board_routes, brand_routes,
+                  calendar_routes,
                   catchup_routes,
                   chat_routes, connect_routes, connection_routes, deps, hook_routes,
                   documents_routes, idea_routes, lead_routes,
@@ -34,6 +36,10 @@ from .registry import Registry, load_config, probe, sync_config
 log = logging.getLogger("uacc")
 PUSH_FLUSH_S = 30  # with the 2-minute batch window, a push leaves at most ~2.5 minutes after the first event
 FRONTEND = Path(__file__).resolve().parents[2] / "frontend" / "dist"
+
+# Final review I1: the app's pages (not the API) may frame and embed only their own blob: addresses, so a PDF the
+# app read with its own sign-in shows inside it. Nothing may frame Pond (frame-ancestors, X-Frame-Options).
+APP_FRAMES = "; frame-src 'self' blob:; object-src 'self' blob:"
 
 SECURITY_HEADERS = {
     "Content-Security-Policy": ("default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; "
@@ -135,6 +141,11 @@ def create_app(settings: Settings | None = None, *, start_background: bool = Tru
         # two hosts only, 443, public addresses, no redirects
         google_http = calendar_google.HTTP = outbound.client(settings, public_hosts=calendar_google.GOOGLE_HOSTS)
         calendar_google.POOL = pool  # the reconnect mark commits on its own connection
+        # Release 3.10 Task 9: a delivered file goes to its owner's Drive in the background; Drive connecting queues
+        # the deliveries that waited for it
+        drive_save.POOL, drive_save.STATE = pool, app.state
+        deliveries.on_delivered = drive_save.enqueue
+        calendar_google.on_drive_connected = drive_save.catch_up
         # Release 3: one in-process scheduler. Later tasks add their jobs with app.state.scheduler.register/daily
         # before the loop starts (the loop only runs with the background workers).
         app.state.push_http = client
@@ -182,6 +193,9 @@ def create_app(settings: Settings | None = None, *, start_background: bool = Tru
             await _sweep_interrupted(pool)
             # Release 3.6 Task 2: orchestrator turns the last process was running when it stopped are stored interrupted
             await orchestrator_routes.sweep_interrupted_turns(pool, process_started)
+            # Task 9: a save the last process was running is failed; last round (A2): the waiting automatic saves
+            # the lost in-memory queue held are queued again (owners with Drive connected)
+            await drive_save.startup(pool)
         if start_background and settings.workers_enabled:
             tasks = [asyncio.create_task(_probe_loop(app)),
                      asyncio.create_task(worker.loop(pool, app.state.registry, app.state.hermes)),
@@ -205,6 +219,7 @@ def create_app(settings: Settings | None = None, *, start_background: bool = Tru
                     await task
             await app.state.orch_runs.close()  # viewers hear "interrupted" before the turns are cancelled
             await app.state.pond_runs.close()
+            await drive_save.stop()
             await chat.stop(app)
             await calendar.stop()
             await mail.stop()
@@ -229,9 +244,13 @@ def create_app(settings: Settings | None = None, *, start_background: bool = Tru
             if request.headers.get("x-uacc-request") != "1" or request.headers.get("origin") != settings.origin:
                 return JSONResponse({"detail": "cross-origin request refused"}, status_code=403)
         response = await call_next(request)
+        api = request.url.path.startswith("/api/")
         for key, value in SECURITY_HEADERS.items():
+            if key == "Content-Security-Policy" and not api:
+                value += APP_FRAMES
             response.headers.setdefault(key, value)
-        if request.url.path.startswith("/api/"):
+        # every API answer is no-store; Release 3.10 Task 4: a logo says "private, no-store", which is no weaker
+        if request.url.path.startswith("/api/") and response.headers.get("Cache-Control") != "private, no-store":
             response.headers["Cache-Control"] = "no-store"
         return response
 
@@ -253,6 +272,7 @@ def create_app(settings: Settings | None = None, *, start_background: bool = Tru
     app.include_router(automation_routes.router)
     app.include_router(memory_routes.router)
     app.include_router(venture_routes.router)
+    app.include_router(brand_routes.router)  # Release 3.10 Task 4: Settings -> Ventures -> Brand
     app.include_router(lead_routes.router)  # Release 3.4 Task 3: the Leads list
     app.include_router(connect_routes.router)  # Release 3.4 Task 7: outside connectors (Apollo)
     app.include_router(idea_routes.router)  # Release 3.4 Task 5: the Ideas list

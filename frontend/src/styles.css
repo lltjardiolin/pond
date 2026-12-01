@@ -227,6 +227,7 @@ label { display: grid; gap: 4px; font-weight: 600; font-size: 0.9rem; margin-bot
 .kind { width: 10px; height: 10px; border-radius: 50%; margin-top: 6px; flex: none; background: var(--idle); }
 .kind-review_required { background: var(--warn); } .kind-completion_reported { background: var(--ok); }
 .kind-failure, .kind-send_uncertain { background: var(--bad); }
+.kind-file_ready, .kind-file_saved { background: var(--ok); } .kind-file_wait { background: var(--warn); }
 .nav-icon { position: relative; }
 .badge { position: absolute; top: -6px; right: -12px; background: var(--bad); color: var(--on-bad); font-size: 0.65rem;
   border-radius: 999px; padding: 0 5px; line-height: 16px; min-width: 16px; text-align: center; }
@@ -3023,3 +3024,75 @@ button.link.skill-add-btn { display: inline-flex; align-items: center; gap: 4px;
 .skill-archived { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
 .skill-page { display: grid; gap: 10px; }
 .skill-page > p, .skill-page h3 { margin: 0; }
+
+/* Release 3.10 Task 11: Settings → Skills (shipped), Settings → Ventures → <venture> → Brand */
+.skill-attribution { overflow-wrap: anywhere; }
+.skill-hidden { display: block; }
+.vs-brand { display: inline-flex; align-items: center; gap: 4px; justify-self: start; }
+.brand-page { display: grid; gap: 12px; min-width: 0; }
+.brand-head { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.brand-head h2 { margin: 0; overflow-wrap: anywhere; }
+.brand-block { display: grid; gap: 8px; padding-top: 12px; border-top: 1px solid var(--border); min-width: 0; }
+.brand-note-head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.brand-note-label { display: block; }
+.brand-note-label textarea { width: 100%; box-sizing: border-box; resize: vertical; }
+.brand-hint { overflow-wrap: anywhere; }
+.brand-logo-box { display: flex; align-items: center; justify-content: center; padding: 12px; border-radius: 10px;
+  background: var(--inset); border: 1px solid var(--border); max-width: 320px; }
+.brand-logo-preview { display: block; max-width: 100%; max-height: 160px; object-fit: contain; }
+.brand-block p { margin: 0; }
+.brand-block .row button { display: inline-flex; align-items: center; gap: 6px; }
+.brand-note-label textarea { font-weight: 400; }
+
+/* Release 3.10 Task 12: the files an agent handed over (the Files tab, the Talk box line, a Tasks row) */
+.dl-list { gap: 0; }
+.dl-row { display: grid; gap: 8px; padding: 12px 0; border-top: 1px solid var(--border); min-width: 0; }
+.dl-row:first-child { border-top: 0; }
+.dl-row.dl-focus { background: color-mix(in srgb, var(--accent-soft) 40%, transparent); border-radius: 10px; padding: 12px 8px; }
+.dl-main { display: flex; align-items: flex-start; gap: 10px; min-width: 0; }
+.dl-main > svg { flex: none; margin-top: 3px; }
+.dl-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding-left: 26px; min-width: 0; }
+.dl-actions button, .dl-button { min-height: 40px; }
+a.dl-button { display: inline-flex; align-items: center; gap: 6px; padding: 8px 12px; border: 1px solid var(--border); border-radius: 10px;
+  background: var(--surface); color: var(--text); text-decoration: none; font-size: 0.95rem; }
+a.dl-drive { display: inline-flex; align-items: center; gap: 4px; color: var(--accent-ink); text-decoration: none; }
+a.dl-drive:hover { text-decoration: underline; }
+.dl-preview { min-width: 0; }
+/* Final review I1: a PDF inside the app, full screen (a blob: frame; the app's own sign-in read it) */
+.dl-pdf-host { list-style: none; }
+.overlay.pdf-overlay { align-items: stretch; padding: 0; }
+.pdf-frame { display: flex; flex-direction: column; width: 100%; height: 100dvh; background: var(--surface);
+  padding: calc(8px + env(safe-area-inset-top)) 16px calc(8px + env(safe-area-inset-bottom)); gap: 8px; }
+.pdf-head { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.pdf-head .pond-file-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.pdf-head button, .pdf-head .dl-button { min-height: 40px; flex: none; }
+.pdf-view { flex: 1; width: 100%; min-height: 0; border: 1px solid var(--border); border-radius: 10px; background: #fff; }
+.pdf-said { margin: 8px 0; }
+.dl-preview video { display: block; width: 100%; max-width: 100%; border: 1px solid var(--border); border-radius: 10px;
+  background: var(--inset); }
+.dl-preview video { max-height: 70vh; }
+.dl-talk { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 8px; margin-top: 6px; padding: 8px 10px; border-radius: 10px;
+  background: var(--inset); min-width: 0; }
+.dl-talk > svg { flex: none; }
+.dl-talk .grow { flex: 1 1 180px; }
+.dl-talk a.link { color: var(--accent-ink); text-decoration: none; font-weight: 600; }
+.dl-said { flex-basis: 100%; }
+.dl-task { list-style: none; margin: 8px 0 0; padding: 0; display: grid; gap: 6px; }
+.dl-task li { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 8px; padding: 8px 10px; border-radius: 10px; background: var(--inset);
+  min-width: 0; }
+.dl-task li > svg { flex: none; }
+.dl-task .grow { flex: 1 1 200px; }
+.pond-files-marked { display: flex; flex-wrap: wrap; gap: 8px; align-items: flex-start; }
+.pond-files-marked > .grow { flex: 1 1 200px; min-width: 0; }
+.pond-files-marked > svg { flex: none; margin-top: 2px; }
+/* follow-up 3 (N5): the instructions, read only, before the owner calls them theirs */
+.pond-mine-text { max-height: 40vh; overflow: auto; margin: 0; padding: 10px; border: 1px solid var(--border);
+  border-radius: 10px; white-space: pre-wrap; word-break: break-word; font: inherit; font-size: 13px; }
+.studio-add { display: flex; flex-wrap: wrap; align-items: center; gap: 10px 14px; padding: 14px 16px; margin-bottom: 14px;
+  border: 1px dashed color-mix(in srgb, var(--accent) 60%, var(--border)); border-radius: var(--radius); background: var(--surface); }
+.studio-add .grow { flex: 1 1 220px; min-width: 0; }
+.studio-add p { margin: 2px 0 0; }
+.studio-add button { display: inline-flex; align-items: center; gap: 6px; white-space: nowrap; flex: none; }
+.note button.link.strong.cal-notice-go { font-size: inherit; min-height: 0; padding: 0; }
+.inbox-actions { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; padding: 8px 0 0 14px; }
+.inbox-body { white-space: pre-line; overflow-wrap: anywhere; }

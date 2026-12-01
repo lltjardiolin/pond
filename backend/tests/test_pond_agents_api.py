@@ -240,6 +240,7 @@ async def test_member_sees_only_safe_fields_in_ventures(app, client, signed_in, 
     assert one["skills"] == []
     got = await client.get(f"{P}/{chaser['id']}")
     assert got.status_code == 200 and "instructions" not in got.json()["agent"] and "tools" not in got.json()["agent"]
+    assert "files_marked" not in got.json()["agent"]  # Release 3.10 Task 12: owners only
     r = await client.get(f"{P}/{hidden['id']}")
     assert r.status_code == 404
     async with app.state.pool.connection() as conn:
@@ -252,6 +253,20 @@ async def test_member_sees_only_safe_fields_in_ventures(app, client, signed_in, 
     assert (await client.get(f"{P}/{chaser['id']}/versions")).status_code == 403
     board = (await client.get(f"{API}/board")).json()
     assert [c["name"] for c in board["agents"] if c["integration_id"] == POND] == ["Chaser"]
+
+
+async def test_owner_sees_the_files_mark(app, client, signed_in, chaser):
+    """Release 3.10 Task 12: the agent page says its files wait for the tap while outside text is in its files
+    (pond_workspace_marks); a flag only, never the labels; a wipe clears it."""
+    from uacc import sandbox as sbx
+    got = (await client.get(f"{P}/{chaser['id']}")).json()["agent"]
+    assert got["files_marked"] is False
+    await sbx.mark_workspace(app.state.pool, chaser["id"], ["email"])
+    got = (await client.get(f"{P}/{chaser['id']}")).json()["agent"]
+    assert got["files_marked"] is True and "email" not in str(got.get("files_marked"))
+    async with app.state.pool.connection() as conn:
+        await sbx.clear_workspace_marks(conn, chaser["id"])
+    assert (await client.get(f"{P}/{chaser['id']}")).json()["agent"]["files_marked"] is False
 
 
 class _NoHermes:

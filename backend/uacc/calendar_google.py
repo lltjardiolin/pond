@@ -17,6 +17,12 @@ vault.encrypt. Each user connects their own calendar:
 - `call` makes a Calendar call with the bearer token (one retry after a 401, with a fresh token) and maps the status
   to a GoogleError code.
 
+Release 3.10 Task 8: the same connection may also hold Drive (`drive.file` only),
+added by incremental consent: `start_auth(drive=True)` asks the calendar's two scopes plus DRIVE_SCOPE and records
+`wants_drive` on the state; `finish_auth` checks the calendar scopes always and Drive when it was asked, stores the
+scopes granted (`calendar_connections.scopes`), and a reconnect to the same Google account with status ok keeps the
+calendar's sync state. The Drive client is drive_google.py.
+
 Every request goes through HTTP (set by main to `outbound.client(settings, public_hosts=GOOGLE_HOSTS)`: those two
 hosts only, port 443, public addresses, no redirects); tests replace it with a FakeGoogle. No token, secret or code
 is ever logged, audited or returned: errors carry a code and plain words only, never Google's body, and httpx errors
@@ -50,6 +56,13 @@ REVOKE_URL = "https://oauth2.googleapis.com/revoke"
 API_BASE = "https://www.googleapis.com"
 SCOPES = ("https://www.googleapis.com/auth/calendar.events",
           "https://www.googleapis.com/auth/calendar.calendarlist.readonly")
+CALENDAR_SCOPES = SCOPES
+DRIVE_SCOPE = "https://www.googleapis.com/auth/drive.file"  # the least Drive permission: only files Pond made
+DRIVE_NOT_GRANTED = "Google did not grant Drive access; tap Connect again and allow Drive"
+DRIVE_NOT_CONNECTED = "Drive is not connected. Connect it in Settings → Google."
+# Set by the Drive save (Release 3.10 Task 9): called with the user id after a callback that left Drive connected, so
+# the deliveries waiting for Drive are saved. Never raises into the callback.
+on_drive_connected = None
 CALLBACK_PATH = "/api/v2/calendar/google/callback"
 TIMEOUT_S = 10
 STATE_MINUTES = 10
@@ -63,7 +76,7 @@ BROWSER_COOKIE = "uacc_calendar_connect"  # SameSite=Lax, Path=CALLBACK_PATH: bi
 
 CODES = frozenset({"invalid_grant", "not_found", "precondition", "forbidden", "gone", "unavailable", "bad_request"})
 WORDS = {
-    "invalid_grant": "Google access ended. Connect again in Settings → Calendar.",
+    "invalid_grant": "Google access ended. Connect again in Settings → Google.",
     "not_found": "Google has no such event or calendar.",
     "precondition": f"The event changed in Google since this card was made; ask {instance.orchestrator()} again.",
     "forbidden": "Google refused this: Pond may only change events you organize.",
@@ -88,6 +101,14 @@ class GoogleError(Exception):
             raise ValueError(f"unknown Google error code {code!r}")
         self.code, self.words, self.status = code, words or WORDS[code], status
         super().__init__(f"{code}: {self.words}")
+
+
+class DriveNotGranted(GoogleError):
+    """Release 3.10 Task 12: finish_auth's refusal when the calendar was granted and Drive, asked for, was not. The
+    callback tells it apart by its class (never by matching its words)."""
+
+    def __init__(self):
+        super().__init__("forbidden", DRIVE_NOT_GRANTED)
 
 
 class StateError(GoogleError):
@@ -121,10 +142,11 @@ def _client() -> httpx.AsyncClient:
     return HTTP
 
 
-async def _send(method: str, url: str, **kw) -> httpx.Response:
-    """One request to Google. Any httpx error becomes `unavailable` with no request text attached."""
+async def _send(method: str, url: str, *, timeout: float = TIMEOUT_S, **kw) -> httpx.Response:
+    """One request to Google. Any httpx error (a timeout, a dropped connection) becomes `unavailable` with no request
+    text attached."""
     try:
-        return await _client().request(method, url, timeout=TIMEOUT_S, **kw)
+        return await _client().request(method, url, timeout=timeout, **kw)
     except httpx.HTTPError:
         raise GoogleError("unavailable") from None
 
@@ -141,7 +163,7 @@ def _json(resp: httpx.Response) -> dict:
 
 def _status_error(status: int) -> GoogleError:
     if status == 401:  # still refused with a fresh token
-        return GoogleError("forbidden", "Google refused Pond's access; connect again in Settings → Calendar.",
+        return GoogleError("forbidden", "Google refused Pond's access; connect again in Settings → Google.",
                            status=status)
     if status == 403:
         return GoogleError("forbidden", status=status)
@@ -183,9 +205,11 @@ async def set_app(conn, client_id: str, secret: str, actor) -> None:
 
 # --- OAuth ---------------------------------------------------------------------------------------------------------
 
-async def start_auth(conn, settings, user_id: UUID, device_id: UUID, *, browser: str = "") -> str:
+async def start_auth(conn, settings, user_id: UUID, device_id: UUID, *, browser: str = "",
+                     drive: bool = False) -> str:
     """Google's consent URL for this user and device; stores the state's hash, the hash of `browser` (the random value
-    the route sets in BROWSER_COOKIE) and the sealed PKCE verifier."""
+    the route sets in BROWSER_COOKIE), the sealed PKCE verifier and whether Drive was asked (`drive`: the calendar's
+    scopes plus DRIVE_SCOPE; include_granted_scopes adds it to the grant the person already has)."""
     if not browser:
         raise ValueError("start_auth needs the browser binding value")
     app = await app_client_id(conn)
@@ -198,11 +222,12 @@ async def start_auth(conn, settings, user_id: UUID, device_id: UUID, *, browser:
                        "expires_at < now())", (user_id,))
     await conn.execute(
         """insert into calendar_oauth_states (state_hash, user_id, device_id, browser_hash, verifier_ciphertext,
-                                              expires_at)
-           values (%s, %s, %s, %s, %s, now() + make_interval(mins => %s))""",
-        (_sha(state), user_id, device_id, _sha(browser), vault.encrypt(verifier), STATE_MINUTES))
+                                              expires_at, wants_drive)
+           values (%s, %s, %s, %s, %s, now() + make_interval(mins => %s), %s)""",
+        (_sha(state), user_id, device_id, _sha(browser), vault.encrypt(verifier), STATE_MINUTES, bool(drive)))
     params = {"client_id": app, "redirect_uri": redirect_uri(settings), "response_type": "code",
-              "scope": " ".join(SCOPES), "access_type": "offline", "prompt": "consent",
+              "scope": " ".join((*CALENDAR_SCOPES, DRIVE_SCOPE) if drive else CALENDAR_SCOPES),
+              "access_type": "offline", "prompt": "consent",
               "include_granted_scopes": "true", "code_challenge": challenge, "code_challenge_method": "S256",
               "state": state}
     return AUTH_URL + "?" + urlencode(params)
@@ -219,7 +244,8 @@ async def use_state(conn, state: str, browser: str | None = "") -> dict | None:
         row = await (await conn.execute(
             """update calendar_oauth_states set used_at = now()
                where state_hash = %s and used_at is null and expires_at > now()
-               returning user_id, device_id, browser_hash, verifier_ciphertext""", (_sha(state),))).fetchone()
+               returning user_id, device_id, browser_hash, verifier_ciphertext, wants_drive""",
+            (_sha(state),))).fetchone()
         if row is None or not browser or not pysecrets.compare_digest(bytes(row["browser_hash"]), _sha(browser)):
             return None
         ok = await (await conn.execute(
@@ -256,18 +282,26 @@ async def finish_auth(conn, settings, state: str, code: str, *, browser: str | N
     if not isinstance(refresh, str) or not refresh:
         raise GoogleError("bad_request", "Google did not give Pond offline access; tap Connect again.")
     granted = set(str(body.get("scope") or "").split())
-    if not set(SCOPES) <= granted:
+    if not set(CALENDAR_SCOPES) <= granted:
         await _revoke_unheld(conn, user_id, refresh)
         raise GoogleError("forbidden", "Google did not grant calendar access; tap Connect again and allow both "
                                        "permissions.")
+    if row["wants_drive"] and DRIVE_SCOPE not in granted:
+        await _revoke_unheld(conn, user_id, refresh)
+        raise DriveNotGranted()
+    scopes = sorted(granted & {*CALENDAR_SCOPES, DRIVE_SCOPE})
     try:
         email = await _primary_id(access)  # GoogleError("unavailable") when Google does not answer: nothing is stored
     except GoogleError:
         await _revoke_unheld(conn, user_id, refresh)  # M-3: a grant nobody will hold is ended at Google
         raise
     async with conn.transaction():
-        prev = await (await conn.execute("select google_email from calendar_connections where user_id = %s for update",
-                                         (user_id,))).fetchone()
+        prev = await (await conn.execute(
+            "select google_email, status from calendar_connections where user_id = %s for update",
+            (user_id,))).fetchone()
+        # The same Google account, still working, keeps its sync state (only token and scopes change)
+        keep_sync = prev is not None and prev["status"] == "ok" and email is not None \
+            and prev["google_email"] == email
         if prev is not None and email is not None and prev["google_email"] is not None \
                 and prev["google_email"] != email:
             # another Google account: the old account's cache, chosen calendars and sync state go
@@ -275,18 +309,31 @@ async def finish_auth(conn, settings, state: str, code: str, *, browser: str | N
             await conn.execute("update calendar_connections set calendar_ids = '{primary}' where user_id = %s",
                                (user_id,))
         await conn.execute(
-            """insert into calendar_connections (user_id, google_email, refresh_ciphertext) values (%s, %s, %s)
+            """insert into calendar_connections (user_id, google_email, refresh_ciphertext, scopes)
+               values (%s, %s, %s, %s)
                on conflict (user_id) do update
                    set google_email = coalesce(excluded.google_email, calendar_connections.google_email),
-                   refresh_ciphertext = excluded.refresh_ciphertext, status = 'ok', sync_tokens = '{}',
-                   full_synced_on = null, last_synced_at = null, connected_at = now()""",
-            (user_id, email, vault.encrypt(refresh)))
+                   refresh_ciphertext = excluded.refresh_ciphertext, status = 'ok', scopes = excluded.scopes,
+                   sync_tokens = case when %s then calendar_connections.sync_tokens else '{}' end,
+                   full_synced_on = case when %s then calendar_connections.full_synced_on end,
+                   last_synced_at = case when %s then calendar_connections.last_synced_at end,
+                   connected_at = now()""",
+            (user_id, email, vault.encrypt(refresh), scopes, keep_sync, keep_sync, keep_sync))
         await audit.record(conn, action="calendar.connected", outcome="ok", actor_user_id=user_id,
                            device_id=row["device_id"], target=str(user_id),
                            detail={"google_email": email, "reconnect": prev is not None})
+        await audit.record(conn, action="google.scopes", outcome="ok", actor_user_id=user_id,
+                           device_id=row["device_id"], target=str(user_id), detail={"scopes": scopes})
     _REFRESH_FAILED.pop(user_id, None)
     _TOKENS[user_id] = (access, time.monotonic() + _expires_in(body))
     return user_id
+
+
+async def drive_connected(conn, user_id: UUID) -> bool:
+    """Whether this person's Google connection works and holds Drive."""
+    row = await (await conn.execute("select status, scopes from calendar_connections where user_id = %s",
+                                    (user_id,))).fetchone()
+    return row is not None and row["status"] == "ok" and DRIVE_SCOPE in (row["scopes"] or [])
 
 
 async def _revoke_unheld(conn, user_id, refresh: str) -> None:
@@ -353,7 +400,7 @@ async def access_token(conn, user_id: UUID) -> str:
     row = await (await conn.execute("select refresh_ciphertext, status from calendar_connections where user_id = %s",
                                     (user_id,))).fetchone()
     if row is None:
-        raise GoogleError("invalid_grant", "Google Calendar is not connected. Connect it in Settings → Calendar.")
+        raise GoogleError("invalid_grant", "Google Calendar is not connected. Connect it in Settings → Google.")
     if row["status"] != "ok":
         raise GoogleError("invalid_grant")
     if failed is not None and time.monotonic() - failed[0] < REFRESH_BACKOFF_S:

@@ -17,7 +17,7 @@ from uacc.orchestrator import Evidence
 
 from .conftest import drop_pond_agents, sign_in_as
 from .test_board import temp_master  # noqa: F401  (fixture)
-from .test_orch_runs import _events, _model, _start, engines  # noqa: F401  (engines: fixture)
+from .test_orch_runs import _events, _model, _start
 from .test_skills import drop_skills
 
 H = {"x-uacc-request": "1"}
@@ -114,7 +114,7 @@ def _answer(ctx, text="Drafted."):
 
 # --- the agent card: nothing until approve -------------------------------------------------------------------------
 
-async def test_propose_agent_card_creates_nothing_until_approve(app, client, signed_in, engines):  # noqa: F811
+async def test_propose_agent_card_creates_nothing_until_approve(app, client, signed_in, engines):
     await _model(client)
 
     async def run(ctx):
@@ -123,7 +123,7 @@ async def test_propose_agent_card_creates_nothing_until_approve(app, client, sig
         out = await agent_tools.call_tool(ctx, "propose_agent", {**NEW, "tools": ["read_pond", "save"]})
         assert out["card"] is True and out["reason"] == pond_agents.CARD_REASON, out
         return _answer(ctx, "The card for Closer is ready: tap Create.")
-    engines["claude-opus-5-5"] = run
+    engines["script"]["claude-opus-5-5"] = run
     started = await _start(client, "Make me an agent that closes deals")
     r = await client.get(f"{RUNS}/{started['turn_id']}/events")
     turn = _events(r.text)[-1]["result"]["turn"]
@@ -151,7 +151,7 @@ async def test_propose_agent_card_creates_nothing_until_approve(app, client, sig
 
 # --- the world moved: base version, twice, archived skill ----------------------------------------------------------
 
-async def test_change_card_base_version_recheck(app, client, signed_in, chaser, engines, ctx):  # noqa: F811
+async def test_change_card_base_version_recheck(app, client, signed_in, chaser, engines, ctx):
     card = await _propose(ctx, "propose_agent_change", {"agent": "chaser", "description": "Chases leads politely"})
     p = await _card(app, card)
     assert p["title"] == "Change agent · Chaser"
@@ -205,7 +205,7 @@ async def test_change_card_base_version_recheck(app, client, signed_in, chaser, 
     assert r.status_code == 409 and r.json()["detail"] == "Chaser is archived. Bring it back first."
 
 
-async def test_widening_card_needs_passkey(app, client, signed_in, chaser, engines, ctx):  # noqa: F811
+async def test_widening_card_needs_passkey(app, client, signed_in, chaser, engines, ctx):
     card = await _propose(ctx, "propose_agent_change",
                           {"agent": "Chaser", "tools": ["read_pond", "save", "sandbox", "calendar"]})
     assert (await _card(app, card))["payload"]["fields"] == {"tools": ["calendar", "read_pond", "sandbox", "save"]}
@@ -230,7 +230,7 @@ async def test_widening_card_needs_passkey(app, client, signed_in, chaser, engin
     assert r.status_code == 401 and await _all(app, "select 1 from pond_agents where name = 'Closer'") == []
 
 
-async def test_limits_and_name_rechecked_at_approve(app, client, signed_in, engines, ctx):  # noqa: F811
+async def test_limits_and_name_rechecked_at_approve(app, client, signed_in, engines, ctx):
     card = await _propose(ctx, "propose_agent", NEW)
     fields = pond_agents.check_fields({**NEW}, taken_names=set())
     async with app.state.pool.connection() as conn:  # the owner makes a Closer themselves meanwhile
@@ -255,7 +255,7 @@ async def test_limits_and_name_rechecked_at_approve(app, client, signed_in, engi
     assert out == {"error": "The name Filler1 is taken. Pick another."}
 
 
-async def test_skill_cards_and_attach_to_orchestrator(app, client, signed_in, engines, ctx, monkeypatch):  # noqa: F811
+async def test_skill_cards_and_attach_to_orchestrator(app, client, signed_in, engines, ctx, monkeypatch, builtin_only):
     card = await _propose(ctx, "propose_skill", {"name": "follow-up", "description": "Use after a call",
                                                  "body": "1. Read the notes.\n2. Draft.",
                                                  "files": [{"path": "notes.txt", "text": "hello"}]})
@@ -292,7 +292,7 @@ async def test_skill_cards_and_attach_to_orchestrator(app, client, signed_in, en
     async def run(ctx):
         seen["skills"] = await agent_tools.call_tool(ctx, "list_skills", {})
         return _answer(ctx)
-    engines["claude-opus-5-5"] = run
+    engines["script"]["claude-opus-5-5"] = run
     from uacc import agent_loop
     real = agent_loop.run_turn
 
@@ -309,7 +309,7 @@ async def test_skill_cards_and_attach_to_orchestrator(app, client, signed_in, en
 
 
 async def test_marked_skill_on_orchestrator_is_listed_by_name_and_taints_only_when_read(app, client, signed_in, engines,
-                                                                                monkeypatch):  # noqa: F811
+                                                                                monkeypatch):
     """Final review: a skill drafted from outside text reaches the orchestrator's prompt by name only, so a plain
     orchestrator turn is not marked; read_skill on it marks the turn. An unmarked skill still shows its description."""
     me = signed_in["user_id"]
@@ -331,7 +331,7 @@ async def test_marked_skill_on_orchestrator_is_listed_by_name_and_taints_only_wh
     monkeypatch.setattr(agent_loop, "run_turn", spy)
     async def answers(ctx):
         return _answer(ctx)
-    engines["claude-opus-5-5"] = answers
+    engines["script"]["claude-opus-5-5"] = answers
     started = await _start(client, "What can you do?")
     await client.get(f"{RUNS}/{started['turn_id']}/events")
     assert f'<skill name="outside-one">{skills.MARKED_LINE}</skill>' in seen["prompt"]
@@ -343,7 +343,7 @@ async def test_marked_skill_on_orchestrator_is_listed_by_name_and_taints_only_wh
     async def reads(ctx):
         await agent_tools.call_tool(ctx, "read_skill", {"name": "outside-one"})
         return _answer(ctx)
-    engines["claude-opus-5-5"] = reads
+    engines["script"]["claude-opus-5-5"] = reads
     started = await _start(client, "Use outside-one")
     await client.get(f"{RUNS}/{started['turn_id']}/events")
     row = await _one(app, "select tainted_by from orchestrator_turns where id = %s", uuid.UUID(started["turn_id"]))
@@ -371,7 +371,7 @@ async def test_attach_skill_to_a_pond_agent(app, client, signed_in, chaser, ctx)
 
 # --- marks ---------------------------------------------------------------------------------------------------------
 
-async def test_tainted_draft_keeps_its_marks(app, client, signed_in, engines, fake_claude, monkeypatch):  # noqa: F811
+async def test_tainted_draft_keeps_its_marks(app, client, signed_in, engines, fake_claude, monkeypatch):
     monkeypatch.setattr(app.state.settings, "email_enabled", True)
 
     async def needs_reply(conn, user_id, now, *, account_id=None, limit=10):
@@ -471,7 +471,7 @@ async def test_key_in_draft_refused(app, signed_in, ctx):
     assert ctx.steps[1]["args"]["files"] == "[1 files]"
 
 
-async def test_list_and_read_tools(app, signed_in, chaser, ctx):
+async def test_list_and_read_tools(app, signed_in, chaser, ctx, builtin_only):
     s = await _skill(app, signed_in)
     async with app.state.pool.connection() as conn:
         cur = await pond_agents.current(conn, chaser["id"])
@@ -489,7 +489,7 @@ async def test_list_and_read_tools(app, signed_in, chaser, ctx):
     assert out["pond_agent"]["tool_ids"] == ["read_pond", "sandbox", "save"]
     out = await agent_tools.call_tool(ctx, "list_skills", {})
     assert out["skills"][0] == {"name": "build-an-agent", "description": skills.builtin()["description"],
-                                "version": 1, "builtin": True}
+                                "version": skills.builtin()["version"], "builtin": True}  # 3.10: the sidecar's
     assert out["skills"][1]["name"] == "follow-up" and out["skills"][1]["builtin"] is False
     r = await agent_tools.call_tool(ctx, "read_skill", {"name": "build-an-agent"})  # R10: the one read_skill
     assert r["skill"]["name"] == "build-an-agent"

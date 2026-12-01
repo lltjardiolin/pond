@@ -14,7 +14,9 @@ import { withStepUp } from "../passkey";
 import { ConfirmDialog } from "../ConfirmDialog";
 import { Icon } from "../icons";
 import { savedText, skillNames, statusLabel, stepText, UNDO_SHOWN_MS, WORDS } from "../pondText";
-import PondAgentTabs from "./PondAgentTabs";
+import PondAgentTabs, { type DeliveriesState, type TabId } from "./PondAgentTabs";
+import { TalkDeliveryLine } from "./Deliveries";
+import { useDeliveries } from "../useDeliveries";
 
 const POLL_MS = 3000;
 const pause = (ms: number, signal: AbortSignal) => new Promise<boolean>((resolve) => {
@@ -27,8 +29,10 @@ export function StatusChip({ status }: { status: Agent["status"] }) {
   return <span className={`pill ${tone}`}>{statusLabel(status)}</span>;
 }
 
-/** The Talk box: the newest conversation with the agent, a message box, the live run (steps and text), Stop. */
-function Talk({ agent }: { agent: Agent }) {
+/** The Talk box: the newest conversation with the agent, a message box, the live run (steps and text), Stop. Release
+ * 3.10: under an answer that handed a file over, one line with its state (TalkDeliveryLine). */
+function Talk({ agent, deliveries }: { agent: Agent; deliveries: DeliveriesState }) {
+  const reloadDeliveries = deliveries.reload;
   const id = agent.id;
   const [threadId, setThreadId] = useState<string | null>(null);
   const [turns, setTurns] = useState<PondTalkTurn[]>([]);
@@ -96,9 +100,10 @@ function Talk({ agent }: { agent: Agent }) {
         follower.current = null;
         setLive(null);
         setAsked(null);
+        reloadDeliveries();  // a file it handed over in this answer shows under it
       }
     }
-  }, [id, loadThread]);
+  }, [id, loadThread, reloadDeliveries]);
 
   /** The newest conversation, and its run if one is still going (it is then followed live). */
   const resume = useCallback(async (alive: () => boolean) => {
@@ -173,7 +178,9 @@ function Talk({ agent }: { agent: Agent }) {
             {t.answer ? <p className="msg msg-body">{t.answer}</p>
               : t.error ? <p className="small muted pond-turn-error">{t.error}</p>
               : <p className="small muted">{WORDS.working}</p>}
-            {t.marked && <p className="small muted">It read outside content for this answer (email, the calendar, Apollo or its sandbox).</p>}
+            {(deliveries.items ?? []).filter((d) => d.turn_id === t.id).map((d) =>
+              <TalkDeliveryLine key={d.id} d={d} drive={deliveries.drive} onChanged={deliveries.reload} />)}
+            {t.marked && <p className="small muted">{WORDS.talkMarked}</p>}
           </div>
         ))}
         {shownLive && live && (
@@ -205,8 +212,10 @@ function Talk({ agent }: { agent: Agent }) {
   );
 }
 
-export default function PondAgent({ id, isOwner, integrations, onBack, onChanged, created = null }: {
+export default function PondAgent({ id, isOwner, integrations, onBack, onChanged, created = null, tab = null, focus = null, tabKey = 0 }: {
   id: string; isOwner: boolean; integrations: Integration[]; onBack: () => void;
+  /** Release 3.10 Task 12: a notice's link opens the Files tab at the delivery it names. */
+  tab?: TabId | null; focus?: string | null; tabKey?: number;
   /** Release 3.9 Task 10: the agent was just made ("Created Chaser as version 1."): said where the owner lands. */
   created?: string | null;
   /** After a status change (the board and the Archived list read it again). */
@@ -222,6 +231,8 @@ export default function PondAgent({ id, isOwner, integrations, onBack, onChanged
   const [taken, setTaken] = useState<string[]>([]);
   const [sandbox, setSandbox] = useState<SandboxStatus | null>(null);
   const timer = useRef<number | null>(null);
+  // Release 3.10 Task 12: what the agent handed over (owners only: a member's page never asks)
+  const deliveries = useDeliveries(id, isOwner);
 
   useEffect(() => {
     let gone = false;
@@ -354,8 +365,9 @@ export default function PondAgent({ id, isOwner, integrations, onBack, onChanged
         </div>
       ) : (
         <div className="pond-body">
-          <Talk key={agent.id} agent={agent} />
-          <PondAgentTabs agent={agent} taken={taken} sandbox={sandbox} onSaved={onSaved} onLatest={onLatest} />
+          <Talk key={agent.id} agent={agent} deliveries={deliveries} />
+          <PondAgentTabs agent={agent} taken={taken} sandbox={sandbox} onSaved={onSaved} onLatest={onLatest} deliveries={deliveries}
+            initialTab={tab ?? "how"} focus={focus} tabKey={tabKey} />
         </div>
       )}
       {askArchive && <ConfirmDialog title={WORDS.archiveTitle} body={WORDS.archiveBody} confirm="Archive" danger busy={busy}

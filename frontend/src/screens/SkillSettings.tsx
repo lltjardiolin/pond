@@ -3,6 +3,10 @@
 // same form through /skills/import (nothing is saved until Save), editing with versions and Restore, Archive and Bring
 // back; then the orchestrator's own skills (attach, detach, pin). Skill text is shown as plain text only, never as
 // HTML.
+// Release 3.10 Task 11: the skills shipped with Pond come first, read only, with the "Shipped with Pond" badge and their
+// attribution line; a database skill a shipped one hides says so; the orchestrator's list has an on/off switch for each
+// shipped orchestrator skill (build-an-agent's is always on). A version is a number or a shipped skill's own label
+// ("3.10.0").
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
   errorText, skillsApi, type OrchSkill, type PondSkill, type PondSkillFields, type PondSkillFull, type PondSkillVersion,
@@ -13,6 +17,10 @@ import { setLeaveGuard } from "../leaveGuard";
 import { Fold } from "../PondCard";
 import { bytesLabel, NEW_WORDS, SKILL_NAME_HINT, skillNameProblem, versionLine } from "../pondText";
 import { orchName } from "../orchestrator.ts";
+import {
+  ALWAYS_ON, forLine, fromAgents, orchSwitchSaid, SAVE_THEM_AS_YOURS, SHIPPED_BADGE, SHIPPED_HIDDEN, SHIPPED_NOTE, SKILL_FROM_AGENT,
+  SKILL_ORIGIN_WAIT, versionText, waitOrigins,
+} from "../studioText";
 
 const DESCRIPTION_MAX = 1024;
 const BODY_MAX = 20_000;
@@ -147,12 +155,14 @@ function SkillPage({ id, notice: first, onBack, onChanged, dirtyRef }: {
   if (!skill) return error ? <p className="note note-error small" role="alert">{error}</p> : <p className="small muted">Loading…</p>;
   const archived = skill.archived_at !== null;
   const base = fieldsOf(skill);
-  const save = async (f: PondSkillFields) => {
+  const save = async (f: PondSkillFields, asYours = false) => {
     setBusy(true);
     try {
-      const changed: Partial<PondSkillFields> = {};
+      // Save as yours: the steps and the files, unchanged, are the owner's own now (follow-up 3, N6: the files count
+      // too)
+      const changed: Partial<PondSkillFields> = asYours ? { body: f.body, files: f.files } : {};
       (Object.keys(f) as (keyof PondSkillFields)[]).forEach((k) => { if (JSON.stringify(f[k]) !== JSON.stringify(base[k])) Object.assign(changed, { [k]: f[k] }); });
-      const s = (await skillsApi.change(skill.id, skill.version, changed)).skill;
+      const s = (await skillsApi.change(skill.id, Number(skill.version), changed)).skill;
       setSkill(s);
       setVersions((await skillsApi.versions(id)).versions);
       setNotice(s.version === skill.version ? "Nothing changed." : `Saved as version ${s.version}.`);
@@ -192,12 +202,22 @@ function SkillPage({ id, notice: first, onBack, onChanged, dirtyRef }: {
     <div className="card skill-page">
       <div className="skill-page-head">
         <h2 className="grow pond-file-name">{skill.name}</h2>
-        {skill.builtin ? <span className="pill pill-accent">{NEW_WORDS.builtIn}</span> : <span className="small muted">Version {skill.version}</span>}
+        {skill.builtin ? <span className="pill pill-accent">{skill.shipped ? (skill.badge || SHIPPED_BADGE) : NEW_WORDS.builtIn}</span>
+          : <span className="small muted">{versionText(skill.version)}</span>}
         {archived && <span className="pill pill-idle">Archived</span>}
       </div>
-      {skill.builtin && <p className="small muted">{NEW_WORDS.builtInNote}</p>}
+      {skill.builtin && <p className="small muted">{skill.name === "build-an-agent" ? NEW_WORDS.builtInNote
+        : [forLine(skill.for), versionText(skill.version), SHIPPED_NOTE].filter(Boolean).join(" · ")}</p>}
+      {skill.shipped && skill.attribution && <p className="small muted skill-attribution">{skill.attribution}</p>}
       {skill.outside_sources.length > 0 && <p className="card-suggested"><Icon name="alert" size={14} />
         <span>Written after reading outside text. Check the steps before you use it.</span></p>}
+      {!skill.builtin && waitOrigins(skill.outside_sources).length > 0 && <p className="small muted">{SKILL_ORIGIN_WAIT}</p>}
+      {/* follow-up 2: another agent's words in it keep files made with it waiting until the owner saves it as their
+          own */}
+      {!skill.builtin && fromAgents(skill.outside_sources).length > 0 && <div className="note small note-warn pond-files-marked">
+        <Icon name="alert" size={16} /><span className="grow">{SKILL_FROM_AGENT}</span>
+        <button type="button" className="link strong" disabled={busy || archived} onClick={() => void save(base, true)}>
+          {SAVE_THEM_AS_YOURS}</button></div>}
       {archived && <div className="note small skill-archived"><span className="grow">Archived: agents read it as gone. Bring it back to change it.</span>
         <button type="button" className="primary" disabled={busy} onClick={bringBack}>Bring back</button></div>}
       <SkillForm key={formKey} base={base} start={base} readOnly={skill.builtin || archived} busy={busy} saveWord="Save"
@@ -232,7 +252,23 @@ function OrchSkills({ library, reloadKey }: { library: PondSkill[]; reloadKey: n
   useEffect(() => {
     skillsApi.orch().then((r) => setRows(r.skills)).catch((e) => setNote({ text: errorText(e, `Couldn't load ${orchName()}'s skills.`), error: true }));
   }, [reloadKey]);
-  const mine = (rows ?? []).filter((s) => !s.builtin);
+  const mine = (rows ?? []).filter((s) => !s.builtin && !s.shipped);
+  // Release 3.10: the shipped orchestrator skills (build-an-agent first), each with its switch; local until the list
+  // reloads
+  const [flipped, setFlipped] = useState<Record<string, boolean>>({});
+  const shipped = library.filter((s) => s.shipped && s.loki_on !== null && s.loki_on !== undefined);
+  const isOn = (s: PondSkill) => s.name === "build-an-agent" || (flipped[s.name] ?? !!s.loki_on);
+  const flip = async (s: PondSkill) => {
+    const on = !isOn(s);
+    setBusy(true);
+    setNote(null);
+    try {
+      await skillsApi.setOrchShipped(s.name, on);
+      setFlipped((m) => ({ ...m, [s.name]: on }));
+      setNote({ text: orchSwitchSaid(s.name, on) });
+    } catch (e) { setNote({ text: errorText(e, `Couldn't change ${orchName()}'s skills.`), error: true }); }
+    finally { setBusy(false); }
+  };
   const save = async (next: { skill_id: string; pin: number | null }[], said: string) => {
     setBusy(true);
     setNote(null);
@@ -241,17 +277,30 @@ function OrchSkills({ library, reloadKey }: { library: PondSkill[]; reloadKey: n
     finally { setBusy(false); }
   };
   const plain = mine.map((s) => ({ skill_id: s.skill_id, pin: s.pin }));
-  const attachable = library.filter((s) => !s.builtin && !s.archived_at && !mine.some((m) => m.skill_id === s.id));
+  const attachable = library.filter((s) => !s.builtin && !s.shipped && !s.hidden_by_shipped && !s.archived_at
+    && !mine.some((m) => m.skill_id === s.id));
   return (
     <div className="card">
       <h2>{NEW_WORDS.orchHead}</h2>
       <p className="small muted">{NEW_WORDS.orchLead}</p>
       {rows === null ? <p className="small muted">Loading…</p> : <ul className="pond-list">
-        <li className="pond-row"><div className="grow pond-row-text"><b>build-an-agent</b>
-          <span className="small muted">How {orchName()} drafts an agent with you.</span></div><span className="pill pill-accent">Always on</span></li>
-        {mine.length === 0 && <li className="small muted">{NEW_WORDS.noOrchSkills}</li>}
+        {shipped.length === 0 && <li className="pond-row"><div className="grow pond-row-text"><b>build-an-agent</b>
+          <span className="small muted">How {orchName()} drafts an agent with you.</span></div><span className="pill pill-accent">{ALWAYS_ON}</span></li>}
+        {shipped.map((s) => {
+          const always = s.name === "build-an-agent";
+          return (
+            <li key={s.id} className="pond-row">
+              <div className="grow pond-row-text"><b className="pond-file-name">{s.name}</b>
+                <span className="small muted skill-desc">{always ? `How ${orchName()} drafts an agent with you.` : s.description}</span>
+                <span className="small muted">{always ? ALWAYS_ON : SHIPPED_BADGE}</span></div>
+              <button type="button" role="switch" aria-checked={isOn(s)} aria-label={`${orchName()} uses ${s.name}`}
+                disabled={busy || always} className={`toggle${isOn(s) ? " on" : ""}`} onClick={() => void flip(s)}><span className="knob" /></button>
+            </li>
+          );
+        })}
+        {mine.length === 0 && shipped.length === 0 && <li className="small muted">{NEW_WORDS.noOrchSkills}</li>}
         {mine.map((s, i) => {
-          const latest = library.find((x) => x.id === s.skill_id)?.version ?? s.version ?? 1;
+          const latest = Math.max(1, Math.floor(Number(library.find((x) => x.id === s.skill_id)?.version ?? s.version ?? 1)) || 1);
           return (
             <li key={s.skill_id} className="pond-row">
               <div className="grow pond-row-text"><b>{s.name ?? "archived or gone"}</b>
@@ -396,15 +445,19 @@ export default function SkillSettings() {
             {live.map((s) => (
               <li key={s.id}><button type="button" className="pond-row skill-row" onClick={() => go({ kind: "open", id: s.id })}>
                 <span className="grow pond-row-text">
-                  <span className="skill-row-name"><b className="pond-file-name">{s.name}</b>{s.builtin && <span className="pill pill-accent">{NEW_WORDS.builtIn}</span>}</span>
+                  <span className="skill-row-name"><b className="pond-file-name">{s.name}</b>{s.builtin && <span className="pill pill-accent">
+                    {s.shipped ? (s.badge || SHIPPED_BADGE) : NEW_WORDS.builtIn}</span>}</span>
                   <span className="small muted skill-desc">{s.description}</span>
-                  <span className="small muted">{s.builtin ? "Read only" : `Version ${s.version}${s.files.length ? ` · ${s.files.length} file${s.files.length === 1 ? "" : "s"}` : ""}`}
+                  <span className="small muted">{s.builtin ? ["Read only", forLine(s.for), versionText(s.version)].filter(Boolean).join(" · ")
+                    : `${versionText(s.version)}${s.files.length ? ` · ${s.files.length} file${s.files.length === 1 ? "" : "s"}` : ""}`}
                     {s.outside_sources.length > 0 && " · written after reading outside text"}</span>
+                  {s.shipped && s.attribution && <span className="small muted skill-attribution">{s.attribution}</span>}
+                  {s.hidden_by_shipped && <span className="small note-warn skill-hidden">{SHIPPED_HIDDEN}</span>}
                 </span>
                 <Icon name="chevRight" size={16} />
               </button></li>
             ))}
-            {live.length <= 1 && <li className="small muted">{NEW_WORDS.noSkills}</li>}
+            {!live.some((s) => !s.builtin) && <li className="small muted">{NEW_WORDS.noSkills}</li>}
           </ul>}
           {archived.length > 0 && <Fold label={`Archived (${archived.length})`}>
             <ul className="pond-list">{archived.map((s) => (

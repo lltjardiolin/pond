@@ -291,7 +291,7 @@ async def test_approve_refused_when_reconnect(app, client, connected, google, ct
         await conn.execute("update calendar_connections set status = 'reconnect' where user_id = %s",
                            (connected["user_id"],))
     r = await _approve(client, app, out["card_id"])
-    assert r.status_code == 409 and r.json()["detail"] == "Google access ended. Connect again in Settings → Calendar."
+    assert r.status_code == 409 and r.json()["detail"] == "Google access ended. Connect again in Settings → Google."
     assert not _writes(google) and (await _card(app, out["card_id"]))["status"] == "proposed"
 
 
@@ -301,7 +301,7 @@ async def test_grant_ended_during_approve_marks_reconnect(app, client, connected
     calendar_google.clear_cache()
     google.invalid_grant = True
     r = await _approve(client, app, out["card_id"])
-    assert r.status_code == 409 and r.json()["detail"] == "Google access ended. Connect again in Settings → Calendar."
+    assert r.status_code == 409 and r.json()["detail"] == "Google access ended. Connect again in Settings → Google."
     (c,) = await _rows(app, "select status from calendar_connections where user_id = %s", connected["user_id"])
     assert c["status"] == "reconnect"  # the mark survives the card's rollback
     assert (await _card(app, out["card_id"]))["status"] == "proposed"

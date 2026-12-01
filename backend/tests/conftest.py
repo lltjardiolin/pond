@@ -44,6 +44,18 @@ def no_loki_probe_record(tmp_path, monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def no_deploy_shipped_skills(tmp_path, monkeypatch):
+    """Release 3.10 Task 1: no test reads the box's deploy-time skill folder (/var/lib/uacc/skills-shipped); the
+    shipped set is the repo's skills_builtin/ unless a test points shipped_skills elsewhere. The cache is cleared
+    around each test so a patched set never leaks."""
+    from uacc import shipped_skills
+    monkeypatch.setattr(shipped_skills, "deploy_dir", lambda: tmp_path / "no-skills-shipped")
+    shipped_skills.reset_cache()
+    yield
+    shipped_skills.reset_cache()
+
+
+@pytest.fixture(autouse=True)
 def test_hosts_resolve(monkeypatch):
     """The test agents' `*.test` names (http://hermes.test) resolve to loopback, so the probe's address check, which
     fails closed on a name that does not resolve (Release 3.3 Task 9), lets their respx-mocked calls go ahead. Every
@@ -131,13 +143,31 @@ async def signed_in(app, client):
 @pytest.fixture(autouse=True)
 def _pond_registry(request, monkeypatch):
     """Release 3.9: pond_agents.REGISTRY/POOL and pond_turns.STATE (the worker's task turns) are the app's (another
-    test that starts its own app's lifespan points them at that app's)."""
+    test that starts its own app's lifespan points them at that app's); Release 3.10: drive_save's and
+    calendar_google's pool too."""
     if "app" in request.fixturenames:
         from uacc import pond_agents, pond_turns
         app = request.getfixturevalue("app")
         monkeypatch.setattr(pond_agents, "REGISTRY", app.state.registry)
         monkeypatch.setattr(pond_agents, "POOL", app.state.pool)
         monkeypatch.setattr(pond_turns, "STATE", app.state)
+        # Release 3.10 Task 10: the Drive save's pool too (a test that started its own app's lifespan left its
+        # closed pool there, and a later automatic save would stop with PoolClosed)
+        from uacc import calendar_google, drive_save
+        monkeypatch.setattr(drive_save, "POOL", app.state.pool)
+        monkeypatch.setattr(drive_save, "STATE", app.state)
+        monkeypatch.setattr(calendar_google, "POOL", app.state.pool)
+
+
+@pytest.fixture(autouse=True)
+async def _drive_saves_finish():
+    """Release 3.10 Task 9: a Drive save a test started in the background ends inside that test (never writing into
+    the next one's rows)."""
+    yield
+    from uacc import drive_save
+    if drive_save._TASKS:
+        await drive_save.drain(30)
+        await drive_save.stop()
 
 
 @pytest.fixture(autouse=True)
@@ -226,7 +256,7 @@ async def google(app, monkeypatch, tmp_path):
     vault.init_master()
     async with app.state.pool.connection() as conn:
         for table in ("calendar_agent_access", "calendar_events", "calendar_oauth_states", "calendar_connections",
-                      "google_oauth_client"):
+                      "google_oauth_client", "drive_folders"):
             await conn.execute(f"delete from {table}")
     calendar_google.clear_cache()
     from uacc import calendar
@@ -262,6 +292,17 @@ async def connected(app, signed_in, google):
 
 
 @pytest.fixture
+async def connected_drive(app, connected):
+    """`connected` whose grant also holds Drive (Release 3.10 Task 8: calendar's two scopes plus drive.file)."""
+    from uacc import calendar_google
+    async with app.state.pool.connection() as conn:
+        await conn.execute("update calendar_connections set scopes = %s where user_id = %s",
+                           (sorted({*calendar_google.CALENDAR_SCOPES, calendar_google.DRIVE_SCOPE}),
+                            connected["user_id"]))
+    return connected
+
+
+@pytest.fixture
 async def member_connected(app, member_signed_in, google):
     """Pond's app plus the member's connection (the client's cookie is the member's)."""
     return {**member_signed_in, **await connect_user(app, google, member_signed_in["user_id"],
@@ -279,6 +320,8 @@ async def drop_pond_agents(app) -> None:
         await conn.execute("update orchestrator_turns set pond_agent_id = null where pond_agent_id is not null")
         await conn.execute("""update orchestrator_threads set pond_agent_id = null, pond_session_key = null,
                                   archived_at = coalesce(archived_at, now()) where pond_agent_id is not null""")
+        await conn.execute("delete from pond_deliveries")  # Release 3.10 Task 7: they point at the agent
+        await conn.execute("delete from pond_workspace_marks")
         await conn.execute("delete from pond_agent_versions")
         await conn.execute("delete from pond_agents")
     await pond_agents.refresh(app.state.pool)
@@ -300,7 +343,37 @@ async def chaser(app, signed_in):
 
 
 # The fake pond-sandbox helper (Release 3.9 Task 4): the `sandbox` fixture for every test that needs a sandbox.
-from tests.fake_sandbox import sandbox  # noqa: E402,F401
+from tests.fake_sandbox import sandbox, sandbox_with_studio  # noqa: E402,F401
+
+
+# The pond-sandbox helper's own logic over real temporary folders (Release 3.10 Task 1 moved these here from
+# test_sandbox_helper.py): Docker and mount are recorders, so no test reaches Docker or needs root.
+@pytest.fixture
+def docker():
+    from tests.fake_sandbox import FakeDocker
+    return FakeDocker()
+
+
+@pytest.fixture
+def env(tmp_path, docker):
+    from tests.fake_sandbox import make_env
+    return make_env(tmp_path / "srv", docker)
+
+
+@pytest.fixture
+def env_with_studio(tmp_path, docker):
+    """Release 3.10 Task 6: the helper over real folders with the Studio set up (`studio_image`)."""
+    from tests.fake_sandbox import STUDIO_IMAGE, make_env
+    return make_env(tmp_path / "srv", docker, studio_image=STUDIO_IMAGE)
+
+
+@pytest.fixture
+def agent(env):
+    """An agent's sandbox made by the helper (`ensure`): its uuid."""
+    from pond_sandbox import helper
+    a = str(uuid.uuid4())
+    assert helper.handle({"op": "ensure", "agent": a}, env)["ok"] is True
+    return a
 
 
 @pytest.fixture
@@ -320,7 +393,7 @@ async def pond_ctx(app, signed_in, chaser):
 async def fake_claude(app, signed_in, monkeypatch):
     """Release 3.9 Task 6: the signed-in owner's Claude subscription (no token: the server login) and
     claude_code.run_agent replaced by a script. Each run records what it got (model, system_prompt, history, prompt,
-    toolset, allowed, tool_names, live), calls `calls` [(name, args)] through agent_tools.call_tool in order, waits
+    toolset, allowed, tool_names, live; Release 3.10: max_steps and the sandbox time it started with), calls `calls` [(name, args)] through agent_tools.call_tool in order, waits
     for `hold` (an asyncio.Event) when set, then raises `error` (a ClaudeCodeError's text) or answers `text`."""
     from uacc import agent_tools, claude_code
     from uacc.agent_loop import TurnResult
@@ -336,10 +409,11 @@ async def fake_claude(app, signed_in, monkeypatch):
     fake = FakeClaude()
 
     async def run_agent(model, system_prompt, history, prompt, ctx, *, oauth_token, toolset="agent", allowed=None,
-                        timeout_s=None, images=(), live=False, tool_names=None):
+                        timeout_s=None, images=(), live=False, tool_names=None, max_steps=claude_code.MAX_STEPS):
         fake.runs.append({"model": model, "system_prompt": system_prompt, "history": history, "prompt": prompt,
                           "ctx": ctx, "toolset": toolset, "allowed": allowed, "tool_names": tool_names,
-                          "live": live})
+                          "live": live, "max_steps": max_steps,
+                          "sandbox_left_s": ctx.pond.sandbox_left_s if ctx.pond is not None else None})
         for name, args in fake.calls:
             await agent_tools.call_tool(ctx, name, args)
         if fake.hold is not None:
@@ -355,3 +429,126 @@ async def fake_claude(app, signed_in, monkeypatch):
             """insert into llm_providers (user_id, kind, label, model, is_default)
                values (%s, 'claude_subscription', 'Claude', 'claude-sonnet-5-5', true)""", (signed_in["user_id"],))
     return fake
+
+
+# --- Release 3.10: the orchestrator's model stubbed (shared by every orchestrator-turn test file)
+# ---------------------------------------
+
+@pytest.fixture
+def engines(monkeypatch):
+    """Release 3.10 Task 2 (moved from tests/test_orchestrator_backup.py and test_orch_runs.py): the orchestrator's
+    model stubbed per model name: `script[model]` is a function (ctx) -> TurnResult that may raise.
+    `calls` lists (model, api_key, the ctx's steps and taint as the attempt started)."""
+    from uacc import agent_loop, orchestrator
+    calls, script = [], {}
+
+    async def build_evidence(*a, **kw):
+        return orchestrator.Evidence()
+
+    async def run_turn(provider, api_key, ctx, history, prompt, **kw):
+        calls.append({"model": provider["model"], "api_key": api_key, "steps": [dict(s) for s in ctx.steps],
+                      "taint": list(ctx.tainted_by), "prompt": prompt, "history": history})
+        return await script[provider["model"]](ctx)
+
+    monkeypatch.setattr(orchestrator, "build_evidence", build_evidence)
+    monkeypatch.setattr(agent_loop, "run_turn", run_turn)
+    return {"calls": calls, "script": script}
+
+
+@pytest.fixture
+def builtin_only(tmp_path, monkeypatch):
+    """Release 3.10 Task 2: the shipped set is build-an-agent alone (a 3.9 test that pins the orchestrator's list or the
+    library to the built-in and its own skills, before the sales and marketing pack)."""
+    import shutil
+
+    from uacc import shipped_skills
+    root = tmp_path / "builtin-only"
+    shutil.copytree(shipped_skills.BUILTIN_DIR / shipped_skills.BUILTIN, root / shipped_skills.BUILTIN)
+    monkeypatch.setattr(shipped_skills, "BUILTIN_DIR", root)
+    shipped_skills.reset_cache()
+    yield root
+    shipped_skills.reset_cache()
+
+
+# --- Release 3.10 Task 4: an orchestrator turn's context, for an owner and for a member
+# ----------------------
+
+async def loki_ctx(app, person: dict, **kw):
+    """An orchestrator turn of `person` in the app: a thread and a turn row, and its TurnContext (`kw`: email,
+    via...)."""
+    from uacc import agent_tools
+    from uacc.orchestrator import Evidence
+    async with app.state.pool.connection() as conn:
+        thread = (await (await conn.execute(
+            "insert into orchestrator_threads (user_id, title) values (%s, 'Tools test') returning id",
+            (person["user_id"],))).fetchone())["id"]
+        turn = (await (await conn.execute(
+            """insert into orchestrator_turns (user_id, device_id, model, question, thread_id)
+               values (%s, %s, 'test-model', 'tools test', %s) returning id""",
+            (person["user_id"], person["device_id"], thread))).fetchone())["id"]
+    return agent_tools.TurnContext(
+        pool=app.state.pool, registry=app.state.registry, hermes=app.state.hermes, user_id=person["user_id"],
+        device_id=person["device_id"], thread_id=thread, turn_id=turn, evidence=Evidence(), tainted_by=[],
+        steps=[], cards=[], instructions=[], batch_id=uuid.uuid4(), **kw)
+
+
+@pytest.fixture
+async def ctx(app, signed_in):
+    """The signed-in owner's orchestrator turn (a test file's own `ctx` fixture overrides it)."""
+    return await loki_ctx(app, signed_in)
+
+
+@pytest.fixture
+async def member_ctx(app):
+    """A member's orchestrator turn (the member has no web session cookie on the client)."""
+    return await loki_ctx(app, await insert_person(app, "member", "Member Turn"))
+
+
+# --- Release 3.10 Tasks 7-10: the Studio agent and its turn ---------------------------------------------------------
+
+STUDIO_GROUPS = ("read_pond", "save", "sandbox", "studio")
+
+
+@pytest.fixture
+async def studio_agent(app, signed_in):
+    """A Pond agent "Studio" (groups read_pond, save, sandbox, studio) created through the store by the signed-in
+    owner. It drops no agent first (list `chaser` before it when a test needs both: chaser's setup drops every
+    agent); every Pond agent is removed afterwards."""
+    from uacc import pond_agents
+    fields = pond_agents.check_fields({"name": "Studio", "description": "Makes decks and documents",
+                                       "instructions": "Make the file the owner asks for.",
+                                       "tools": list(STUDIO_GROUPS)},
+                                      taken_names=set(), allow_name="studio")  # Task 10: "Studio" is reserved
+    async with app.state.pool.connection() as conn:
+        agent = await pond_agents.create(conn, signed_in["user_id"], fields, via="screen", allow_name="studio")
+    await pond_agents.refresh(app.state.pool)
+    yield agent
+    await drop_pond_agents(app)
+
+
+async def studio_turn_ctx(app, person: dict, agent: dict, *, studio: bool = True):
+    """A Talk box turn of `agent` for `person` (a real thread and turn row, so a delivery can point at it), with
+    every tool of the agent's groups and the Studio on (`studio`)."""
+    from uacc import agent_tools
+    from uacc.orchestrator import Evidence
+    async with app.state.pool.connection() as conn:
+        thread = (await (await conn.execute(
+            "insert into orchestrator_threads (user_id, title, pond_agent_id) values (%s, 'Studio test', %s) "
+            "returning id", (person["user_id"], agent["id"]))).fetchone())["id"]
+        turn = (await (await conn.execute(
+            """insert into orchestrator_turns (user_id, device_id, model, question, thread_id, pond_agent_id,
+                   pond_version) values (%s, %s, 'test-model', 'make a deck', %s, %s, %s) returning id""",
+            (person["user_id"], person["device_id"], thread, agent["id"], agent["version"]))).fetchone())["id"]
+    tools = frozenset(t for g in agent["tools"] for t in agent_tools.POND_GROUP_TOOLS.get(g, ()))
+    pond = agent_tools.PondTurn(agent_id=agent["id"], name=agent["name"], version=agent["version"], tools=tools,
+                                skills=list(agent["skills"]), via="pond", studio=studio)
+    return agent_tools.TurnContext(pool=app.state.pool, registry=app.state.registry, hermes=None,
+                                   user_id=person["user_id"], device_id=person["device_id"], thread_id=thread,
+                                   turn_id=turn, evidence=Evidence(), tainted_by=[f"agent:{agent['name'].lower()}"],
+                                   via="pond", pond=pond)
+
+
+@pytest.fixture
+async def studio_ctx(app, signed_in, studio_agent):
+    """The owner's Studio turn (pond.studio true; its taint starts as a real turn's does, agent:studio)."""
+    return await studio_turn_ctx(app, signed_in, studio_agent)

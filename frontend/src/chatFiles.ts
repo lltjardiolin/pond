@@ -110,7 +110,7 @@ export function readLine(files: ChatAttachment[], engine: string, sees: boolean)
   if (!files.length) return null;
   const parts = files.map((a) => {
     if (a.status === "unreadable") return `${a.name} (couldn't read)`;
-    if (isImage(a.kind)) return a.removed ? `${a.name} (removed)` : sees ? `${a.name} (image)` : `${a.name} (${engine} can't view images)`;
+    if (isImage(a.kind)) return a.removed ? `${a.name} (removed)` : sees ? `${a.name} (picture)` : `${a.name} (${engine} can't view pictures)`;
     return `${a.name} (${a.summary})`;
   });
   return `Read: ${parts.join(" · ")}`;

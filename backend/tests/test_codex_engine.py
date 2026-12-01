@@ -125,8 +125,8 @@ elif mode in ("shell", "foreign_mcp", "collab", "file_change", "web_search", "ch
             "file_change": {{"type": "file_change", "changes": [{{"path": "/tmp/x", "kind": "add"}}],
                             "status": "in_progress"}},
             "web_search": {{"type": "web_search", "query": "x"}},
-            # an Pond call, but to a tool outside {instance.orchestrator()}'s set (Chat's save_document)
-            "chat_tool": {{"type": "mcp_tool_call", "server": "pond", "tool": "save_document",
+            # an Pond call, but to a tool outside {instance.orchestrator()}'s set (Chat's pending_cards)
+            "chat_tool": {{"type": "mcp_tool_call", "server": "pond", "tool": "pending_cards",
                           "status": "in_progress"}}}}[mode]
     # the pid file first (written whole, then renamed): the engine kills this process as soon as it reads the event
     pid_file = os.path.join(os.path.dirname(rec), "pid")
@@ -1209,7 +1209,7 @@ async def test_orchestrator_run_is_never_talk_only(fake, monkeypatch, why):
 
 def test_forbidden_follows_the_calls_tool_set():
     call = {"type": "item.started", "item": {"type": "mcp_tool_call", "server": "pond", "tool": "message_agent"}}
-    chat_only = {"type": "item.started", "item": {"type": "mcp_tool_call", "server": "pond", "tool": "save_document"}}
+    chat_only = {"type": "item.started", "item": {"type": "mcp_tool_call", "server": "pond", "tool": "pending_cards"}}
     assert codex_engine.forbidden(call) and not codex_engine.forbidden(chat_only)  # Chat's set by default
     orch = agent_tools.TOOLSETS["agent"]
     assert codex_engine.forbidden(call, orch) is None and codex_engine.forbidden(chat_only, orch)

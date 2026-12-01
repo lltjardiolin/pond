@@ -1,5 +1,7 @@
 import { useEffect, useState } from "react";
-import { api, ApiError, type Integration, type Proposal, type Task } from "../api";
+import { api, ApiError, type DriveState, type Integration, type Proposal, type Task } from "../api";
+import { TaskDeliveries } from "./Deliveries";
+import { deliveriesMoving } from "../studioText";
 import ProposalCard from "../ProposalCard";
 import { Empty, When } from "../components";
 
@@ -22,12 +24,23 @@ export default function Tasks({ openSession, integrations }: { openSession: (ses
   const [rejecting, setRejecting] = useState<string | null>(null);
   const [reason, setReason] = useState("");
   const [error, setError] = useState<string | null>(null);
+  // Release 3.10 Task 12: what the viewer's Drive needs, for a delivery's line (sent only when a task has one)
+  const [drive, setDrive] = useState<DriveState | null>(null);
 
   const load = async () => {
-    setTasks((await api.get<{ data: Task[] }>("/api/v2/tasks")).data);
+    const r = await api.get<{ data: Task[]; drive?: DriveState }>("/api/v2/tasks");
+    setTasks(r.data);
+    setDrive(r.drive ?? null);
     setProposals((await api.get<{ data: Proposal[] }>("/api/v2/proposals")).data.filter((p) => p.status === "proposed"));
   };
   useEffect(() => { load(); const t = setInterval(load, 15000); return () => clearInterval(t); }, []);
+  // a delivery saving (or about to): read again sooner, so "saved" shows without waiting 15 s
+  const moving = deliveriesMoving(tasks.flatMap((t) => t.deliveries ?? []), drive);
+  useEffect(() => {
+    if (!moving) return;
+    const t = setInterval(() => { if (!document.hidden) load(); }, 4000);
+    return () => clearInterval(t);
+  }, [moving]);
 
   async function decide(t: Task, accept: boolean) {
     setError(null);
@@ -86,6 +99,7 @@ export default function Tasks({ openSession, integrations }: { openSession: (ses
             )}
             {t.result_excerpt && <blockquote className="excerpt">{t.result_excerpt}</blockquote>}
             {t.decision_reason && <p className="small muted">Your note: {t.decision_reason}</p>}
+            <TaskDeliveries items={t.deliveries ?? []} drive={drive} onChanged={() => void load()} />
             <div className="row">
               {t.session_id && <button onClick={() => openSession(t.session_id!)}>Open conversation</button>}
               {t.verification_status === "review_required" && rejecting !== t.id && (

@@ -1066,11 +1066,15 @@ async def test_evening_report_note_hides_marked_items(app, ctx):  # noqa: F811
 
 def test_describe_outside_never_copies_a_title():
     label = 'document "Ana Cruz: email recap" (Claude)'
-    assert agent_tools.outside_taint([label])  # it still counts
-    words = agent_tools.describe_outside([label, "history:apollo", "Wren's playbook:email", "email:thread-9"])
+    # follow-up 3 (N7): a word in a title is not an origin (origins match whole ':'-parts); a document read in a
+    # mail-marked turn carries document:email
+    assert not agent_tools.outside_taint([label]) and agent_tools.outside_taint(["document:email"])
+    words = agent_tools.describe_outside([label, "document:email", "history:apollo", "Wren's playbook:email",
+                                          "email:thread-9"])
     assert "Ana" not in words and "Cruz" not in words and "recap" not in words, words
-    assert words == ("text from a document, written after reading email; text from earlier in this conversation, "
-                     "written after reading Apollo; text from Wren's playbook, written after reading email; email")
+    assert words == ("text from a document, written after reading email or Apollo; text from a document, written "
+                     "after reading email; text from earlier in this conversation, written after reading Apollo; "
+                     "text from Wren's playbook, written after reading email; email")
 
 
 async def test_connector_routes_never_nest_pool_connections(app, ctx, monkeypatch):  # noqa: F811

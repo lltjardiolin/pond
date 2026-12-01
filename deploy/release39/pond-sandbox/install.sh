@@ -1,7 +1,8 @@
 #!/bin/bash
 # Install (or update) the pond-sandbox helper (Release 3.9). Run it in tmux, after building the image:
 #   cd ~ && sudo bash /opt/uacc/current/deploy/release39/pond-sandbox/install.sh
-# It installs nothing from Docker Hub and builds nothing: it takes the local image pond-sandbox:3.9.0 you built.
+# It installs nothing from Docker Hub and builds nothing: it takes the local image pond-sandbox:3.9.0 you built, and
+# (Release 3.10) the Studio image pond-studio:3.10.0 when you built it too (without it the Studio stays off).
 # Safe to run again. It stops at the first problem and says what it was. It does not restart uacc (do that after).
 set -Eeuo pipefail
 [ "$(id -u)" = 0 ] || { echo "run with sudo" >&2; exit 1; }
@@ -12,6 +13,7 @@ REL=$(readlink -f "$SRC/../../..")
 HELPER_SRC="$REL/backend/pond_sandbox/helper.py"
 HELPER=/usr/local/lib/pond-sandbox/helper.py
 IMAGE_TAG=pond-sandbox:3.9.0
+STUDIO_TAG=pond-studio:3.10.0
 
 # 1. Only from an installed release: root-owned, nobody else can write it (never from ~/uacc or a worktree).
 case "$REL" in /opt/uacc/releases/*) ;; *) fail "run this from /opt/uacc/current (it is $REL)" ;; esac
@@ -47,6 +49,21 @@ BASE=$(docker image inspect --format '{{index .Config.Labels "org.opencontainers
 [ "$(docker image inspect --format '{{.Config.User}}' "$IMAGE_TAG")" = "10001:10001" ] \
   || fail "$IMAGE_TAG does not run as 10001:10001"
 
+# 4b. Release 3.10: the Studio image, optional. The same checks; its ID goes into the config as studio_image.
+STUDIO_ID=""
+if docker image inspect "$STUDIO_TAG" >/dev/null 2>&1; then
+  STUDIO_ID=$(docker image inspect --format '{{.Id}}' "$STUDIO_TAG")
+  [[ $STUDIO_ID =~ ^sha256:[0-9a-f]{64}$ ]] || fail "unexpected image id: $STUDIO_ID"
+  STUDIO_BASE=$(docker image inspect --format '{{index .Config.Labels "org.opencontainers.image.base.name"}}' \
+    "$STUDIO_TAG")
+  [[ $STUDIO_BASE == node:24.22.1-bookworm-slim@sha256:* || $STUDIO_BASE == node@sha256:* ]] \
+    || fail "$STUDIO_TAG was not built from node:24.22.1-bookworm-slim pinned by digest (base: $STUDIO_BASE)"
+  [ "$(docker image inspect --format '{{.Config.User}}' "$STUDIO_TAG")" = "10001:10001" ] \
+    || fail "$STUDIO_TAG does not run as 10001:10001"
+else
+  echo "Studio image not built: the Studio stays off (build $STUDIO_TAG, then run this again)."
+fi
+
 # 5. The group that may use the socket, and uacc in it.
 getent group pond-sandbox >/dev/null || groupadd --system pond-sandbox
 usermod -aG pond-sandbox uacc
@@ -61,9 +78,14 @@ chmod 0700 /srv/pond-sandbox /srv/pond-sandbox/{work,images,skills,locks}  # als
 # 7. The helper, root-owned (it runs as root: never from a path uacc or an admin account can write).
 install -o root -g root -m 0644 "$HELPER_SRC" "$HELPER"
 
-# 8. The config: the image ID and uacc's uid. No key, no secret.
+# 8. The config: the image IDs and uacc's uid, one JSON object (studio_image only when the Studio image is there).
+#    No key, no secret.
 UACC_UID=$(id -u uacc)
-printf '{"image": "%s", "uacc_uid": %s}\n' "$IMAGE_ID" "$UACC_UID" > /etc/pond-sandbox/config.json.new
+/usr/bin/python3 -I -c 'import json, sys
+cfg = {"image": sys.argv[1], "uacc_uid": int(sys.argv[2])}
+if sys.argv[3]:
+    cfg["studio_image"] = sys.argv[3]
+print(json.dumps(cfg))' "$IMAGE_ID" "$UACC_UID" "$STUDIO_ID" > /etc/pond-sandbox/config.json.new
 chown root:root /etc/pond-sandbox/config.json.new; chmod 0644 /etc/pond-sandbox/config.json.new
 mv /etc/pond-sandbox/config.json.new /etc/pond-sandbox/config.json
 
@@ -86,4 +108,5 @@ if id -nG uacc | tr ' ' '\n' | grep -qx docker; then fail "uacc is in the docker
 
 echo
 echo "pond-sandbox is installed. Image $IMAGE_ID (base $BASE)."
+if [ -n "$STUDIO_ID" ]; then echo "Studio image $STUDIO_ID (base $STUDIO_BASE)."; fi
 echo "Next: sudo systemctl restart uacc   (so Pond picks up the pond-sandbox group), then the escape tests."

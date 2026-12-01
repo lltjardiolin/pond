@@ -541,17 +541,26 @@ async def test_init_with_an_extra_tool_is_refused(fake, caplog):
 
 @pytest.mark.parametrize("where", ["assistant", "stream_event"])
 async def test_tool_outside_the_toolset_is_refused(fake, caplog, where):
-    """An Pond tool the bridge does not list for this set (Chat's save_document is never in Orchestrator's)."""
-    assert "save_document" not in agent_tools.TOOLSETS["agent"]
-    fake.play([_init(), _tool_use("mcp__pond__save_document", where=where), {"__hang": 30}])
+    """An Pond tool the bridge does not list for this set (Chat's pending_cards is never in Orchestrator's)."""
+    assert "pending_cards" not in agent_tools.TOOLSETS["agent"]
+    fake.play([_init(), _tool_use("mcp__pond__pending_cards", where=where), {"__hang": 30}])
     with caplog.at_level(logging.ERROR, logger="uacc.claude_code"):
         with pytest.raises(claude_code.LockdownError):
             await asyncio_wait(_orch(timeout_s=30), 2)
-    assert "mcp__pond__save_document" in caplog.text
+    assert "mcp__pond__pending_cards" in caplog.text
     # in the init list too
-    fake.play([_init(extra=["mcp__pond__save_document"]), {"__hang": 30}])
+    fake.play([_init(extra=["mcp__pond__pending_cards"]), {"__hang": 30}])
     with pytest.raises(claude_code.LockdownError):
         await asyncio_wait(_orch(timeout_s=30), 2)
+
+
+def test_save_document_is_the_orchestrators_in_app_only():
+    """Release 3.10 Task 2: the orchestrator's in-app sets list save_document; the unattended
+    runs', the connector's and a wrap-up's never do."""
+    for toolset in ("agent", "agent_noemail", "chat_linked", "chat_linked_noemail"):
+        assert "save_document" in agent_tools.TOOLSETS[toolset]
+    for toolset in ("automation", "automation_noemail", "connector", "chat_wrapup"):
+        assert "save_document" not in agent_tools.TOOLSETS[toolset]
 
 
 async def test_no_init_event_fails_closed(fake, caplog):

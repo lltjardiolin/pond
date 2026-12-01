@@ -13,6 +13,12 @@ import { ConfirmDialog } from "../ConfirmDialog";
 import { Icon } from "../icons";
 import { localDay, localTime } from "../localtime";
 import {
+  attachableToAgent, CLEAR_ITS_FILES, FILES_WAIT, HANDED_OVER, INSTRUCTIONS_FROM_AGENT, instructionsMarked, ITS_FILES, mineBody, MINE_TITLE,
+  SAVE_THEM_AS_YOURS, skillFromAgent, skillMarked, STUDIO_NOT_SET_UP, THESE_ARE_MINE, versionText,
+} from "../studioText";
+import { DeliveryList } from "./Deliveries";
+import type { Delivery, DriveState } from "../api";
+import {
   BRING_BACK, bytesLabel, filesDownLine, GROUPS, howProblem, MODELS, NAME_HINT, nameProblem, sandboxDownLine,
   STALE_REFRESHED, STALE_REFRESHED_DRAFT, usageLine, versionLine, WORDS, type HowForm,
 } from "../pondText";
@@ -31,7 +37,7 @@ async function refusedSave(agent: Agent, e: unknown, onLatest: Latest, fallback:
   }
   return errorText(e, fallback);
 }
-type TabId = "how" | "skills" | "tools" | "files" | "versions";
+export type TabId = "how" | "skills" | "tools" | "files" | "versions";
 const TABS: { id: TabId; label: string }[] = [
   { id: "how", label: "How it works" }, { id: "skills", label: "Skills" }, { id: "tools", label: "Tools" },
   { id: "files", label: "Files" }, { id: "versions", label: "Versions" },
@@ -137,7 +143,9 @@ function Skills({ agent, onSaved, readOnly }: { agent: Agent; onSaved: Saver; re
     finally { setBusy(false); }
   };
   const plain = refs.map((s) => ({ skill_id: s.skill_id, pin: s.pin }));
-  const attachable = (library ?? []).filter((s) => !s.builtin && !s.archived_at && !refs.some((r) => r.skill_id === s.id));
+  // Release 3.10 (as Settings → Skills): a database skill hidden by a shipped one of its name is left out, and a
+  // shipped skill is offered only when it is for Pond agents (the orchestrator's own stay its own)
+  const attachable = (library ?? []).filter((s) => attachableToAgent(s) && !refs.some((r) => r.skill_id === s.id));
   return (
     <div className="pond-tab-body">
       {readOnly && <p className="small muted">{WORDS.archivedEdit}</p>}
@@ -146,18 +154,21 @@ function Skills({ agent, onSaved, readOnly }: { agent: Agent; onSaved: Saver; re
         <ul className="pond-list">
           {refs.map((s, i) => {
             const lib = library?.find((x) => x.id === s.skill_id);
-            const latest = lib?.version ?? s.pin ?? 1;
+            // Release 3.10: a skill shipped with Pond has its own version label ("3.10.0") and is never pinned
+            const shippedLib = !!lib && typeof lib.version !== "number";
+            const latest = typeof lib?.version === "number" ? lib.version : (s.pin ?? 1);
             return (
               <li key={s.skill_id} className="pond-row">
                 <div className="grow pond-row-text">
                   <b>{s.name ?? WORDS.skillMissing}</b>
                   {lib?.description && <span className="small muted">{lib.description}</span>}
                 </div>
-                <select aria-label={`Version of ${s.name ?? "this skill"}`} value={s.pin ?? ""} disabled={readOnly || busy || !lib}
+                {shippedLib ? <span className="small muted">{versionText(lib.version)}</span>
+                  : <select aria-label={`Version of ${s.name ?? "this skill"}`} value={s.pin ?? ""} disabled={readOnly || busy || !lib}
                   onChange={(e) => save(plain.map((p, n) => (n === i ? { ...p, pin: e.target.value ? Number(e.target.value) : null } : p)))}>
                   <option value="">Latest</option>
                   {Array.from({ length: latest }, (_, n) => latest - n).map((v) => <option key={v} value={v}>Version {v}</option>)}
-                </select>
+                </select>}
                 {!readOnly && <button type="button" disabled={busy} onClick={() => save(plain.filter((_, n) => n !== i))}>Detach</button>}
               </li>
             );
@@ -211,7 +222,7 @@ function Tools({ agent, sandbox, onSaved, onLatest, readOnly }: {
   );
 }
 
-/** The nine tool groups as switches, each with what it lets the agent do. The Sandbox switch can always be turned
+/** The ten tool groups as switches, each with what it lets the agent do. The Sandbox switch can always be turned
  * off; it turns on only once the sandbox answers. Its line says "Sandbox not set up yet" only when there is no
  * helper; a slow or busy one says its own words. The Tools tab and the new agent's editor (Task 10). */
 export function GroupSwitches({ on, sandbox, disabled, onFlip }: {
@@ -220,12 +231,15 @@ export function GroupSwitches({ on, sandbox, disabled, onFlip }: {
   return (
     <ul className="set-rows">
       {GROUPS.map((g) => {
-        const notReady = g.id === "sandbox" && sandbox !== null && !sandbox.ready;
+        // Release 3.10: the Studio switch turns on only once the Studio is set up (it can always be turned off)
+        const studioDown = g.id === "studio" && sandbox !== null && !(sandbox.ready && sandbox.studio);
+        const notReady = (g.id === "sandbox" && sandbox !== null && !sandbox.ready) || studioDown;
         const checked = on.has(g.id);
         return (
           <li key={g.id} className="set-row">
             <div className="grow"><b id={`grp-${g.id}`}>{g.label}</b>
-              <p className="muted small pond-hint">{notReady && sandbox ? sandboxDownLine(sandbox, checked) : g.hint}</p></div>
+              <p className="muted small pond-hint">{studioDown ? `${STUDIO_NOT_SET_UP}. ${g.hint}`
+                : notReady && sandbox ? sandboxDownLine(sandbox, checked) : g.hint}</p></div>
             <button type="button" role="switch" aria-checked={checked} aria-labelledby={`grp-${g.id}`}
               className={`toggle${checked ? " on" : ""}`} disabled={disabled || (notReady && !checked)}
               onClick={() => onFlip(g.id)}><span className="knob" /></button>
@@ -236,7 +250,72 @@ export function GroupSwitches({ on, sandbox, disabled, onFlip }: {
   );
 }
 
-function Files({ agent, sandbox }: { agent: Agent; sandbox: SandboxStatus | null }) {
+/** Release 3.10 Task 12: the agent's deliveries (read by the page, shared with the Talk box). */
+export interface DeliveriesState { items: Delivery[] | null; drive: DriveState | null; error: string | null; reload: () => void }
+
+/** The Files tab: what the agent handed over first (Release 3.10), then its sandbox files (3.9). */
+function FilesTab({ agent, sandbox, deliveries, focus, onLatest }: {
+  agent: Agent; sandbox: SandboxStatus | null; deliveries: DeliveriesState; focus: string | null; onLatest: Latest;
+}) {
+  const { items, drive, error, reload } = deliveries;
+  const any = !!items && items.length > 0;
+  // final review I2: "Clear its files" next to the warning opens the same Wipe confirm (passkey) as Wipe files below;
+  // files_marked is on an owner's rows only, so only an owner sees either
+  const [wipeAsked, setWipeAsked] = useState(false);
+  const wiped = useCallback(async () => {
+    try { onLatest((await pondApi.get(agent.id)).agent); } catch { /* the warning goes on the next read */ }
+  }, [agent.id, onLatest]);
+  const [owning, setOwning] = useState(false);
+  const [askMine, setAskMine] = useState(false);  // follow-up 3 (N5): the instructions are shown before they are theirs
+  const [ownError, setOwnError] = useState<string | null>(null);
+  // follow-up 2: the instructions saved unchanged as the owner's own (a new version "Saved as yours")
+  const saveAsYours = async () => {
+    setOwning(true);
+    setOwnError(null);
+    try {
+      onLatest((await pondApi.change(agent.id, agent.version, { instructions: agent.instructions ?? "" })).agent);
+    } catch (e) {
+      setOwnError(errorText(e, "Couldn't save. Try again."));
+    } finally {
+      setOwning(false);
+      setAskMine(false);
+    }
+  };
+  // follow-up 3 (N4): the instructions or a skill keep the files waiting, whatever they hold: Clear its files is not
+  // the way out then, so its line and button show only when the files alone are the reason
+  const recordWait = !!agent.instructions_from_agents || (agent.skills_from_agents ?? []).length > 0
+    || (agent.instructions_marked ?? []).length > 0 || (agent.skills_marked ?? []).length > 0;
+  return <div className="pond-tab-body">
+    {agent.instructions_from_agents && <div className="note small note-warn pond-files-marked"><Icon name="alert" size={16} />
+      <span className="grow">{INSTRUCTIONS_FROM_AGENT}</span>
+      <button type="button" className="link strong" disabled={owning || agent.status === "archived"} onClick={() => setAskMine(true)}>{SAVE_THEM_AS_YOURS}</button></div>}
+    {askMine && <ConfirmDialog title={MINE_TITLE} body={mineBody(agent.instructions_marked ?? [])} confirm={THESE_ARE_MINE} busy={owning}
+      onConfirm={() => void saveAsYours()} onClose={() => setAskMine(false)}>
+      <pre className="pond-mine-text">{agent.instructions ?? ""}</pre></ConfirmDialog>}
+    {(agent.instructions_marked ?? []).length > 0 && <p className="note small note-warn pond-files-marked">
+      <Icon name="alert" size={16} /><span className="grow">{instructionsMarked(agent.instructions_marked ?? [])}</span></p>}
+    {(agent.skills_marked ?? []).map((m) => <p key={`m-${m.name}`} className="note small note-warn pond-files-marked">
+      <Icon name="alert" size={16} /><span className="grow">{skillMarked(m.name, m.origins)}</span></p>)}
+    {ownError && <p className="note note-error small" role="alert">{ownError}</p>}
+    {(agent.skills_from_agents ?? []).map((name) => <p key={name} className="note small note-warn pond-files-marked">
+      <Icon name="alert" size={16} /><span className="grow">{skillFromAgent(name)}</span></p>)}
+    {agent.files_marked && !recordWait && <div className="note small note-warn pond-files-marked"><Icon name="alert" size={16} /><span className="grow">{FILES_WAIT}</span>
+      <button type="button" className="link strong" onClick={() => setWipeAsked(true)}>{CLEAR_ITS_FILES}</button></div>}
+    {any && <>
+      <h3>{HANDED_OVER}</h3>
+      <DeliveryList agentId={agent.id} items={items} drive={drive} onChanged={reload} focus={focus} />
+    </>}
+    {error && <p className="note note-error small" role="alert">{error}</p>}
+    {any && <h3>{ITS_FILES}</h3>}
+    <Files agent={agent} sandbox={sandbox} wipeAsked={wipeAsked} onWipeAskEnd={() => setWipeAsked(false)} onWiped={wiped} />
+  </div>;
+}
+
+function Files({ agent, sandbox, wipeAsked = false, onWipeAskEnd, onWiped }: {
+  agent: Agent; sandbox: SandboxStatus | null;
+  /** The warning's "Clear its files" asked for the Wipe confirm. */
+  wipeAsked?: boolean; onWipeAskEnd?: () => void; onWiped?: () => void;
+}) {
   const sandboxReady = sandbox ? sandbox.ready : null;
   const archived = agent.status === "archived";
   const [folder, setFolder] = useState("");
@@ -257,7 +336,10 @@ function Files({ agent, sandbox }: { agent: Agent; sandbox: SandboxStatus | null
     }
   }, [agent.id, folder]);
   useEffect(() => { if (sandboxReady !== false) void load(); }, [load, sandboxReady]);
-  if (sandboxReady === false || notSetUp) return <div className="pond-tab-body"><p className="note small">
+  const filesDown = sandboxReady === false || notSetUp;
+  // final review follow-up N3: "Clear its files" while the files cannot be shown asks nothing now and never later
+  useEffect(() => { if (filesDown && wipeAsked) onWipeAskEnd?.(); }, [filesDown, wipeAsked, onWipeAskEnd]);
+  if (filesDown) return <div className="pond-tab-body"><p className="note small">
     {filesDownLine(notSetUp || !sandbox ? { set_up: false, words: "" } : sandbox)}</p></div>;
   const path = (name: string) => (folder ? `${folder}/${name}` : name);
   const sendFile = async (file: File) => {
@@ -273,18 +355,20 @@ function Files({ agent, sandbox }: { agent: Agent; sandbox: SandboxStatus | null
       if (picker.current) picker.current.value = "";
     }
   };
+  const asked = wipeAsked ? { kind: "wipe" as const } : ask;
+  const closeAsk = () => { setAsk(null); onWipeAskEnd?.(); };
   const confirm = async () => {
-    if (!ask) return;
+    if (!asked) return;
     setBusy(true);
     setError(null);
     try {
-      if (ask.kind === "delete") await pondApi.deleteFile(agent.id, path(ask.entry.name));
-      else { await withStepUp(() => pondApi.wipe(agent.id)); setFolder(""); }
-      setAsk(null);
+      if (asked.kind === "delete") await pondApi.deleteFile(agent.id, path(asked.entry.name));
+      else { await withStepUp(() => pondApi.wipe(agent.id)); setFolder(""); onWiped?.(); }
+      closeAsk();
       await load();
     } catch (e) {
-      setError(errorText(e, ask.kind === "wipe" ? "Couldn't wipe the files." : "Couldn't delete it."));
-      setAsk(null);
+      setError(errorText(e, asked.kind === "wipe" ? "Couldn't wipe the files." : "Couldn't delete it."));
+      closeAsk();
     } finally {
       setBusy(false);
     }
@@ -327,10 +411,10 @@ function Files({ agent, sandbox }: { agent: Agent; sandbox: SandboxStatus | null
         <button type="button" className="danger" disabled={busy} onClick={() => setAsk({ kind: "wipe" })}>Wipe files</button>
         <span className="small muted">Removes everything in this agent's sandbox. Asks for your passkey.</span>
       </div>
-      {ask?.kind === "delete" && <ConfirmDialog title={WORDS.deleteTitle} body={`${ask.entry.name}: ${WORDS.deleteBody}`} confirm="Delete" danger
-        busy={busy} onConfirm={confirm} onClose={() => setAsk(null)} />}
-      {ask?.kind === "wipe" && <ConfirmDialog title={WORDS.wipeTitle} body={WORDS.wipeBody} confirm="Wipe files" danger busy={busy}
-        onConfirm={confirm} onClose={() => setAsk(null)} />}
+      {asked?.kind === "delete" && <ConfirmDialog title={WORDS.deleteTitle} body={`${asked.entry.name}: ${WORDS.deleteBody}`} confirm="Delete" danger
+        busy={busy} onConfirm={confirm} onClose={closeAsk} />}
+      {asked?.kind === "wipe" && <ConfirmDialog title={WORDS.wipeTitle} body={WORDS.wipeBody} confirm="Wipe files" danger busy={busy}
+        onConfirm={confirm} onClose={closeAsk} />}
     </div>
   );
 }
@@ -371,10 +455,15 @@ function Versions({ agent, onSaved, readOnly }: { agent: Agent; onSaved: Saver; 
   );
 }
 
-export default function PondAgentTabs({ agent, taken, sandbox, onSaved, onLatest }: {
+export default function PondAgentTabs({ agent, taken, sandbox, onSaved, onLatest, deliveries, initialTab = "how", focus = null, tabKey = 0 }: {
   agent: Agent; taken: string[]; sandbox: SandboxStatus | null; onSaved: Saver; onLatest: Latest;
+  /** Release 3.10 Task 12: the agent's deliveries; the tab a notice opened (files) and the delivery it named. */
+  deliveries: DeliveriesState; initialTab?: TabId; focus?: string | null;
+  /** Changes with every notice link (App's `n`): a second notice for the same delivery opens Files again. */
+  tabKey?: number;
 }) {
-  const [tab, setTab] = useState<TabId>("how");
+  const [tab, setTab] = useState<TabId>(initialTab);
+  useEffect(() => { setTab(initialTab); }, [initialTab, focus, tabKey]);
   const [draft, setDraft] = useState<HowForm | null>(null);
   const readOnly = agent.status === "archived";
   // Unsaved How it works edits: Back, the nav, a link or a reload ask "Discard your changes to How it works?" first
@@ -399,7 +488,7 @@ export default function PondAgentTabs({ agent, taken, sandbox, onSaved, onLatest
         {tab === "how" && <HowItWorks agent={agent} taken={taken} onSaved={onSaved} onLatest={onLatest} readOnly={readOnly} draft={draft} setDraft={setDraft} />}
         {tab === "skills" && <Skills agent={agent} onSaved={onSaved} readOnly={readOnly} />}
         {tab === "tools" && <Tools agent={agent} sandbox={sandbox} onSaved={onSaved} onLatest={onLatest} readOnly={readOnly} />}
-        {tab === "files" && <Files agent={agent} sandbox={sandbox} />}
+        {tab === "files" && <FilesTab agent={agent} sandbox={sandbox} deliveries={deliveries} focus={focus} onLatest={onLatest} />}
         {tab === "versions" && <Versions agent={agent} onSaved={onSaved} readOnly={readOnly} />}
       </div>
     </section>

@@ -22,6 +22,7 @@ import { boardActions, type ItemActions } from "../boardActions";
 import { ConnectionTest, IndicatorRow, ItemCard, ItemSheet, RefusedBox } from "./BoardParts";
 import { testRunning } from "../webhookTest";
 import { emptyAgents } from "../pondText";
+import { ADD_STUDIO, ADDING_STUDIO, addStudioHint } from "../studioText";
 import { Overlay } from "./Channels";
 import PondAgent, { StatusChip } from "./PondAgent";
 import NewAgentSheet, { NewAgentEditor } from "../NewAgentSheet";
@@ -171,13 +172,15 @@ function ArchivedSheet({ agents, onOpen, onRestored, onClose }: {
 }
 
 export default function Agents({ integrations, openSessions, openSession, openThread, focus, clearFocus, reload, isOwner, outsideHosted = false,
-  pondOpen = null, openPond = () => {} }: {
+  pondOpen = null, pondFiles = null, openPond = () => {} }: {
   integrations: Integration[]; openSessions: (p: Profile) => void; openSession: (id: string) => void;
   openThread: (id: string) => void; focus: BoardFocus | null; clearFocus: () => void; reload: () => void; isOwner: boolean;
   /** Release 3.4: the webhook agent's sign-in gets no Sessions links. */
   outsideHosted?: boolean;
   /** Release 3.9: the Pond agent whose page is open (#agents?pond=<id>), and how to open or close one. */
   pondOpen?: string | null; openPond?: (id: string | null) => void;
+  /** Release 3.10 Task 12: the open page starts on its Files tab at this delivery (a file notice's link). */
+  pondFiles?: { delivery: string | null; n: number } | null;
 }) {
   const [board, setBoard] = useState<Board | null>(null);
   // Release 3.4: an owner's "My ventures" (mine=1 only hides agents); a member's board is their ventures only.
@@ -189,6 +192,10 @@ export default function Agents({ integrations, openSessions, openSession, openTh
   const [open, setOpen] = useState<{ task: string; n: number | null } | null>(null);
   const [gone, setGone] = useState(false);
   const [archived, setArchived] = useState<PondRow[]>([]);
+  // Release 3.10 Task 12: Add Studio (owners only), when the Studio is set up and no agent has it
+  const [studio, setStudio] = useState<{ can_add: boolean; words: string | null } | null>(null);
+  const [addingStudio, setAddingStudio] = useState(false);
+  const [studioError, setStudioError] = useState<string | null>(null);
   const [showArchived, setShowArchived] = useState(false);
   // Task 10: the New agent sheet, the editor on the orchestrator's draft (Edit myself), and the agent just made (its
   // page says so)
@@ -211,7 +218,11 @@ export default function Agents({ integrations, openSessions, openSession, openTh
   // Release 3.9: the owner's archived Pond agents (they are not on the board).
   const loadArchived = useCallback(async () => {
     if (!isOwner) return;
-    try { setArchived((await pondApi.list()).agents.filter((a) => a.status === "archived")); }
+    try {
+      const r = await pondApi.list();
+      setArchived(r.agents.filter((a) => a.status === "archived"));
+      setStudio(r.studio ? { can_add: r.studio.can_add, words: r.studio.words } : null);
+    }
     catch { /* the entry stays as it was */ }
   }, [isOwner]);
   useEffect(() => { if (!pondOpen) void loadArchived(); }, [loadArchived, pondOpen]);
@@ -261,7 +272,23 @@ export default function Agents({ integrations, openSessions, openSession, openTh
     openPond(id);
   };
 
+  const addStudio = async () => {
+    setAddingStudio(true);
+    setStudioError(null);
+    try {
+      const { agent } = await pondApi.addStudio();
+      setStudio(null);
+      madeOne(agent.id, agent.name);
+    } catch (e) {
+      setStudioError(errorText(e, "Couldn't add the Studio. Try again."));
+      void loadArchived();
+    } finally {
+      setAddingStudio(false);
+    }
+  };
+
   if (pondOpen) return <PondAgent id={pondOpen} isOwner={isOwner} integrations={integrations} onBack={() => openPond(null)}
+    tab={pondFiles ? "files" : null} focus={pondFiles?.delivery ?? null} tabKey={pondFiles?.n ?? 0}
     created={created?.id === pondOpen ? created.text : null}
     onChanged={() => { void load(); void loadArchived(); reload(); }} />;
   if (editing && isOwner) return <NewAgentEditor key={editing.id} card={editing} integrations={integrations}
@@ -290,6 +317,14 @@ export default function Agents({ integrations, openSessions, openSession, openTh
       {error && <p className="note note-error" role="alert">{error}</p>}
       {gone && <p className="note small" role="status">That item is no longer on the board: it was confirmed or is older than a week.{" "}
         <button type="button" className="link" onClick={() => setGone(false)}>Dismiss</button></p>}
+      {isOwner && studio?.can_add && <div className="studio-add">
+        <span className="avatar" aria-hidden>S</span>
+        <div className="grow"><b>{ADD_STUDIO}</b><p className="small muted">{addStudioHint()}</p></div>
+        <button type="button" className="primary" disabled={addingStudio} onClick={() => void addStudio()}>
+          <Icon name="plus" size={16} />{addingStudio ? ADDING_STUDIO : ADD_STUDIO}</button>
+        {studioError && <p className="note note-error small" role="alert">{studioError}</p>}
+      </div>}
+      {isOwner && studio && !studio.can_add && studio.words && <p className="note small">{studio.words}</p>}
       {board && board.agents.length === 0 && <Empty>{isOwner ? emptyAgents() : "No main agent is connected yet."}</Empty>}
       <div className="b-grid">
         {board?.agents.map((a) => {

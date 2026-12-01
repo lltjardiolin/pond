@@ -16,7 +16,7 @@ from . import test_codex_engine as codex_tests
 from .test_claude_code import _init, _result, _tool_use, fake  # noqa: F401
 from .test_daily_runs import _at, _rows, _runs, Clock, owner, orch, online  # noqa: F401
 from .test_daily_runs_budget import _playbook, _task
-from .test_orch_runs import _events, _start, engines, RUNS, temp_master  # noqa: F401
+from .test_orch_runs import _events, _start, RUNS, temp_master  # noqa: F401
 from .test_orchestrator_backup import _add
 
 H = {"x-uacc-request": "1"}
@@ -126,7 +126,7 @@ def test_text_filter_holds_back_only_what_may_be_a_block():
     assert f.feed("``") == "" and f.flush() == "``"
 
 
-async def test_backup_switch_resets_streamed_text(app, client, signed_in, engines):  # noqa: F811
+async def test_backup_switch_resets_streamed_text(app, client, signed_in, engines):
     main, backup = await _main_and_backup(client)
 
     async def main_run(ctx):
@@ -138,7 +138,7 @@ async def test_backup_switch_resets_streamed_text(app, client, signed_in, engine
         out = orch_runs.TextOut(ctx)
         out.message("Hello from the backup.")
         return TurnResult("Hello from the backup.", "end_turn", {"input_tokens": 1, "output_tokens": 1}, ctx.steps)
-    engines[main["model"]], engines[backup["model"]] = main_run, backup_run
+    engines["script"][main["model"]], engines["script"][backup["model"]] = main_run, backup_run
     started = await _start(client)
     events = _events((await client.get(f"{RUNS}/{started['turn_id']}/events")).text)
     assert events[-1]["type"] == "RUN_FINISHED"
@@ -178,13 +178,13 @@ async def test_lockdown_resets_streamed_text(app, client, signed_in, fake, no_ev
     assert [t for _, t in _messages(events)] == ["Let me check."]
 
 
-async def test_plain_failure_after_text_resets_it(app, client, signed_in, engines):  # noqa: F811
+async def test_plain_failure_after_text_resets_it(app, client, signed_in, engines):
     await _add(client, "anthropic", "claude-opus-5-5", "sk-ant-main-123456789")
 
     async def fails(ctx):
         orch_runs.TextOut(ctx).delta("Half an ans")
         raise orchestrator.ProviderError("Anthropic error 500. Try again shortly.")
-    engines["claude-opus-5-5"] = fails
+    engines["script"]["claude-opus-5-5"] = fails
     started = await _start(client)
     events = _events((await client.get(f"{RUNS}/{started['turn_id']}/events")).text)
     (reset,) = _custom(events, "text_reset")

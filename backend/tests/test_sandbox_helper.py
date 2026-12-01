@@ -14,7 +14,7 @@ from pathlib import Path
 import pytest
 
 from pond_sandbox import helper
-from tests.fake_sandbox import FakeDocker, make_env
+from tests.fake_sandbox import make_env
 
 
 @pytest.fixture(autouse=True)
@@ -22,21 +22,7 @@ def no_pause(monkeypatch):
     monkeypatch.setattr(helper, "REMOVE_PAUSE_S", 0)
 
 
-@pytest.fixture
-def docker():
-    return FakeDocker()
-
-
-@pytest.fixture
-def env(tmp_path, docker):
-    return make_env(tmp_path / "srv", docker)
-
-
-@pytest.fixture
-def agent(env):
-    a = str(uuid.uuid4())
-    assert helper.handle({"op": "ensure", "agent": a}, env)["ok"] is True
-    return a
+# `docker`, `env` and `agent` (the helper over real temporary folders) live in conftest.py (Release 3.10 Task 1).
 
 
 def work(env, agent) -> Path:

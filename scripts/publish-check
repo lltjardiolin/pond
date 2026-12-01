@@ -117,14 +117,17 @@ def main() -> int:
               "(copy it and list your private strings)", file=sys.stderr)
         deny_file = HERE / "publish-denylist.example"
     deny = compile_denylist(read_list(deny_file))
-    allow = [re.compile(a) for a in read_list(HERE / "publish-allow.txt")]
+    # An allow line is a regular expression for the flagged text, or "in:GLOB REGEX" for matches in files GLOB names
+    # only (fnmatch on the path; a test input or a schema's element name, allowed nowhere else).
+    allow = [(a[3:].split(None, 1)[0], re.compile(a[3:].split(None, 1)[1])) if a.startswith("in:") else (None, re.compile(a))
+             for a in read_list(HERE / "publish-allow.txt")]
     binaries = {ln.split()[0] for ln in read_list(HERE / "publish-binaries.txt")}
 
     root, files = tree_files(args.dir)
     findings: list[str] = []
 
     def flag(rel: str, n: int, rule: str, text: str) -> None:
-        if any(a.search(text) for a in allow):
+        if any(a.search(text) for glob, a in allow if glob is None or fnmatch.fnmatch(rel, glob)):
             return
         findings.append(f"{rel}:{n}: {rule}: {text[:120]}")
 

@@ -132,8 +132,9 @@ def test_config_example_matches_helper():
     from pond_sandbox import helper
 
     cfg = json.loads((FILES / "config.json.example").read_text())
-    assert set(cfg) == {"image", "uacc_uid"}
+    assert set(cfg) == {"image", "uacc_uid", "studio_image"}  # studio_image: Release 3.10, optional
     assert re.fullmatch(r"sha256:[0-9a-f]{64}", cfg["image"])
+    assert re.fullmatch(r"sha256:[0-9a-f]{64}", cfg["studio_image"])
     assert isinstance(cfg["uacc_uid"], int)
     assert str(helper.CONFIG) == "/etc/pond-sandbox/config.json"
     assert str(helper.ROOT) == "/srv/pond-sandbox"

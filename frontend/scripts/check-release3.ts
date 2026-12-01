@@ -190,8 +190,8 @@ import("../src/chatFiles.ts").then((f) => {
   const img = { id: "y", kind: "jpg", name: "site-photo.jpg", size: 1, status: "read", summary: "1920×1080", removed: false } as never;
   const bad = { id: "z", kind: "pdf", name: "old.pdf", size: 1, status: "unreadable", summary: "Couldn't read: password protected", removed: false } as never;
   assert.equal(f.readLine([att, img, bad], "ChatGPT", false),
-    "Read: Metro-tender-v3.pdf (12 pages) · site-photo.jpg (ChatGPT can't view images) · old.pdf (couldn't read)");
-  assert.equal(f.readLine([img], "Claude", true), "Read: site-photo.jpg (image)");
+    "Read: Metro-tender-v3.pdf (12 pages) · site-photo.jpg (ChatGPT can't view pictures) · old.pdf (couldn't read)");
+  assert.equal(f.readLine([img], "Claude", true), "Read: site-photo.jpg (picture)");
   assert.equal(f.readLine([], "Claude", true), null);
   assert.equal(f.hasText(img), false);
   assert.equal(f.hasText(bad), false);

@@ -118,6 +118,36 @@ async def new_documents(w: Window) -> list[dict]:
              "source": r["source"]} for r in rows]
 
 
+DELIVERY_LINES = {"file_ready": "Ready: {title}", "file_saved": "Saved to your Drive: {title}",
+                  "file_wait": "Waiting for your tap: {title}"}
+
+
+async def deliveries(w: Window) -> list[dict]:
+    """Release 3.10 Task 9: the viewer's own handed-over files made or saved since the last look: saved ("Saved to
+    your Drive: <title>"), waiting for the tap (marked, or a failed save: "Waiting for your tap: <title>"), or else
+    ready ("Ready: <title>"). The title only, never the file; the Drive link only on a saved one."""
+    rows = await (await w.conn.execute(
+        """select id, agent_id, title, kind, status, marked, drive_link, created_at, saved_at from pond_deliveries
+           where owner_user_id = %s and ((created_at > %s and created_at <= %s) or (saved_at > %s and saved_at <= %s))
+           order by greatest(created_at, coalesce(saved_at, created_at)) desc limit %s""",
+        (w.user_id, w.since, w.now, w.since, w.now, PER_PROVIDER))).fetchall()
+    out = []
+    for r in rows:
+        if r["status"] == "saved":
+            kind, at = "file_saved", r["saved_at"]
+        elif r["status"] == "failed" or (r["status"] == "ready" and r["marked"]):
+            kind, at = "file_wait", r["created_at"]
+        else:
+            kind, at = "file_ready", r["created_at"]
+        item = {"kind": kind, "id": str(r["id"]), "title": r["title"], "at": at, "file_kind": r["kind"],
+                "line": DELIVERY_LINES[kind].format(title=r["title"]),
+                "link": {"screen": "agents", "pond": str(r["agent_id"]), "tab": "files", "delivery": str(r["id"])}}
+        if kind == "file_saved" and r["drive_link"]:
+            item["drive_link"] = r["drive_link"]
+        out.append(item)
+    return out
+
+
 async def open_cards(w: Window) -> list[dict]:
     """Open cards that are not snoozed (the Decisions list)."""
     rows = await decision_rows(w.conn, w.user_id, w.now, PER_PROVIDER)
@@ -200,7 +230,7 @@ async def stale_leads(w: Window) -> list[dict]:
              "link": {"tab": "leads", "stale": leads.STALE_DAYS}}]
 
 
-CHANGED_PROVIDERS: list[Provider] = [tracker_changes, plan_reports, new_documents]
+CHANGED_PROVIDERS: list[Provider] = [tracker_changes, plan_reports, new_documents, deliveries]
 WAITING_PROVIDERS: list[Provider] = [open_cards, stuck_items, reported_done, due_reminders, stale_leads]
 
 

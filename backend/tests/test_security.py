@@ -77,6 +77,25 @@ async def test_security_headers(client):
     assert r.headers["x-frame-options"] == "DENY"
 
 
+def _directives(csp: str) -> dict[str, str]:
+    return {d.strip().split(" ", 1)[0]: d.strip().partition(" ")[2] for d in csp.split(";") if d.strip()}
+
+
+async def test_app_pages_may_frame_only_their_own_blobs(client):
+    """Final review I1: the app shows a PDF inside itself in a frame of a blob: address (read with its own sign-in);
+    its pages allow frames and objects from 'self' and blob: and nothing else. Every answer still refuses to be
+    framed, and API answers keep the strict policy (no frames at all)."""
+    page = _directives((await client.get("/healthz")).headers["content-security-policy"])
+    assert page["frame-src"] == "'self' blob:" and page["object-src"] == "'self' blob:"
+    assert page["default-src"] == "'self'" and page["frame-ancestors"] == "'none'"
+    api = await client.get("/api/v2/version")
+    strict = _directives(api.headers["content-security-policy"])
+    assert "frame-src" not in strict and "object-src" not in strict and strict["frame-ancestors"] == "'none'"
+    assert "blob:" not in api.headers["content-security-policy"]
+    for r in (api, await client.get("/healthz")):
+        assert r.headers["x-frame-options"] == "DENY"
+
+
 @respx.mock
 async def test_only_main_agents_are_readable(client, signed_in):
     respx.get("http://hermes.test/p/wren/api/sessions").respond(json={"data": [

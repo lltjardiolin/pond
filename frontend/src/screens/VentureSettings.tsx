@@ -3,10 +3,13 @@
 // other) and mail accounts; an account belongs to one venture at most, an agent may be in several (Release 3.7: its
 // chip says "also in X, Y"). The backend's own message is shown
 // for a bad name or a conflict. A read-only user sees the same panel without edit controls (and no addresses).
+// Release 3.10 Task 11: each venture has a Brand row (owners) that opens its Brand page (VentureBrand).
 import { useCallback, useEffect, useId, useRef, useState, type KeyboardEvent } from "react";
 import { api, errorText, type Integration, type Venture, type VenturesView } from "../api";
 import { Icon } from "../icons";
 import { accountCount, agentLabel, alsoIn, archivedLine, mapsNothing, sentence } from "../ventureText";
+import { BRAND_LABEL } from "../studioText";
+import VentureBrand from "./VentureBrand";
 
 type Kind = "agent" | "address";
 type RowError = { message: string; bad?: { kind: Kind; value: string } };
@@ -67,10 +70,10 @@ function Token({ label, onRemove, bad = false, also }: { label: string; onRemove
   );
 }
 
-function VentureRow({ v, view, integrations, error, busy, save, clearError, archive }: {
+function VentureRow({ v, view, integrations, error, busy, save, clearError, archive, openBrand }: {
   v: Venture; view: VenturesView; integrations: Integration[]; error: RowError | undefined; busy: boolean;
   save: (v: Venture, body: Partial<Pick<Venture, "title" | "agent_keys" | "mail_addresses">>, bad?: RowError["bad"]) => Promise<boolean>;
-  clearError: () => void; archive: () => void;
+  clearError: () => void; archive: () => void; openBrand: () => void;
 }) {
   const edit = view.can_edit;
   const [title, setTitle] = useState(v.title);
@@ -140,6 +143,11 @@ function VentureRow({ v, view, integrations, error, busy, save, clearError, arch
           </div>
           {bad?.kind === "address" && <p className="vs-error" role="alert"><Icon name="ban" size={14} /><span>{sentence(error!.message)}</span></p>}
         </div>
+        {edit && <div className="vs-field">
+          <span className="vs-label">{BRAND_LABEL}</span>
+          <button type="button" className="link strong vs-brand" aria-label={`Brand of ${v.title}`} onClick={openBrand}>
+            Note and logo<Icon name="chevRight" size={14} /></button>
+        </div>}
       </div>
       {mapsNothing(v) && <p className="meta">Nothing mapped yet: its scorecard row shows — until you add an agent or an account.</p>}
     </li>
@@ -155,6 +163,7 @@ export default function VentureSettings({ integrations }: { integrations: Integr
   const [addErr, setAddErr] = useState<string | null>(null);
   const [archivedOpen, setArchivedOpen] = useState(true);
   const [archivedErr, setArchivedErr] = useState<Record<string, string>>({});
+  const [brandOf, setBrandOf] = useState<{ id: string; title: string } | null>(null);
 
   const load = useCallback(() => api.get<VenturesView>("/api/v2/ventures").then((r) => { setView(r); setLoadErr(null); })
     .catch((e) => setLoadErr(errorText(e, "Couldn't load the ventures."))), []);
@@ -201,6 +210,7 @@ export default function VentureSettings({ integrations }: { integrations: Integr
     : <p className="muted small">Loading…</p>}</div>;
 
   const edit = view.can_edit;
+  if (brandOf && edit) return <div className="r3-settings"><VentureBrand venture={brandOf} onBack={() => { setBrandOf(null); window.scrollTo?.(0, 0); }} /></div>;
   const ventureOptions = view.ventures.map((v) => ({ value: v.id, label: v.title }));
   const unmapped = [
     ...view.unmapped.agents.map((k) => ({ kind: "agent" as Kind, value: k, title: view.agents.find((a) => a.agent_key === k)?.agent ?? k,
@@ -224,7 +234,8 @@ export default function VentureSettings({ integrations }: { integrations: Integr
           <ul className="vs-list">
             {view.ventures.map((v) => (
               <VentureRow key={v.id} v={v} view={view} integrations={integrations} error={rowErr[v.id]} busy={busy}
-                save={save} clearError={() => clearRow(v.id)} archive={() => archive(v)} />
+                save={save} clearError={() => clearRow(v.id)} archive={() => archive(v)}
+                openBrand={() => { setBrandOf({ id: v.id, title: v.title }); window.scrollTo?.(0, 0); }} />
             ))}
           </ul>
           {!view.ventures.length && <p className="muted small">No ventures yet.</p>}

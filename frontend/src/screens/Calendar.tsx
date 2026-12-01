@@ -14,9 +14,11 @@ import { localTime } from "../localtime";
 import { readDevice, writeDevice } from "../personal";
 import { Overlay } from "./Channels";
 import { orchName } from "../orchestrator.ts";
+import { OPEN_GOOGLE } from "../studioText";
 
 /** A line from Google's redirect back (#calendar?connected=1 or ?calendar_error=<code>), shown once. */
-export interface CalendarNotice { text: string; error?: boolean }
+/** `settings` (Release 3.10): the notice offers Open Settings → Google (a Drive refusal: this tab has no Drive button). */
+export interface CalendarNotice { text: string; error?: boolean; settings?: boolean }
 
 const VIEW_KEY = "pond-calendar-view";  // per device, kept across sign-outs (personal.ts readDevice)
 const VIEWS: { id: CalView; label: string }[] = [{ id: "month", label: "Month" }, { id: "week", label: "Week" }, { id: "agenda", label: "Agenda" }];
@@ -52,7 +54,7 @@ const blankForm = (date: string, start = "09:00"): EventForm => ({
 
 export default function Calendar({ notice, clearNotice, openSettings }: {
   notice: CalendarNotice | null; clearNotice: () => void;
-  /** Settings → Calendar (Pond's Google app, the calendars read, which agents see it). */
+  /** Settings → Google (Pond's Google app, the calendars read, which agents see it). */
   openSettings: () => void;
 }) {
   const [now, setNow] = useState(() => Date.now());
@@ -114,7 +116,8 @@ export default function Calendar({ notice, clearNotice, openSettings }: {
     setConnecting(true);
     setConnectError(null);
     try {
-      const { url } = await calendarApi.connect();
+      // Release 3.10 Task 12: Connect keeps Drive for an owner who had it, as Settings → Google does
+      const { url } = await calendarApi.connect(!!status?.drive && status.drive.status !== null);
       if (!/^https:\/\//i.test(url)) throw new Error("not https");
       location.assign(url);
     } catch (e) {
@@ -154,8 +157,8 @@ export default function Calendar({ notice, clearNotice, openSettings }: {
         {status.app_configured
           ? <button className="primary big" disabled={connecting} onClick={connect}>{connecting ? "Opening Google…" : "Connect Google Calendar"}</button>
           : status.can_configure
-            ? <><p className="note small">Pond's Google app is not set up yet. Add it once in Settings → Calendar, then connect.</p>
-              <button className="big" onClick={openSettings}>Open Settings → Calendar</button></>
+            ? <><p className="note small">Pond's Google app is not set up yet. Add it once in Settings → Google, then connect.</p>
+              <button className="big" onClick={openSettings}>Open Settings → Google</button></>
             : <p className="note small">Calendar is not set up yet: an owner adds Pond's Google app first.</p>}
         {connectError && <p className="note note-error small" role="alert">{connectError}</p>}
       </div>
@@ -198,7 +201,7 @@ export default function Calendar({ notice, clearNotice, openSettings }: {
         <div className="cal-title">
           <h1 className="grow">Calendar</h1>
           {ready && !reconnect && <button className="primary cal-add" onClick={() => openAdd()}><TextIcon name="plus" size={14} />Add event</button>}
-          <button className="icon-btn ghost" aria-label="Settings → Calendar" title="Settings → Calendar" onClick={openSettings}>
+          <button className="icon-btn ghost" aria-label="Settings → Google" title="Settings → Google" onClick={openSettings}>
             <span aria-hidden>⚙</span></button>
         </div>
         {ready && !reconnect && (
@@ -216,7 +219,8 @@ export default function Calendar({ notice, clearNotice, openSettings }: {
           </div>
         )}
       </header>
-      {notice && <p className={`note small${notice.error ? " note-error" : " cal-ok"}`} role={notice.error ? "alert" : "status"}>{notice.text}{" "}
+      {notice && <p className={`note small${notice.error ? " note-error" : " cal-ok"}`} role={notice.error ? "alert" : "status"}>{notice.text}{notice.settings ? ". " : " "}
+        {notice.settings && <><button className="link strong cal-notice-go" onClick={() => { clearNotice(); openSettings(); }}>{OPEN_GOOGLE}</button>{" · "}</>}
         <button className="link" onClick={clearNotice}>Dismiss</button></p>}
       {flash && <p className="note small cal-ok" role="status">{flash}</p>}
       {body}

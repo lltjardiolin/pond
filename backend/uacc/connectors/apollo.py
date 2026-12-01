@@ -199,12 +199,13 @@ class ApolloClient:
 
 # A direct Apollo turn: one whose own tools read Apollo (agent_tools.taint_apollo sets exactly "apollo").
 DIRECT = "'apollo' = any({t}.tainted_by)"
+# Last round (M-2): "apollo" is a whole ':'-part of a label (agent:apollonia is not Apollo), as in agent_tools.
 # Fix round 1 (I-2, ruling a): a later turn that only inherited the mark (history:apollo...; every later turn of a thread
 # with an Apollo turn has it) is purged only when, at the
 # moment it was made, an Apollo answer of its thread was still unpurged (so it could replay and repeat it). Turns made
 # after every Apollo turn of the thread was purged keep their answers; their marks stay all the same.
 _PURGEABLE = f"""({DIRECT.format(t="t")}
-    or (exists (select 1 from unnest(t.tainted_by) l where lower(l) ~ '(^|:)\\s*apollo')
+    or (exists (select 1 from unnest(t.tainted_by) l where lower(l) ~ '(^|:)\\s*apollo\\s*(:|$)')
         and exists (select 1 from orchestrator_turns d
                where d.thread_id = t.thread_id and d.id <> t.id and {DIRECT.format(t="d")}
                  and d.created_at <= t.created_at

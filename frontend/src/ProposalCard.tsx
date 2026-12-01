@@ -356,7 +356,7 @@ function Approved({ p, kind, integrations, result, onTrack }: {
   } else if (kind === "calendar_share") {
     const agent = typeof result?.agent === "string" ? result.agent : shareOf(p.payload)?.agent ?? "The agent";
     status = `Approved · ${agent} can see your calendar`;
-    detail = "Read only. Turn it off in Settings → Calendar.";
+    detail = "Read only. Turn it off in Settings → Google.";
   } else if (kind === "email_send") {
     const e = emailOf(p);
     status = send ? (SEND_WORDS[send.state] ?? send.state) : sendId ? "Approved · sending" : "Approved";
@@ -622,7 +622,7 @@ function CalendarShareCard({ p, head, busy, setBusy, setError, approve, dismiss,
       {s ? <>
         <h3>{shareCardLine(s.agent, false)}</h3>
         <p className="small muted">{s.agent} could read your events: titles, times, places, notes and guests. It can't change
-          them. You can turn this off in Settings → Calendar.</p>
+          them. You can turn this off in Settings → Google.</p>
         {s.outside && <p className="card-suggested"><Icon name="extMuted" size={14} /><span>{outsideLine(s.agent)}</span></p>}
       </> : <>
         <h3>{p.title}</h3>

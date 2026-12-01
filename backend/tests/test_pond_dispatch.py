@@ -345,3 +345,74 @@ async def test_session_key_thread_is_the_persons_and_not_archived(app, signed_in
     t = await _one(app, "select user_id from orchestrator_threads where id = %s", uuid.UUID(other))
     assert t["user_id"] == second_owner["user_id"]
     assert (await turn(signed_in))["thread_id"] == second
+
+
+# --- Release 3.10 Task 10 fix round 1: a session's later rounds mark a Studio's delivery -----------------------------
+
+async def test_session_round_two_marks_the_studios_delivery(app, client, signed_in, studio_agent, sandbox_with_studio,
+                                                           fake_claude, online, connected_drive, google,
+                                                           no_file_notices):
+    """Round 1 is the owner's own words (a card): its delivery is clean and saves. Round 2 quotes the other agents'
+    replies (here Wren, a Hermes agent): the Studio's turn carries "session", so its delivery is marked, waits in
+    `ready` and nothing is uploaded; its command marks the agent's files too."""
+    from uacc import drive_save
+    from .test_studio_agent import PPTX, _make_the_file
+    _make_the_file(sandbox_with_studio, studio_agent["id"])
+    deliver = ("deliver_file", {"path": "out/a.pptx", "title": "Pricing deck", "kind": "deck", "venture": "northwind"})
+    fake_claude.calls = [("run_command", {"command": "node pricing/build.js"}), deliver]
+    cid = await _conv(client)
+    r = await client.post(f"{API}/conversations/{cid}/messages", headers=H,
+                          json={"text": "@studio @wren discuss: how do we price the new package"})
+    assert r.status_code == 202, r.text
+    out = r.json()
+    s = await _session(app, cid)
+    await _approve_all(client, cid, out)
+
+    async def uploads() -> int:
+        return len([p for p in google.paths() if p.startswith("/upload/drive/")])
+
+    rows = []
+    for n in (1, 2):
+        tasks = await _round_tasks(app, s["id"], n)
+        cmd = await _dispatch(app, tasks[POND]["id"])
+        assert cmd["state"] == "acknowledged", cmd["reconciliation"]
+        rows = await _all(app, "select * from pond_deliveries where agent_id = %s order by created_at",
+                          studio_agent["id"])
+        assert len(rows) == n
+        await drive_save.drain()
+        if n == 1:
+            assert worker.SESSION_TAINT not in fake_claude.runs[0]["ctx"].tainted_by
+            assert rows[0]["marked"] is False
+            assert (await _one(app, "select status from pond_deliveries where id = %s", rows[0]["id"]))["status"] \
+                == "saved"
+            before = await uploads()
+        await _deliver(app, tasks["hermes-test"], f"Wren, round {n}: lower first.")
+    run = fake_claude.runs[1]
+    assert "Wren, round 1" in run["prompt"] and worker.SESSION_TAINT in run["ctx"].tainted_by
+    assert all(st["ok"] for st in run["ctx"].steps), run["ctx"].steps
+    second = rows[1]
+    assert second["marked"] is True and second["size"] == len(PPTX)
+    assert (await _one(app, "select status from pond_deliveries where id = %s", second["id"]))["status"] == "ready"
+    assert await uploads() == before
+    mark = await _one(app, "select labels from pond_workspace_marks where agent_id = %s", studio_agent["id"])
+    assert mark is not None and worker.SESSION_TAINT in mark["labels"]
+
+
+@pytest.fixture
+async def no_file_notices(app):
+    """3.10's file notices are removed afterwards (test_route_roles re-runs an older migration whose notice-kind check
+    does not know them)."""
+    yield
+    async with app.state.pool.connection() as conn:
+        await conn.execute("delete from notifications where kind in ('file_ready', 'file_saved', 'file_wait')")
+
+
+def test_session_taint_rule():
+    base = {"task_session": uuid.uuid4()}
+    assert worker.session_taint({**base, "task_session_round": 1, "task_request_kind": None}) == ()
+    assert worker.session_taint({**base, "task_session_round": 2, "task_request_kind": "session_round"}) == ("session",)
+    assert worker.session_taint({**base, "task_session_round": None, "task_request_kind": "session_summary"}) \
+        == ("session",)
+    assert worker.session_taint({"task_session": None, "task_session_round": 3}) == ()
+    from uacc import sandbox
+    assert sandbox.outside_labels(["agent:studio", "session"], "Studio") == ["session"]

@@ -22,12 +22,13 @@ assert.equal(versionLine({ version: 3, changed_by_name: "Sam", changed_at: "2026
 assert.equal(versionLine({ version: 1, changed_by_name: null, changed_at: "2026-11-23T16:30:00Z", change_note: "Created" }),
   "Version 1 · Pond · Tue 24 Nov 00:30 · Created");
 
-// the nine tool groups, in the spec's order and words
+// the ten tool groups, in the spec's order and words (Release 3.10: Studio last, with the spec's hint)
 assert.equal(groupLabel("read_pond"), "Read Pond");
 assert.deepEqual(GROUPS.map((g) => g.label), ["Read Pond", "Save notes and documents", "Reminders", "Leads and ideas",
-  "Read email", "Draft emails", "Calendar", "Apollo lookups", "Sandbox"]);
+  "Read email", "Draft emails", "Calendar", "Apollo lookups", "Sandbox", "Studio"]);
 assert.deepEqual(GROUPS.map((g) => g.id), ["read_pond", "save", "reminders", "leads_ideas", "read_email", "draft_email",
-  "calendar", "apollo", "sandbox"]);
+  "calendar", "apollo", "sandbox", "studio"]);
+assert.deepEqual(GROUPS[9], { id: "studio", label: "Studio", hint: "Makes real files in its sandbox: decks (.pptx), documents (.docx), PDFs and videos (.mp4), and hands them to you to save to Google Drive." });
 assert.ok(GROUPS.every((g) => g.hint.length > 0));
 assert.equal(groupLabel("nope"), "nope");
 
@@ -89,7 +90,7 @@ assert.equal(text.sandboxDownLine(slow, true), `${slow.words} The agent works wi
 assert.equal(text.filesDownLine({ set_up: false, words: "" }), "Sandbox not set up yet. Until it is, the agent works without files.");
 assert.equal(text.filesDownLine(slow), slow.words);
 assert.ok(text.STALE_REFRESHED.includes("latest version") && text.STALE_REFRESHED_DRAFT.includes("Your edits are kept"));
-assert.deepEqual(BANNED, ["system prompt", "container", "toolset", "MCP"]);
+assert.deepEqual(BANNED, ["system prompt", "container", "toolset", "MCP", "image", "scope", "OAuth", "pptxgenjs", "Remotion"]);
 
 // no exported string (or string inside an exported list or object) says a banned word
 const strings: string[] = [];

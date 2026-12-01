@@ -12,7 +12,7 @@ from uuid import UUID
 import httpx
 import pytest
 
-from uacc import agent_loop, agent_tools, orch_runs, orchestrator, vault
+from uacc import agent_tools, orch_runs, orchestrator, vault
 from uacc.agent_loop import TurnResult
 from uacc.api import orchestrator_routes
 
@@ -24,23 +24,6 @@ RUNS = "/api/v2/orchestrator/runs"
 def temp_master(tmp_path, monkeypatch):
     monkeypatch.setattr(vault, "MASTER_FILE", tmp_path / "master.key")
     vault.init_master()
-
-
-@pytest.fixture
-def engines(monkeypatch):
-    """Orchestrator's model stubbed per model name, as tests/test_orchestrator_backup.py: `script[model]` is an async
-    function (ctx) -> TurnResult that may raise; it may call agent_tools.call_tool(ctx, ...) so step events fire."""
-    script = {}
-
-    async def build_evidence(*a, **kw):
-        return orchestrator.Evidence()
-
-    async def run_turn(provider, api_key, ctx, history, prompt, **kw):
-        return await script[provider["model"]](ctx)
-
-    monkeypatch.setattr(orchestrator, "build_evidence", build_evidence)
-    monkeypatch.setattr(agent_loop, "run_turn", run_turn)
-    return script
 
 
 def _result(ctx, text):
@@ -104,7 +87,7 @@ async def _turn_count(app, uid) -> int:
 async def test_start_returns_at_once_and_the_stream_ends_with_the_saved_turn(app, client, signed_in, engines):
     await _model(client)
     release = asyncio.Event()
-    engines["claude-opus-5-5"] = _reads_then_answers("ORBIT is up.", release)
+    engines["script"]["claude-opus-5-5"] = _reads_then_answers("ORBIT is up.", release)
     started = await _start(client)
     run = _run(app, signed_in, started["turn_id"])
     assert not run.done and str(run.thread_id) == started["thread_id"]  # 202 came back while the turn runs
@@ -137,7 +120,7 @@ async def test_step_event_carries_the_stored_step_not_raw_args(app, client, sign
         assert out["blocked"] == ["card_number"]
         seen["step"] = json.loads(json.dumps(ctx.steps[-1]))
         return _result(ctx, "Blocked it.")
-    engines["claude-opus-5-5"] = blocked
+    engines["script"]["claude-opus-5-5"] = blocked
     started = await _start(client)
     events = _events((await client.get(f"{RUNS}/{started['turn_id']}/events")).text)
     step_started = next(e for e in events if e["type"] == "STEP_STARTED")
@@ -154,7 +137,7 @@ async def test_step_event_carries_the_stored_step_not_raw_args(app, client, sign
 async def test_run_survives_the_viewer_leaving(app, client, signed_in, engines):
     await _model(client)
     release = asyncio.Event()
-    engines["claude-opus-5-5"] = _reads_then_answers("Still saved.", release)
+    engines["script"]["claude-opus-5-5"] = _reads_then_answers("Still saved.", release)
     started = await _start(client)
     run = _run(app, signed_in, started["turn_id"])
     async for event in run.follow(0):  # the phone locks right after the first event
@@ -169,7 +152,7 @@ async def test_run_survives_the_viewer_leaving(app, client, signed_in, engines):
 async def test_late_subscriber_gets_the_replay_then_live(app, client, signed_in, engines):
     await _model(client)
     release = asyncio.Event()
-    engines["claude-opus-5-5"] = _reads_then_answers("Both see it.", release)
+    engines["script"]["claude-opus-5-5"] = _reads_then_answers("Both see it.", release)
     started = await _start(client)
     run = _run(app, signed_in, started["turn_id"])
 
@@ -191,7 +174,7 @@ async def test_late_subscriber_gets_the_replay_then_live(app, client, signed_in,
 
 async def test_after_skips_seen_events(app, client, signed_in, engines):
     await _model(client)
-    engines["claude-opus-5-5"] = _reads_then_answers("Done.")
+    engines["script"]["claude-opus-5-5"] = _reads_then_answers("Done.")
     started = await _start(client)
     await asyncio.wait_for(_run(app, signed_in, started["turn_id"]).task, 5)
     url = f"{RUNS}/{started['turn_id']}/events"
@@ -208,7 +191,7 @@ async def test_refusals_happen_before_anything_starts(app, client, signed_in, en
     assert await _turn_count(app, uid) == 0 and app.state.orch_runs.current(uid) is None
 
     await _model(client)
-    engines["claude-opus-5-5"] = _reads_then_answers("never")
+    engines["script"]["claude-opus-5-5"] = _reads_then_answers("never")
     gate = orchestrator_routes.question_gate(uid)
     assert gate.try_enter()
     try:
@@ -240,7 +223,7 @@ async def test_failure_ends_with_run_error(app, client, signed_in, engines):
 
     async def fails(ctx):
         raise orchestrator.ProviderError("Anthropic is overloaded.")
-    engines["claude-opus-5-5"] = fails
+    engines["script"]["claude-opus-5-5"] = fails
     asked = await client.post("/api/v2/orchestrator/ask", headers=H, json={"question": "Up?"})
     assert asked.status_code == 502
     detail = asked.json()["detail"]
@@ -252,10 +235,10 @@ async def test_failure_ends_with_run_error(app, client, signed_in, engines):
     assert detail["thread_id"] is None  # a new conversation that did nothing stays hidden
 
     # in an existing conversation the thread is shown
-    engines["claude-opus-5-5"] = _reads_then_answers("ok")
+    engines["script"]["claude-opus-5-5"] = _reads_then_answers("ok")
     first = await _start(client, "First")
     await asyncio.wait_for(_run(app, signed_in, first["turn_id"]).task, 5)
-    engines["claude-opus-5-5"] = fails
+    engines["script"]["claude-opus-5-5"] = fails
     again = await _start(client, "Again?", thread_id=first["thread_id"])
     events = _events((await client.get(f"{RUNS}/{again['turn_id']}/events")).text)
     assert events[-1]["code"] == "failed" and events[-1]["threadId"] == first["thread_id"]
@@ -267,7 +250,7 @@ async def test_internal_error_ends_with_run_error_internal(app, client, signed_i
 
     async def breaks(ctx):
         raise RuntimeError("bug")
-    engines["claude-opus-5-5"] = breaks
+    engines["script"]["claude-opus-5-5"] = breaks
     started = await _start(client)
     events = _events((await client.get(f"{RUNS}/{started['turn_id']}/events")).text)
     assert events[-1]["type"] == "RUN_ERROR" and events[-1]["code"] == "internal"
@@ -277,7 +260,7 @@ async def test_internal_error_ends_with_run_error_internal(app, client, signed_i
 async def test_current_and_keep_window(app, client, signed_in, engines, monkeypatch):
     await _model(client)
     release = asyncio.Event()
-    engines["claude-opus-5-5"] = _reads_then_answers("Kept a minute.", release)
+    engines["script"]["claude-opus-5-5"] = _reads_then_answers("Kept a minute.", release)
     started = await _start(client)
     current = (await client.get(f"{RUNS}/current")).json()
     assert current == {"turn_id": started["turn_id"], "thread_id": started["thread_id"], "done": False}
@@ -296,7 +279,7 @@ async def test_current_and_keep_window(app, client, signed_in, engines, monkeypa
 async def test_other_users_run_is_invisible(app, client, signed_in, engines):
     await _model(client)
     release = asyncio.Event()
-    engines["claude-opus-5-5"] = _reads_then_answers("Mine.", release)
+    engines["script"]["claude-opus-5-5"] = _reads_then_answers("Mine.", release)
     started = await _start(client)
     token = pysecrets.token_urlsafe(32)
     async with app.state.pool.connection() as conn:
@@ -329,7 +312,7 @@ async def test_ask_without_a_sink_emits_nothing(app, client, signed_in, engines)
         seen["on_event"] = ctx.on_event
         await agent_tools.call_tool(ctx, "list_channels", {})
         return _result(ctx, "Quiet.")
-    engines["claude-opus-5-5"] = run
+    engines["script"]["claude-opus-5-5"] = run
     r = await client.post("/api/v2/orchestrator/ask", headers=H, json={"question": "Quiet?"})
     assert r.status_code == 200, r.text
     assert "on_event" in seen and seen["on_event"] is None
@@ -348,7 +331,7 @@ async def test_on_event_errors_never_break_the_tool(app, client, signed_in, engi
         out = await agent_tools.call_tool(ctx, "list_channels", {})
         assert "error" not in out and ctx.steps[-1]["ok"]
         return _result(ctx, "Fine.")
-    engines["claude-opus-5-5"] = run
+    engines["script"]["claude-opus-5-5"] = run
     r = await client.post("/api/v2/orchestrator/ask", headers=H, json={"question": "Fine?"})
     assert r.status_code == 200, r.text
 
@@ -411,7 +394,7 @@ async def test_a_stream_ends_after_stream_max_s_and_the_next_one_continues(app, 
     monkeypatch.setattr(orch_runs, "STREAM_MAX_S", 0.1)
     await _model(client)
     release = asyncio.Event()
-    engines["claude-opus-5-5"] = _reads_then_answers("Reconnected.", release)
+    engines["script"]["claude-opus-5-5"] = _reads_then_answers("Reconnected.", release)
     started = await _start(client)
     url = f"{RUNS}/{started['turn_id']}/events"
     first = _events((await asyncio.wait_for(client.get(url), 5)).text)
@@ -439,7 +422,7 @@ async def test_refusal_race_inside_run_ask(app, client, signed_in, engines, monk
     """The cap is reached between POST /runs' checks and run_ask's own: POST /runs answers with run_ask's 429, and
     nothing is left behind (no turn row, the gate free, no run kept)."""
     await _model(client)
-    engines["claude-opus-5-5"] = _reads_then_answers("never")
+    engines["script"]["claude-opus-5-5"] = _reads_then_answers("never")
     calls = []
     real = orchestrator_routes.daily_cap_reached
 

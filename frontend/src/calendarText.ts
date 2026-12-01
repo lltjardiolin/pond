@@ -4,6 +4,7 @@
 // Event text (title, location, description, guests) is written by whoever sent the invitation: the screen shows it as
 // text only, never HTML.
 import { localOffsetMs, localOffsetText } from "./localtime.ts";
+import { DRIVE_DENIED } from "./studioText.ts";
 
 /** One event as GET /api/v2/calendar/events answers it. All-day events carry dates; `end_date` is Google's exclusive
  * end (the day after the last day). */
@@ -156,6 +157,8 @@ export function connectErrorText(code: string): string {
     case "denied": return "Google Calendar was not connected: the Google page was cancelled.";
     case "state": return "This Connect link is no longer valid; tap Connect again.";
     case "scope": return "Google Calendar was not connected: Pond needs both calendar permissions. Tap Connect and tick both.";
+    // Release 3.10 Task 11: the calendar was granted and only Drive was refused (the server's own code for it)
+    case "drive_scope": return DRIVE_DENIED;
     case "unavailable": return "Google did not answer; try Connect again in a minute.";
     default: return "Google Calendar was not connected. Try Connect again.";
   }
@@ -326,7 +329,7 @@ export function nextLine(events: CalEvent[], now: number, todayIso: string): str
   return `${started ? "Now" : "Next"}: ${when} ${titleOf(next)}`;
 }
 
-// --- Settings → Calendar -------------------------------------------------------------------------------------------
+// --- Settings → Google (the Calendar part) ------------------------------------------------------------------------
 
 const UUID_ANY = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i;
 

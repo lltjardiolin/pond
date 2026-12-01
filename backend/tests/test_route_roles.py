@@ -7,6 +7,7 @@ import uuid
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
+import httpx
 import pytest
 import respx
 from fastapi.routing import APIRoute, iter_route_contexts
@@ -119,6 +120,14 @@ def test_signed_in_and_public_routes_are_exactly_the_listed_ones():
     assert len(OWNER_ROUTES) > 100  # everything else
 
 
+def test_brand_routes_are_owner_routes():
+    """Release 3.10 Task 4: Settings -> Ventures -> Brand is owners' only (members see no brand note or logo)."""
+    base = f"{S}/ventures/{{venture_id}}/brand"
+    for pair in (("GET", base), ("PUT", base), ("GET", f"{base}/logo"), ("POST", f"{base}/logo"),
+                 ("DELETE", f"{base}/logo")):
+        assert pair in OWNER_ROUTES, pair
+
+
 def test_allow_and_tags():
     assert deps.owner.__uacc_roles__ == frozenset({"owner"})
     assert deps.signed_in.__uacc_roles__ == frozenset({"owner", "member"})
@@ -167,6 +176,40 @@ async def test_member_refused_on_owner_routes(client, member, method, path):
     r = await client.request(method, _fill(ctx.original_route, path), headers=H)
     assert r.status_code == 403, r.text
     assert r.json()["detail"] == "not allowed for your role"
+
+
+# Release 3.10: every new route is an owner route (none is a member route), and the public host refuses them.
+R310_OWNER = {("PUT", f"{S}/pond/orchestrator/skills/shipped/{{name}}"),
+              # Task 7: an agent's delivered files, their download and the inline preview
+              ("GET", f"{S}/pond/agents/{{agent_id}}/deliveries"),
+              ("GET", f"{S}/pond/deliveries/{{delivery_id}}/download"),
+              ("GET", f"{S}/pond/agents/{{agent_id}}/files/preview"),
+              # Task 9: the owner's tap, Save to Google Drive
+              ("POST", f"{S}/pond/deliveries/{{delivery_id}}/save"),
+              # Task 10: Add Studio
+              ("POST", f"{S}/pond/studio")}
+
+
+def test_release_310_routes_are_owner_routes():
+    assert R310_OWNER <= set(OWNER_ROUTES)
+
+
+async def test_release_310_routes_refused_on_public_host(settings, app):
+    from urllib.parse import urlparse
+    application = uacc_main.create_app(settings.model_copy(update={"connector_enabled": True}),
+                                       start_background=False)
+    application.state.pool = app.state.pool
+    owner = await _session_for(app, "owner")
+    public = urlparse(settings.public_url).netloc
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=application), base_url=f"https://{public}",
+                                 headers={"origin": f"https://{public}"}) as c:
+        c.cookies.set("uacc_session", owner["token"])
+        for method, path in sorted(R310_OWNER):
+            filled = path.replace("{name}", "sales-x").replace("{agent_id}", str(uuid.uuid4())) \
+                .replace("{delivery_id}", str(uuid.uuid4()))
+            r = await c.request(method, filled, headers=H, json={"on": False} if method != "GET" else None,
+                                params={"path": "out/a.pdf"} if method == "GET" else None)
+            assert r.status_code == 404, (path, r.status_code)
 
 
 async def test_unsigned_refused_on_every_tagged_route(client):

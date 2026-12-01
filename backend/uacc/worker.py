@@ -122,7 +122,9 @@ CARD_WHAT = {"agent_message": "an agent message", "email_send": "an email", "pla
              # Release 3.8 Task 5
              "calendar_event": "a calendar event", "calendar_share": "sharing your calendar",
              # Release 3.9 Task 8
-             "pond_agent": "a Pond agent", "pond_skill": "a skill"}
+             "pond_agent": "a Pond agent", "pond_skill": "a skill",
+             # Release 3.10 Task 4
+             "brand_note": "a venture's brand note"}
 
 
 async def card_notice(conn, user_id, card_id, thread_id, kind: str, *, chat: tuple | None = None) -> None:
@@ -176,11 +178,13 @@ async def _command(conn, command_id: str) -> dict | None:
                   case when t.outside_sources <> '{}' then %s else coalesce(s.title, t.title) end as session_title,
                   a.idempotency_key, a.id as attempt_id, t.id as task_id, t.origin as task_origin,
                   t.thread_id as task_thread_id, t.request_kind as task_request_kind,
-                  t.session_id_ref as task_session, t.outside_sources as task_marks,
-                  t.owner_user_id as task_owner
+                  t.session_id_ref as task_session, t.session_round as task_session_round,
+                  t.outside_sources as task_marks,
+                  t.owner_user_id as task_owner, pr.taint_source as task_card_taint
            from message_commands c left join sessions s on s.id = c.session_id
            join run_attempts a on a.message_command_id = c.id
            left join tasks t on t.message_command_id = c.id
+           left join proposals pr on pr.id = t.proposal_id
            where c.id = %s""", (MARKED_TITLE, command_id))).fetchone()
 
 
@@ -933,12 +937,40 @@ async def dispatch_openclaw(pool: AsyncConnectionPool, job: dict, cmd: dict, tex
                              error=error, company=env, agent=agent)
 
 
+# Release 3.10 Task 10 fix round 1: an agent session's later text (rounds 2-3, the summary) quotes the other session
+# agents' replies, some of them agents hosted outside: a Pond agent's turn on it carries this label. It is no clean
+# label (sandbox.outside_labels fails closed on it), so a Studio's delivery from that turn is marked and its
+# run_command marks the workspace. Round 1 is the owner's own words on a card: no label.
+SESSION_TAINT = "session"
+
+
+def card_taint(cmd: dict, own_name: str) -> tuple[str, ...]:
+    """Final review C1: `instructions:<label>` for every label of the approved card behind the task that is not clean
+    for this Pond agent (sandbox.outside_labels: another agent, the tracker, an agent session, Chat, an outside
+    origin...). tasks.outside_sources keeps only the mark origins (its other readers expect them), so without this a
+    card the orchestrator wrote after reading another agent's reply reached the Studio's turn clean."""
+    from . import sandbox
+    return tuple(f"instructions:{label}"
+                 for label in sandbox.passed_on_labels(cmd.get("task_card_taint") or "", own_name))
+
+
+def session_taint(cmd: dict) -> tuple[str, ...]:
+    """(SESSION_TAINT,) for a task of an agent session that quotes other agents (round 2 or later, or the summary)."""
+    from . import sessions
+    if not cmd.get("task_session"):
+        return ()
+    later = (cmd.get("task_session_round") or 0) >= 2 \
+        or cmd.get("task_request_kind") in (sessions.REQUEST_KIND, sessions.SUMMARY_KIND)
+    return (SESSION_TAINT,) if later else ()
+
+
 async def dispatch_pond(pool: AsyncConnectionPool, job: dict, cmd: dict, text: str, registry: Registry) -> None:
     """Release 3.9: one turn of a Pond agent for a task (via "pond_task"), in this process, in the task's own thread
     (its session key agent:main:uacc-<task id>, or round 1's for an agent session's later rounds). The task's marks
     taint the turn (`instructions:<origin>`); what the turn read (email, the calendar, its sandbox) is added to the
     task's outside_sources, so whoever reads the reply is marked too. Never retried: a turn that answers is
-    acknowledged, one that fails (or is refused: the agent paused or gone) failed."""
+    acknowledged, one that fails (or is refused: the agent paused or gone) failed. A session's later rounds also
+    taint the turn SESSION_TAINT (Release 3.10 Task 10 fix round 1)."""
     from . import agent_tools, pond_agents, pond_turns  # they import this module
 
     name = registry.display_name(POND, cmd["profile_key"])
@@ -948,7 +980,9 @@ async def dispatch_pond(pool: AsyncConnectionPool, job: dict, cmd: dict, text: s
         out = await pond_turns.run_turn(
             pond_turns.STATE, UUID(cmd["profile_key"]), user_id=cmd["actor_user_id"], device_id=cmd["device_id"],
             prompt=text, via="pond_task", session_key=cmd["session_key"],
-            extra_taint=tuple(agent_tools.derived_labels("instructions", cmd["task_marks"] or [])),
+            extra_taint=tuple(dict.fromkeys((
+                *agent_tools.derived_labels("instructions", cmd["task_marks"] or []),
+                *card_taint(cmd, name), *session_taint(cmd)))),
             task_id=cmd["task_id"])
         steps = len(out["steps"] or [])
         # its turn id is the run's (delivered) once the agent answered or acted; a turn that failed before any tool

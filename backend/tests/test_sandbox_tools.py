@@ -224,8 +224,10 @@ async def test_pond_turn_runs_only_its_own_tools(app, signed_in, sandbox, pond_c
 
 
 async def test_sandbox_tools_never_in_orchestrator_sets():
-    assert agent_tools.POND_ONLY_TOOLS == agent_tools.SANDBOX_TOOLS == frozenset(
+    assert agent_tools.SANDBOX_TOOLS == frozenset(
         {"run_command", "read_file", "write_file", "edit_file", "list_files", "search_files"})
+    # Release 3.10 Task 7: the Studio's deliver_file is a Pond agent's only too
+    assert agent_tools.POND_ONLY_TOOLS == agent_tools.SANDBOX_TOOLS | {"deliver_file"}
     assert not agent_tools.SANDBOX_TOOLS & agent_tools.AGENT_TOOLS
     assert not any(agent_tools.SANDBOX_TOOLS & s for k, s in agent_tools.TOOLSETS.items() if k != "pond")
     assert agent_tools.SANDBOX_TOOLS <= agent_tools.TOOLSETS["pond"]
@@ -315,7 +317,7 @@ async def test_files_not_set_up_is_503(app, client, signed_in, chaser, monkeypat
     assert r.status_code == 200 and r.json()["sandbox"] == {"ready": False}
     r = await client.get("/api/v2/pond/sandbox", headers=H)
     assert r.json() == {"ready": False, "set_up": False, "words": "Sandbox not set up yet", "total_bytes": None,
-                        "free_bytes": None, "caps": None}
+                        "free_bytes": None, "caps": None, "studio": False}
     sbx.forget_ready()
 
 

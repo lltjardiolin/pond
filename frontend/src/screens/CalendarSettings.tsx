@@ -1,9 +1,13 @@
-// Settings → Calendar (Release 3.8 Task 7): Pond's own Google app (owners, behind the passkey), connecting and
+// Settings → Google (Release 3.8 Task 7): Pond's own Google app (owners, behind the passkey), connecting and
 // disconnecting the person's own Google Calendar, which of their calendars Pond reads, and (owners) which main agents
 // may see it: one switch each, off by default; an agent hosted outside Pond needs a confirm and the passkey.
+// Release 3.10 Task 11: the section is labelled "Google" (its id stays `calendar`), and an owner gets a Drive row:
+// Connect again to allow Drive (or Connect, which asks both, when there is no connection). A member's status has no
+// `drive`, so a member sees no Drive row at all.
 import { useCallback, useEffect, useState } from "react";
 import { ApiError, calendarApi, errorText, type CalendarAgent, type CalendarItem, type CalendarStatus } from "../api";
 import { calendarName } from "../calendarText";
+import { DRIVE_CONNECT, DRIVE_ROW, driveLine } from "../studioText";
 import { ConfirmDialog } from "../ConfirmDialog";
 import { Icon } from "../icons";
 import { localLabel } from "../localtime";
@@ -19,7 +23,7 @@ export default function CalendarSettings({ isOwner, openCalendar }: { isOwner: b
   const [loadMsg, setLoadMsg] = useState<Msg>(null);
   const load = useCallback(async () => {
     try { setSt(await calendarApi.status()); setLoadMsg(null); }
-    catch (e) { setLoadMsg({ text: errorText(e, "Couldn't load Settings → Calendar. Try again."), error: true }); }
+    catch (e) { setLoadMsg({ text: errorText(e, "Couldn't load Settings → Google. Try again."), error: true }); }
   }, []);
   useEffect(() => { load(); }, [load]);
 
@@ -29,6 +33,7 @@ export default function CalendarSettings({ isOwner, openCalendar }: { isOwner: b
     <div className="cal-settings">
       {st.can_configure && <GoogleAppCard st={st} onSaved={load} />}
       <ConnectionCard st={st} onChanged={load} openCalendar={openCalendar} />
+      {st.drive && <DriveCard st={st} drive={st.drive} />}
       {ready && <CalendarsCard />}
       {isOwner && <AgentsCard connected={st.connected} />}
     </div>
@@ -37,7 +42,7 @@ export default function CalendarSettings({ isOwner, openCalendar }: { isOwner: b
 
 // Final fix I-2 / M-7: a refresh token works only with the app that issued it, so a replaced app ends every connection.
 const REPLACE_LINE = "Everyone will have to Connect again.";
-const REPLACED_LINE = "Everyone must tap Connect again in Settings → Calendar.";
+const REPLACED_LINE = "Everyone must tap Connect again in Settings → Google.";
 
 /** Pond's own Google OAuth app: pasted once by an owner, sealed on the server, never shown again. Replacing it
  * asks for a confirm first (everyone has to Connect again). */
@@ -115,7 +120,8 @@ function ConnectionCard({ st, onChanged, openCalendar }: { st: CalendarStatus; o
     setBusy(true);
     setMsg(null);
     try {
-      const { url } = await calendarApi.connect();
+      // Release 3.10: Connect again keeps Drive for an owner who had it (a member's status has no `drive`)
+      const { url } = await calendarApi.connect(!!st.drive && st.drive.status !== null);
       if (!/^https:\/\//i.test(url)) throw new Error("not https");
       location.assign(url);
     } catch (e) { setMsg({ text: errorText(e, "Couldn't start Connect. Try again."), error: true }); setBusy(false); }
@@ -156,6 +162,39 @@ function ConnectionCard({ st, onChanged, openCalendar }: { st: CalendarStatus; o
       <Note msg={msg} />
       {asking && <ConfirmDialog title="Disconnect Google Calendar?" body="Pond forgets your events and stops agents from seeing them."
         confirm="Disconnect" danger busy={busy} onConfirm={disconnect} onClose={() => setAsking(false)} />}
+    </div>
+  );
+}
+
+/** Release 3.10 Task 11 (owners): Drive, for the files Pond's agents make. Asked by incremental consent: with a
+ * calendar connection, Google adds Drive to it; with none, Connect asks for the calendar and Drive together. */
+function DriveCard({ st, drive }: { st: CalendarStatus; drive: NonNullable<CalendarStatus["drive"]> }) {
+  const [busy, setBusy] = useState(false);
+  const [msg, setMsg] = useState<Msg>(null);
+  async function connect() {
+    setBusy(true);
+    setMsg(null);
+    try {
+      const { url } = await calendarApi.connect(true);
+      if (!/^https:\/\//i.test(url)) throw new Error("not https");
+      location.assign(url);
+    } catch (e) { setMsg({ text: errorText(e, "Couldn't start Connect. Try again."), error: true }); setBusy(false); }
+  }
+  const ended = drive.status === "reconnect";
+  const word = !st.connected ? "Connect" : ended ? "Connect again" : DRIVE_CONNECT;
+  return (
+    <div className="card">
+      <div className="card-head"><h2>Drive</h2>
+        {drive.connected ? <span className="pill pill-ok vault-pill"><i aria-hidden />Connected</span>
+          : ended ? <span className="pill pill-warn vault-pill"><i aria-hidden />Connect again</span>
+          : <span className="pill pill-idle vault-pill"><i aria-hidden />Not connected</span>}</div>
+      <p className="muted small">{DRIVE_ROW}</p>
+      <p className="small">{driveLine(drive)}</p>
+      {!st.connected && <p className="small muted">Connect asks Google for your calendar and Drive together.</p>}
+      {!drive.connected && <div className="row">
+        <button className="primary" disabled={busy || !st.app_configured} onClick={connect}>{word}</button>
+      </div>}
+      <Note msg={msg} />
     </div>
   );
 }

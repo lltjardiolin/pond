@@ -10,7 +10,11 @@ emailed only when asked), GET /calendars and PUT /calendars (which of their Goog
 
 Release 3.8 Task 3: GET /agents and PUT /agents/{integration_id}/{profile_key} (owner only): which main agents may see
 the owner's own calendar (calendar_agent_access). An agent hosted outside Pond (runtime webhook) is switched on only
-with confirm: its events leave this server."""
+with confirm: its events leave this server.
+
+Release 3.10 Task 8: Settings → Google (the section id stays `calendar`). The status carries Drive for
+owners (`drive: {connected, status}`; members see no Drive state), and Connect takes an optional
+`{"drive": true}` (owners only) that asks Drive by incremental consent."""
 import logging
 import secrets as pysecrets
 from datetime import date, time, timedelta
@@ -32,8 +36,9 @@ log = logging.getLogger("uacc.calendar")
 router = APIRouter(prefix="/api/v2/calendar")
 NO_APP = "Calendar is not set up yet: an owner adds Pond's Google app first."
 DONE = "/#calendar?connected=1"
+DONE_DRIVE = "/#calendar?connected=1&drive=1"  # Release 3.10 Task 12: the connection holds Drive too
 ADD_DELETED = "This event was added before and then deleted in Google. Tap Add to calendar again to add it anew."
-RECONNECT_ALL = "Pond's Google app was replaced: everyone must tap Connect again in Settings → Calendar."
+RECONNECT_ALL = "Pond's Google app was replaced: everyone must tap Connect again in Settings → Google."
 
 
 def _error_url(code: str) -> str:
@@ -50,10 +55,15 @@ async def status(request: Request, principal: Principal = Depends(signed_in)):
     async with request.app.state.pool.connection() as conn:
         client_id = await calendar_google.app_client_id(conn)
         row = await (await conn.execute(
-            "select google_email, status, calendar_ids, last_synced_at from calendar_connections where user_id = %s",
+            "select google_email, status, calendar_ids, last_synced_at, scopes from calendar_connections "
+            "where user_id = %s",
             (principal.user_id,))).fetchone()
     is_owner = principal.role == "owner"
-    return {"app_configured": client_id is not None, "connected": row is not None,
+    drive = {}
+    if is_owner:
+        has = row is not None and calendar_google.DRIVE_SCOPE in (row["scopes"] or [])
+        drive = {"drive": {"connected": has and row["status"] == "ok", "status": row["status"] if has else None}}
+    return {**drive, "app_configured": client_id is not None, "connected": row is not None,
             "status": row["status"] if row else None, "google_email": row["google_email"] if row else None,
             "calendars": list(row["calendar_ids"]) if row else [],
             "last_synced_at": row["last_synced_at"].isoformat() if row and row["last_synced_at"] else None,
@@ -84,8 +94,13 @@ async def set_google_app(body: GoogleApp, request: Request, principal: Principal
             **({"message": RECONNECT_ALL} if marked else {})}
 
 
+class ConnectIn(BaseModel):
+    drive: bool = False
+
+
 @router.post("/google/connect")
-async def connect(request: Request, response: Response, principal: Principal = Depends(signed_in)):
+async def connect(request: Request, response: Response, body: ConnectIn | None = None,
+                  principal: Principal = Depends(signed_in)):
     """Google's consent URL, and the browser binding: a random value in an HttpOnly, Secure, SameSite=Lax cookie scoped
     to the callback path (Lax comes back on Google's top-level redirect; the state row keeps its hash). Pond is only
     served over https (the tailnet origin), so the cookie is always Secure."""
@@ -94,11 +109,14 @@ async def connect(request: Request, response: Response, principal: Principal = D
         viewer = await scope.viewer_for(conn, principal)
         if viewer.outside_hosted:
             raise HTTPException(403, "This sign-in cannot connect a calendar.")
+        drive = bool(body and body.drive)
+        if drive and principal.role != "owner":
+            raise HTTPException(403, "Only an owner saves files to Drive.")
         if await calendar_google.app_client_id(conn) is None:
             raise HTTPException(409, NO_APP)
         browser = pysecrets.token_urlsafe(32)
         url = await calendar_google.start_auth(conn, settings, principal.user_id, principal.device_id,
-                                               browser=browser)
+                                               browser=browser, drive=drive)
     response.set_cookie(calendar_google.BROWSER_COOKIE, browser, max_age=calendar_google.STATE_MINUTES * 60,
                         httponly=True, secure=True, samesite="lax",
                         path=calendar_google.CALLBACK_PATH)
@@ -125,14 +143,24 @@ async def callback(request: Request, state: str = "", code: str = "", error: str
                 return _redirect(_error_url("state"))
             return _redirect(_error_url("denied" if error == "access_denied" else "google"))
         try:
-            await calendar_google.finish_auth(conn, request.app.state.settings, state, code, browser=browser)
+            user_id = await calendar_google.finish_auth(conn, request.app.state.settings, state, code,
+                                                        browser=browser)
         except calendar_google.StateError:
             return _redirect(_error_url("state"))
         except calendar_google.GoogleError as exc:
             log.info("calendar connect failed: %s", exc.code)
             reason = {"forbidden": "scope", "unavailable": "unavailable"}.get(exc.code, "google")
+            if isinstance(exc, calendar_google.DriveNotGranted):
+                reason = "drive_scope"  # Release 3.10: the calendar was granted, only Drive was refused
             return _redirect(_error_url(reason))
-    return _redirect(DONE)
+        drive_on = await calendar_google.drive_connected(conn, user_id)
+    hook = calendar_google.on_drive_connected
+    if drive_on and hook is not None:
+        try:  # the deliveries waiting for Drive (Task 9); the connection stands whatever happens here
+            await hook(user_id)
+        except Exception as exc:  # noqa: BLE001 - logged by type only
+            log.warning("drive catch-up after connect failed: %s", type(exc).__name__)
+    return _redirect(DONE_DRIVE if drive_on else DONE)
 
 
 @router.delete("/connection")

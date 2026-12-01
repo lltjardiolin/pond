@@ -452,11 +452,13 @@ _TOOL_SERVERS: dict[int, tuple[set, dict]] = {}  # id(server) -> (running handle
 
 
 async def start_tools_server(ctx, path: str, budget: dict | None = None, *,
-                             allowed: frozenset | None = None) -> asyncio.AbstractServer:
+                             allowed: frozenset | None = None, max_steps: int = MAX_STEPS) -> asyncio.AbstractServer:
     """Unix socket for one turn: each line {"name", "args"} runs agent_tools.call_tool(ctx, ...) and gets one JSON
-    line back. Calls run one at a time so per-turn state and daily caps never race. At most MAX_STEPS tools run per
-    turn (the same bound as the API engines); later calls are refused unrun and `budget["capped"]` is set. With
-    `allowed`, a tool outside that set is refused unrun (the bridge never lists it, this enforces it)."""
+    line back. Calls run one at a time so per-turn state and daily caps never race (one lock for every connection
+    of the turn: Release 3.10 relies on it, so a Studio turn's run_command and deliver_file never overlap). At most
+    `max_steps` tools (MAX_STEPS, the same bound as the API engines; a Studio turn 12, Release 3.10) run per turn;
+    later calls are refused unrun and `budget["capped"]` is set. With `allowed`, a tool outside that set is refused
+    unrun (the bridge never lists it, this enforces it)."""
     from . import agent_tools
 
     lock = asyncio.Lock()
@@ -480,7 +482,7 @@ async def start_tools_server(ctx, path: str, budget: dict | None = None, *,
                             break
                         if allowed is not None and name not in allowed:
                             result = {"error": f"tool {name!r} is not available here"}
-                        elif budget["calls"] >= MAX_STEPS:
+                        elif budget["calls"] >= max_steps:
                             budget["capped"] = True
                             result = {"error": STEP_LIMIT}
                         else:
@@ -522,14 +524,15 @@ async def stop_tools_server(server: asyncio.AbstractServer) -> None:
 async def run_agent(model: str, system_prompt: str, history: list[dict], prompt: str, ctx, *,
                     oauth_token: str | None, toolset: str = "agent", allowed: frozenset | None = None,
                     timeout_s: float | None = None, images: list[Image] | tuple = (), live: bool = False,
-                    tool_names: frozenset | None = None):
+                    tool_names: frozenset | None = None, max_steps: int = MAX_STEPS):
     """One acting turn on the subscription: the CLI may call the app's tools (and only those) through the bridge.
     `toolset` names the set the bridge lists and `allowed` the set the socket runs (the Chat tab passes "chat" and
     agent_tools.CHAT_TOOLS); `timeout_s` defaults to TIMEOUT_S. `images` (Chat) go in a stream-json user message.
     `live` (the orchestrator, Release 3.6 Task 3): stream-json in and out with partial messages; the answer text goes to the
     turn's viewers as it is written (orch_runs.TextOut). Every stream-json run (live, or Chat with images) is
     checked event by event as it arrives (Watch) and killed on a breach. Cancelling the task kills the CLI's
-    process group. `tool_names` (Release 3.9, a Pond agent's turn) is the only part of `toolset` the bridge lists."""
+    process group. `tool_names` (Release 3.9, a Pond agent's turn) is the only part of `toolset` the bridge lists.
+    `max_steps` (Release 3.10): the turn's tool calls, 12 for a Studio turn (studio.MAX_STEPS)."""
     from .agent_loop import TurnResult, _stopped
     from .orch_runs import TextOut
 
@@ -538,7 +541,7 @@ async def run_agent(model: str, system_prompt: str, history: list[dict], prompt:
     budget = {"calls": 0, "capped": False}
     try:
         sock = str(Path(workdir) / "tools.sock")
-        server = await start_tools_server(ctx, sock, budget, allowed=allowed)
+        server = await start_tools_server(ctx, sock, budget, allowed=allowed, max_steps=max_steps)
         env = _token_env(_base_env() | {"UACC_TOOLS_SOCK": sock}, oauth_token, workdir)
         text = render_prompt(history, prompt)
         stream = live or bool(images)
@@ -560,5 +563,5 @@ async def run_agent(model: str, system_prompt: str, history: list[dict], prompt:
         return TurnResult("The model declined to answer this question.", "refusal", usage, ctx.steps)
     text = str(data.get("result") or "")
     if budget["capped"]:
-        return TurnResult(_stopped(text, MAX_STEPS), "max_steps", usage, ctx.steps)
+        return TurnResult(_stopped(text, max_steps), "max_steps", usage, ctx.steps)
     return TurnResult(text, data.get("stop_reason"), usage, ctx.steps)

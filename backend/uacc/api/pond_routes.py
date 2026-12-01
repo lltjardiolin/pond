@@ -11,6 +11,9 @@ Release 3.9 Task 3: the skills library (/api/v2/pond/skills, owner only): list, 
 saved), change, versions, restore, archive; and each owner's orchestrator skills (/api/v2/pond/orchestrator/skills).
 Pond's own build-an-agent skill is listed first and read-only. An agent's save, create and restore refuse a newly
 attached skill that is archived or gone (R9).
+Release 3.10 Task 1: the skills shipped with Pond (shipped_skills) are listed first and read-only (a change is a 409);
+an owner switches each orchestrator one on or off for their own orchestrator
+(/api/v2/pond/orchestrator/skills/shipped/{name}).
 
 Release 3.9 Task 5: the sandbox (/api/v2/pond/sandbox) and each agent's Files tab (/api/v2/pond/agents/{id}/files,
 owner only): list, download, upload (25 MB per file; a text file holding a key is refused), delete, and wipe
@@ -23,6 +26,7 @@ owner may follow or stop it. Refused before any row: 404 (no such agent or conve
 while the agent still answers."""
 import asyncio
 import logging
+import os
 from datetime import UTC, datetime, timedelta
 from typing import Literal
 from urllib.parse import quote
@@ -32,7 +36,8 @@ from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import Response, StreamingResponse
 from pydantic import BaseModel, Field
 
-from .. import agent_tools, audit, calendar, orch_runs, memvault, pond_agents, pond_turns, sandbox, scope, skills
+from .. import (agent_tools, audit, calendar, deliveries, drive_save, memvault, orch_runs, pond_agents, pond_turns,
+                sandbox, scope, shipped_skills, skills, studio)
 from ..auth import Principal
 from ..pond_agents import AgentConflict, AgentInvalid, AgentNotFound
 from ..registry import POND
@@ -45,7 +50,6 @@ log = logging.getLogger("uacc.api.pond")
 router = APIRouter(prefix="/api/v2/pond")
 NOT_FOUND = "No such agent."
 NO_SKILL = "No such skill."
-BUILTIN_READ_ONLY = f"{skills.BUILTIN} is Pond's own skill: it cannot be changed, restored or archived."
 IMPORT_BYTES = skills.ZIP_BYTES + 64 * 1024  # one zip plus the multipart framing
 _FAILURES = (AgentInvalid, AgentConflict, AgentNotFound, SkillInvalid, SkillConflict, SkillNotFound)
 MEMBER_FIELDS = ("id", "name", "description", "status", "model", "version")
@@ -89,11 +93,8 @@ def _fail(exc: Exception) -> HTTPException:
 
 
 async def _skill_names(conn, agents: list[dict]) -> dict[str, str]:
-    ids = sorted({s["skill_id"] for a in agents for s in a["skills"]})
-    if not ids:
-        return {}
-    rows = await (await conn.execute("select id, name from skills where id = any(%s::uuid[])", (ids,))).fetchall()
-    return {str(r["id"]): r["name"] for r in rows}
+    """{skill_id: name} of the agents' attached skills: a shipped one by its name, never cast to a uuid (3.10)."""
+    return await pond_agents.skill_names(conn, [s for a in agents for s in a["skills"]])
 
 
 def _member_out(a: dict, names: dict[str, str]) -> dict:
@@ -112,7 +113,30 @@ def _owner_out(a: dict, names: dict[str, str], grants: dict[str, str]) -> dict:
 
 async def _out(conn, principal: Principal, a: dict) -> dict:
     names = await _skill_names(conn, [a])
-    return _owner_out(a, names, await calendar.grants(conn, principal.user_id))
+    out = _owner_out(a, names, await calendar.grants(conn, principal.user_id))
+    # Release 3.10 Task 12 (owners only): outside text reached the agent's files (pond_workspace_marks), so its
+    # deliveries wait for the owner's tap until the files are wiped. A flag only, never the labels.
+    out["files_marked"] = bool(await sandbox.workspace_marks(conn, a["id"]))
+    # follow-up 2 (R1): its instructions, or a skill it runs, came partly from another agent (flags and names only)
+    out["instructions_from_agents"] = bool(sandbox.from_agents(a["outside_sources"]))
+    run = [s for s in await skills.resolve(conn, list(a["skills"])) if not s.get("missing")]  # the versions it runs
+    out["skills_from_agents"] = sorted({s["name"] for s in run if sandbox.from_agents(s.get("outside_sources"))})
+    # follow-up 3 (N4): what else keeps a sandbox agent's files waiting, whatever its files hold: the mark origins
+    # (email, Apollo, the calendar...) of its instructions and of each skill version it runs (a sandbox turn carries
+    # them: pond_turns._turn). Origins and skill names only.
+    in_sandbox = "sandbox" in (a["tools"] or [])
+    out["instructions_marked"] = _origin_names(a["outside_sources"]) if in_sandbox else []
+    out["skills_marked"] = [{"name": s["name"], "origins": o} for s in sorted(run, key=lambda s: s["name"])
+                            if in_sandbox and (o := _origin_names(s.get("outside_sources")))]
+    return out
+
+
+def _origin_names(marks) -> list[str]:
+    """A record's mark origins as plain origin names (email, apollo, calendar, brand), never whose; only those whose
+    label a turn carries is not clean (last round I-1: "sandbox" is the agent's own files, clean for its own turns,
+    so it never keeps the files waiting)."""
+    return sorted({o.split(":", 1)[0] for o in agent_tools.outside_origins(marks or [])
+                   if sandbox.outside_labels([f"skill:{o}"], "")})
 
 
 async def _deny_as_missing(pool, viewer: scope.Viewer, agent_id: UUID) -> None:
@@ -141,7 +165,9 @@ def _widening_needs_passkey(principal: Principal, before, after) -> None:
 
 
 async def _locked_current(conn, agent_id) -> dict:
-    """The agent with its row locked for this transaction (the store's writes lock it again)."""
+    """The agent with its row locked for this transaction (the store's writes lock it again). The writers' lock
+    first, as every store write takes them (final review I3: the other order deadlocks with set_status)."""
+    await pond_agents._limit_lock(conn)
     await conn.execute("select 1 from pond_agents where id = %s for update", (agent_id,))
     cur = await pond_agents.current(conn, agent_id)
     if cur is None:
@@ -162,8 +188,30 @@ async def list_agents(request: Request, principal: Principal = Depends(signed_in
             rows = [a for a in rows if a["status"] != "archived" and scope.agent_visible(viewer, POND, str(a["id"]))]
             names = await _skill_names(conn, rows)
             agents = [_member_out(a, names) for a in rows]
-    return {"agents": agents, "limit": {"used": used, "max": pond_agents.MAX_ACTIVE},
-            "sandbox": {"ready": await sandbox.ready()}}
+        # Release 3.10 Task 10: Add Studio, for owners only (a member never sees the Studio's state); the helper is
+        # asked once per request (fix round 1)
+        st = await sandbox.status() if viewer.is_owner else None
+        add = await studio.can_add(conn, st) if st is not None else None
+    out = {"agents": agents, "limit": {"used": used, "max": pond_agents.MAX_ACTIVE},
+           "sandbox": {"ready": bool(st["ready"]) if st is not None else await sandbox.ready()}}
+    if st is not None:
+        out["studio"] = {"ready": bool(st.get("ready") and st.get("studio")), "can_add": add["show"],
+                         "words": add["words"]}
+    return out
+
+
+@router.post("/studio", status_code=201)
+async def add_studio(request: Request, principal: Principal = Depends(owner)):
+    """Release 3.10 Task 10: Add Studio (one tap, no card): the Studio agent made by studio.add; 409 in can_add's
+    words when it may not be added."""
+    state = request.app.state
+    try:
+        async with state.pool.connection() as conn:
+            a = await studio.add(conn, principal.user_id, state.registry)
+            out = await _out(conn, principal, a)
+    except _FAILURES as exc:
+        raise _fail(exc) from None
+    return {"agent": out}
 
 
 @router.get("/agents/{agent_id}")
@@ -239,11 +287,15 @@ async def change_agent(agent_id: UUID, body: AgentChange, request: Request, prin
             raw = {**{f: cur[f] for f in pond_agents.FIELDS}, **body.model_dump(exclude_unset=True)}
             raw.pop("base_version", None)
             fields = pond_agents.check_fields(
-                raw, taken_names=await pond_agents.taken_names(conn, state.registry, except_id=agent_id))
+                raw, taken_names=await pond_agents.taken_names(conn, state.registry, except_id=agent_id,
+                                                               allow_name=pond_agents.kept_name(cur)),
+                allow_name=pond_agents.kept_name(cur))
             await skills.check_attachable(conn, fields["skills"], already=cur["skills"])  # R9: new ones only
             _widening_needs_passkey(principal, cur["tools"], fields["tools"])
+            # follow-up 2 (R1): a save of the instructions themselves makes them the owner's own
             a = await pond_agents.save_version(conn, agent_id, principal.user_id, fields,
-                                               base_version=body.base_version, via="screen")
+                                               base_version=body.base_version, via="screen",
+                                               own="instructions" in body.model_fields_set)
             await _set_calendar(conn, principal, agent_id, cur["tools"], a["tools"])
             out = await _out(conn, principal, a)
     except _FAILURES as exc:
@@ -336,10 +388,14 @@ class LokiSkillsIn(BaseModel):
     skills: list[dict]
 
 
+class OnIn(BaseModel):
+    on: bool
+
+
 def _skill_id(ref: str) -> UUID:
-    """A skill's uuid from the path; the built-in is read-only (409), anything else unknown (404)."""
-    if ref == skills.BUILTIN:
-        raise HTTPException(409, BUILTIN_READ_ONLY)
+    """A skill's uuid from the path; a skill shipped with Pond is read-only (409), anything else unknown (404)."""
+    if ref == skills.BUILTIN or skills.is_shipped(ref):
+        raise HTTPException(409, skills.SHIPPED_READ_ONLY)
     try:
         return UUID(ref)
     except ValueError:
@@ -347,23 +403,29 @@ def _skill_id(ref: str) -> UUID:
 
 
 def _skill_out(s: dict) -> dict:
-    return {k: s.get(k) for k in ("id", "name", "version", "description", "body", "files", "outside_sources",
-                                  "archived_at", "change_note", "changed_at", "builtin")}
+    out = {k: s.get(k) for k in ("id", "name", "version", "description", "body", "files", "outside_sources",
+                                 "archived_at", "change_note", "changed_at", "builtin")}
+    out["shipped"] = bool(s.get("shipped"))
+    if out["shipped"]:
+        out.update({k: s[k] for k in ("badge", "attribution", "license", "for")})
+    return out
 
 
 @router.get("/skills")
 async def list_skills(request: Request, principal: Principal = Depends(owner)):
     async with request.app.state.pool.connection() as conn:
-        rows = await skills.listing(conn)
+        rows = await skills.listing(conn, viewer_id=principal.user_id)
         used = await skills.live_count(conn)
     return {"skills": rows, "limit": {"used": used, "max": skills.MAX_SKILLS}}
 
 
 @router.get("/skills/{skill_ref}")
 async def get_skill(skill_ref: str, request: Request, principal: Principal = Depends(owner)):
-    """One skill with its steps and files: a uuid, or build-an-agent for Pond's own."""
+    """One skill with its steps and files: a uuid, or the name of a skill shipped with Pond (read-only)."""
     if skill_ref == skills.BUILTIN:
         return {"skill": _skill_out(skills.builtin())}
+    if skills.is_shipped(skill_ref):
+        return {"skill": _skill_out(skills.shipped_row(shipped_skills.all_shipped()[skill_ref]))}
     try:
         skill_id = UUID(skill_ref)
     except ValueError:
@@ -435,8 +497,12 @@ async def change_skill(skill_id: str, body: SkillChange, request: Request, princ
                 raise SkillNotFound("no such skill")
             raw = {**{f: cur[f] for f in skills.FIELDS}, **body.model_dump(exclude_unset=True)}
             raw.pop("base_version", None)
+            # follow-up 2 (R1): a save of the skill's steps makes it the owner's own; follow-up 3 (N6): with its files
+            # too when it has any (a card may have written them)
+            sent = body.model_fields_set
             s = await skills.save_version(conn, sid, principal.user_id, skills.check_fields(raw),
-                                          base_version=body.base_version, via="screen")
+                                          base_version=body.base_version, via="screen",
+                                          own="body" in sent and (not cur["files"] or "files" in sent))
     except _FAILURES as exc:
         raise _fail(exc) from None
     return {"skill": _skill_out(s)}
@@ -478,12 +544,14 @@ async def archive_skill(skill_id: str, body: ArchiveIn, request: Request, princi
 
 def _attached_out(s: dict) -> dict:
     return {"skill_id": s["skill_id"], "name": s["name"], "version": s["version"], "pin": s["pin"],
-            "description": s["description"], "missing": s["missing"], "builtin": s.get("builtin", False)}
+            "description": s["description"], "missing": s["missing"], "builtin": s.get("builtin", False),
+            "shipped": bool(s.get("shipped"))}
 
 
 @router.get("/orchestrator/skills")
 async def get_loki_skills(request: Request, principal: Principal = Depends(owner)):
-    """The owner's own orchestrator skills: build-an-agent first (always on), then the ones attached."""
+    """The owner's own orchestrator skills: build-an-agent first (always on), the shipped ones switched on, then the
+    ones attached."""
     async with request.app.state.pool.connection() as conn:
         rows = await skills.loki_skills(conn, principal.user_id)
     return {"skills": [_attached_out(s) for s in rows]}
@@ -498,6 +566,18 @@ async def put_loki_skills(body: LokiSkillsIn, request: Request, principal: Princ
     except _FAILURES as exc:
         raise _fail(exc) from None
     return {"skills": [_attached_out(s) for s in rows]}
+
+
+@router.put("/orchestrator/skills/shipped/{name}")
+async def put_loki_shipped(name: str, body: OnIn, request: Request, principal: Principal = Depends(owner)):
+    """Release 3.10: switch a skill shipped with Pond on or off for the owner's own orchestrator (build-an-agent is
+    always on)."""
+    try:
+        async with request.app.state.pool.connection() as conn, conn.transaction():
+            await skills.set_loki_shipped(conn, principal.user_id, name, body.on, principal.user_id)
+    except _FAILURES as exc:
+        raise _fail(exc) from None
+    return {"ok": True}
 
 
 # --- the sandbox and the Files tab (Task 5) ------------------------------------------------------------------------
@@ -692,10 +772,197 @@ async def wipe_files(agent_id: UUID, request: Request, principal: Principal = De
 
     async def work():
         await _files_agent(request, agent_id)
-        await sandbox.wipe(agent_id)
+        # Task 7: no outside text is left in its files. Task 9: under the workspace lock, so a delivery being
+        # recorded either finishes first (with the marks it read) or opens its file after the wipe
+        async with request.app.state.pool.connection() as conn, conn.transaction():
+            await sandbox.lock_workspace(conn, agent_id)
+            await sandbox.wipe(agent_id)
+            await sandbox.clear_workspace_marks(conn, agent_id)
     await _audited(request, principal, "sandbox.wipe", agent_id, {}, work)
     await _audit_done(request, principal, "sandbox.wipe", agent_id, {})
     return {"wiped": True}
+
+
+# --- Release 3.10 Task 7: the files an agent handed over, and the inline preview ---------------------------------
+
+NO_DELIVERY = "No such file."
+
+
+async def _first(gen) -> bytes:
+    """The stream's first chunk, so a refusal (the file changed, or the sandbox refused) is an HTTP answer before
+    any byte is sent: 409 in plain words, 503 without a sandbox."""
+    try:
+        return await gen.__anext__()
+    except StopAsyncIteration:
+        return b""
+    except deliveries.FileChanged as exc:
+        raise HTTPException(409, {"message": exc.words}) from None
+    except sandbox.SandboxError as exc:
+        raise _sandbox_fail(exc) from None
+
+
+async def _chain(first: bytes, gen):
+    if first:
+        yield first
+    async for chunk in gen:
+        yield chunk
+
+
+@router.get("/agents/{agent_id}/deliveries")
+async def list_deliveries(agent_id: UUID, request: Request, principal: Principal = Depends(owner)):
+    """{deliveries: [...], drive}: the agent's newest 50 handed-over files; the Drive link and Save only on the
+    viewer's own (deliveries.listing). `drive` (Task 12): the viewer's Drive, "ok", "connect" or "reconnect", so a
+    waiting row says what Drive needs."""
+    async with request.app.state.pool.connection() as conn:
+        if await pond_agents.current(conn, agent_id) is None:
+            raise HTTPException(404, NOT_FOUND)
+        return {"deliveries": await deliveries.listing(conn, agent_id, principal.user_id),
+                "drive": await deliveries.drive_state(conn, principal.user_id)}
+
+
+@router.get("/deliveries/{delivery_id}/download")
+async def download_delivery(delivery_id: UUID, request: Request, principal: Principal = Depends(owner)):
+    """The delivered file, read again from the agent's sandbox; refused (409) when it changed since it was handed
+    over. Named from its sanitised title, never the agent's path."""
+    async with request.app.state.pool.connection() as conn:
+        row = await deliveries.get_owned(conn, delivery_id, principal.user_id)
+    if row is None:
+        raise HTTPException(404, NO_DELIVERY)
+    agent_id = UUID(row["agent_id"])
+    gen = deliveries.stream(agent_id, row["path"], row["sha256"])
+    first = await _first(gen)
+    detail = {"path": row["path"][:300], "bytes": row["size"], "delivery_id": row["id"]}
+    try:
+        await _audit_files(request, principal, "sandbox.download", agent_id, detail)
+    except BaseException:
+        await gen.aclose()
+        raise
+    name = deliveries.file_name(row["title"], row["kind"])
+    ascii_name = "".join(c if c.isascii() else "_" for c in name)
+
+    async def body():
+        try:
+            async for chunk in _chain(first, gen):
+                yield chunk
+        except deliveries.FileChanged as exc:  # the last bytes were held back: the download ends cut, never whole
+            log.warning("delivery %s: the file changed while it was downloaded", row["id"])
+            await _audit_refusal(request, principal, "sandbox.download", agent_id,
+                                 {**detail, "error": f"changed_{exc.when}"}, "failed")
+            raise
+    # no Content-Length: a download cut short by a changed file can never look complete
+    return StreamingResponse(body(), media_type="application/octet-stream",
+                             headers={"content-disposition": f"attachment; filename=\"{ascii_name}\"; "
+                                                             f"filename*=UTF-8''{quote(name, safe='')}",
+                                      "x-content-type-options": "nosniff"})
+
+
+@router.post("/deliveries/{delivery_id}/save", status_code=202)
+async def save_delivery(delivery_id: UUID, request: Request, principal: Principal = Depends(owner)):
+    """Task 9: the owner's tap, Save to Google Drive (a marked delivery, or one whose save failed): 202 {status:
+    "saving"}, saved in the background. Only the delivery's own owner (another's is a 404); 409 when it is saved
+    already or Drive is not connected."""
+    async with request.app.state.pool.connection() as conn:
+        row = await deliveries.get_owned(conn, delivery_id, principal.user_id)
+        if row is None or not row["mine"]:
+            raise HTTPException(404, NO_DELIVERY)
+        if row["status"] == "saved":
+            raise HTTPException(409, {"message": drive_save.ALREADY})
+        if row["status"] == "saving":
+            return {"status": "saving"}
+        if row["status"] == "failed" and not row["can_save"]:  # fix round 1: a retry cannot fix it
+            raise HTTPException(409, {"message": row["error"] or drive_save.GONE})
+        state = await deliveries.drive_state(conn, principal.user_id)
+    if state != "ok":
+        raise HTTPException(409, {"message": drive_save.RECONNECT if state == "reconnect" else drive_save.CONNECT})
+    out = await drive_save.start(delivery_id, actor=principal.user_id)
+    if out.get("waits"):  # Drive went away between the check and the claim
+        raise HTTPException(409, {"message": out["waits"]})
+    if out["status"] == "saved":
+        raise HTTPException(409, {"message": drive_save.ALREADY})
+    return {"status": "saving"}
+
+
+@router.get("/agents/{agent_id}/files/preview")
+async def preview_file(agent_id: UUID, path: str, request: Request, delivery: UUID | None = None,
+                       principal: Principal = Depends(owner)):
+    """A PDF or a video of the agent's files, inline with its own media type: only a .pdf that starts with %PDF- or
+    an .mp4 with ftyp at byte 4; anything else is 415 (download it instead). With `delivery` (Task 12 fix round 1):
+    that delivery of this agent and path, checked against its SHA-256 as Download is (409 when the file changed), so
+    a changed file is never shown as the one delivered."""
+    _no_key_in(path)
+    sha256 = None
+    if delivery is not None:
+        async with request.app.state.pool.connection() as conn:
+            row = await deliveries.get_owned(conn, delivery, principal.user_id)
+        if row is None or row["agent_id"] != str(agent_id) or row["path"] != path:
+            raise HTTPException(404, NO_DELIVERY)
+        sha256 = row["sha256"]
+    ext = "." + path.rsplit(".", 1)[-1].lower() if "." in path else ""
+    if ext not in deliveries.PREVIEW_TYPES:
+        raise HTTPException(415, {"message": deliveries.PREVIEW_ONLY})
+    media_type, kind = deliveries.PREVIEW_TYPES[ext]
+    try:
+        await _files_agent(request, agent_id)
+    except sandbox.SandboxError as exc:
+        raise _sandbox_fail(exc) from None
+    magic, at = deliveries.KINDS[kind][1], deliveries.MAGIC_AT.get(kind, 0)
+    ranged = request.headers.get("range")
+    if ranged is not None:
+        out = await _preview_range(request, principal, agent_id, path, sha256, ranged, media_type, magic, at)
+        if out is not None:
+            return out
+    gen = deliveries.stream(agent_id, path, sha256)
+    first = await _first(gen)
+    if first[at:at + len(magic)] != magic:
+        await gen.aclose()
+        raise HTTPException(415, {"message": deliveries.PREVIEW_ONLY})
+    await _audit_files(request, principal, "sandbox.download", agent_id, {"path": path[:300], "via": "preview"})
+    return StreamingResponse(_chain(first, gen), media_type=media_type,
+                             headers={"content-disposition": "inline", "x-content-type-options": "nosniff",
+                                      "accept-ranges": "bytes"})
+
+
+NO_SUCH_PART = "That part of the file is not there."
+
+
+async def _preview_range(request: Request, principal: Principal, agent_id: UUID, path: str, sha256: str | None,
+                         header: str, media_type: str, magic: bytes, at: int) -> StreamingResponse | None:
+    """Final review I1: one byte range of a preview (iOS Safari plays a video only from 206 answers): 206 with
+    Content-Range, Content-Length and Accept-Ranges, read with os.pread on the helper's descriptor. The helper hashes
+    the file as it opens it, so the delivery's SHA-256 is checked before any byte, once per request (409 when it
+    changed). Several ranges, a malformed one or one past the end: 416. None when the header is not a bytes range
+    (the whole file is served)."""
+    try:
+        opened = await deliveries.open_checked(agent_id, path, sha256)
+    except deliveries.FileChanged as exc:
+        raise HTTPException(409, {"message": exc.words}) from None
+    except sandbox.SandboxError as exc:
+        raise _sandbox_fail(exc) from None
+    try:
+        first_bytes = await deliveries.head(opened, at + len(magic))
+        if first_bytes[at:at + len(magic)] != magic:
+            raise HTTPException(415, {"message": deliveries.PREVIEW_ONLY})
+        try:
+            span = deliveries.parse_range(header, opened.size)
+        except deliveries.BadRange:
+            raise HTTPException(416, {"message": NO_SUCH_PART},
+                                headers={"content-range": f"bytes */{opened.size}"}) from None
+        if span is not None:
+            await _audit_files(request, principal, "sandbox.download", agent_id,
+                               {"path": path[:300], "via": "preview", "range": f"{span[0]}-{span[1]}"})
+    except BaseException:
+        os.close(opened.fd)
+        raise
+    if span is None:
+        os.close(opened.fd)
+        return None
+    first, last = span
+    gen = deliveries.read_range(opened, first, last)
+    head = await _first(gen)  # started, so the generator's own finally closes the descriptor from here on
+    return StreamingResponse(
+        _chain(head, gen), status_code=206, media_type=media_type,
+        headers={"content-range": f"bytes {first}-{last}/{opened.size}", "content-length": str(last - first + 1),
+                 "accept-ranges": "bytes", "content-disposition": "inline", "x-content-type-options": "nosniff"})
 
 
 # --- Release 3.9 Task 6: the Talk box ---------------------------------------------------------------------------

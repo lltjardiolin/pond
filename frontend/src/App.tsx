@@ -30,6 +30,7 @@ import SignIn from "./screens/SignIn";
 import { orchName } from "./orchestrator.ts";
 import Calendar, { type CalendarNotice } from "./screens/Calendar";
 import { connectErrorText } from "./calendarText";
+import { connectedText } from "./studioText";
 import { TextIcon } from "./icons";
 
 type Tab = "mission" | "calendar" | "week" | "agents" | "sessions" | "orchestrator" | "documents" | "chat" | "decisions" | "mail" | "leads" | "ideas" | "tasks" | "inbox" | "settings";
@@ -103,10 +104,13 @@ export default function App() {
   const [boardFocus, setBoardFocus] = useState<BoardFocus | null>(null);
   // Release 3.9: the Pond agent page open on the Agents tab (#agents?pond=<id>; Back closes it).
   const [pondOpen, setPondOpen] = useState<string | null>(null);
+  // Release 3.10 Task 12: a file notice opens the page on its Files tab at that delivery (#agents?pond=<id>&tab=files).
+  const [pondFiles, setPondFiles] = useState<{ delivery: string | null; n: number } | null>(null);
   // Whether the open page was opened from the board in this tab: "‹ Agents" then goes back instead of adding an entry.
   const pondFromBoard = useRef(false);
   const [section, setSection] = useState<SettingsSection>("account");
-  // Release 3.8: Google's redirect back (#calendar?connected=1 or ?calendar_error=<code>), read once.
+  // Release 3.8: Google's redirect back (#calendar?connected=1 or ?calendar_error=<code>), read once. Release 3.10:
+  // `drive_scope` is a Drive refusal (the calendar was granted), `scope` a calendar one, so the words never mix them up.
   const [calNotice, setCalNotice] = useState<CalendarNotice | null>(null);
   // A tab switch or a hash navigation waiting on "discard your changes?".
   // Release 3.6.2: `reload` is the update bar's Update (iOS home-screen apps never fire beforeunload, so it asks here).
@@ -170,9 +174,11 @@ export default function App() {
         setOrchLink({ thread: p("thread"), card: p("card"), task: p("task"), memory: p("memory"),
           reminders: params.get("panel") === "reminders" || undefined, n: Date.now() });
       }
-      if (t === "calendar" && params.get("connected") === "1") setCalNotice({ text: "Google Calendar is connected." });
+      if (t === "calendar" && params.get("connected") === "1") setCalNotice({ text: connectedText(params.get("drive") === "1") });
       else if (t === "calendar" && params.get("calendar_error")) {
-        setCalNotice({ text: connectErrorText(params.get("calendar_error") ?? ""), error: true });
+        const code = params.get("calendar_error") ?? "";
+        // Release 3.10 Task 12: a Drive refusal lands here, where there is no Drive button: it offers Settings → Google
+        setCalNotice({ text: connectErrorText(code), error: true, settings: code === "drive_scope" || undefined });
       }
       if (t === "agents" && p("session")) { setFocus(p("session")!); next = "sessions"; }
       // #agents?item=<task>&n=<n>: the board opens that item's stages (catch me up, Overview, the orchestrator's note).
@@ -184,7 +190,9 @@ export default function App() {
       const pond = t === "agents" ? p("pond") ?? null : null;
       if (t === "agents") setPondOpen(pond);
       if (pond === null) pondFromBoard.current = false;
-      const keep = pond !== null && [...params.keys()].length === 1;
+      const files = pond !== null && params.get("tab") === "files";
+      setPondFiles(files ? { delivery: p("delivery") ?? null, n: Date.now() } : null);
+      const keep = pond !== null && [...params.keys()].every((k) => k === "pond" || (files && (k === "tab" || k === "delivery")));
       const sec = (params.get("section") || undefined) as SettingsSection | undefined;
       if (t === "settings" && sec && SECTIONS.includes(sec)) setSection(sec);
       if (!keep && ([...params.keys()].length || next !== t)) history.replaceState(null, "", `${location.pathname}${location.search}#${next}`);
@@ -321,7 +329,7 @@ export default function App() {
           openCard={(id) => { setOrchLink({ card: id, n: Date.now() }); go("orchestrator"); }}
           openThread={openThread} openDoc={(id) => { location.hash = `documents?doc=${id}`; }} />}
         {tab === "agents" && <Agents integrations={integrations} reload={loadIntegrations} isOwner={ownerView} outsideHosted={!!auth.outside_hosted} focus={boardFocus} clearFocus={clearBoardFocus}
-          pondOpen={pondOpen} openPond={(id) => {
+          pondOpen={pondOpen} pondFiles={pondFiles} openPond={(id) => {
             if (id) { pondFromBoard.current = true; location.hash = `agents?pond=${id}`; }
             else if (pondFromBoard.current) history.back();  // the board is the entry before: no new entry
             else location.hash = "agents";
@@ -347,9 +355,13 @@ export default function App() {
             else if (isUuid(c.document_id)) location.hash = `documents?doc=${c.document_id}`;
           }} />}
         {tab === "tasks" && <Tasks integrations={integrations} openSession={(id) => { setFocus(id); go("sessions"); }} />}
-        {tab === "inbox" && <Inbox onRead={loadIntegrations}
+        {tab === "inbox" && <Inbox onRead={loadIntegrations} isOwner={ownerView}
           onOpen={(link) => {
-            if (link.mail_thread && isThreadKey(link.mail_thread)) { setOpenMail(link.mail_thread); go("mail"); }
+            // Release 3.10 Task 12: a file notice opens the agent's Files tab at that delivery
+            if (link.pond && isUuid(link.pond)) {
+              location.hash = `agents?pond=${link.pond}&tab=files${isUuid(link.delivery) ? `&delivery=${link.delivery}` : ""}`;
+            }
+            else if (link.mail_thread && isThreadKey(link.mail_thread)) { setOpenMail(link.mail_thread); go("mail"); }
             else if (link.card_id || link.thread_id) { setOrchLink({ card: link.card_id, thread: link.thread_id, n: Date.now() }); go("orchestrator"); }
             else if (link.task_id) go("tasks");
             else if (link.session_id) { setFocus(link.session_id); go("sessions"); }

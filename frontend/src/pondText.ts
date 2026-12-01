@@ -7,7 +7,7 @@ import { localDay, localTime } from "./localtime.ts";
 import { orchName, orchTag } from "./orchestrator.ts";
 
 /** Words the app never shows (spec: "the owner never needs to know the words"). */
-export const BANNED = ["system prompt", "container", "toolset", "MCP"];
+export const BANNED = ["system prompt", "container", "toolset", "MCP", "image", "scope", "OAuth", "pptxgenjs", "Remotion"];
 
 export const emptyAgents = () => `No agents yet. Tell ${orchName()} what you need, or tap New agent.`;
 export const NOT_SET_UP = "Sandbox not set up yet";
@@ -26,6 +26,8 @@ export const GROUPS: { id: string; label: string; hint: string }[] = [
   { id: "calendar", label: "Calendar", hint: "Sees your calendar. Turning it on asks for your passkey." },
   { id: "apollo", label: "Apollo lookups", hint: "Looks people and companies up with your Apollo key, within its daily limit. Only when you talk to it here." },
   { id: "sandbox", label: "Sandbox", hint: "Its own sealed computer for commands and files. It cannot reach the internet, Pond's data or another agent." },
+  // Release 3.10: the spec's hint (decision 6). It implies Sandbox; at most 3 agents have it.
+  { id: "studio", label: "Studio", hint: "Makes real files in its sandbox: decks (.pptx), documents (.docx), PDFs and videos (.mp4), and hands them to you to save to Google Drive." },
 ];
 
 /** The model picker: claude_code.MODELS, the same order (scripts/check-pond.ts compares it with the backend's list).
@@ -52,8 +54,8 @@ export function versionLine(v: { version: number; changed_by_name: string | null
 const NAME_RE = /^[A-Za-z][A-Za-z0-9-]{1,39}$/;
 const NAME_RULE = "The name is one word of 2 to 40 letters, numbers and dashes, starting with a letter.";
 const NAME_PREFIXES = ["email", "apollo", "calendar", "sandbox"];
-/** The orchestrator's name and Chat tag (instance settings), the chat engines and Pond itself. */
-const reserved = () => [orchName().toLowerCase(), orchTag(), "orchestrator", "claude", "chatgpt", "pond"];
+/** The orchestrator's name and Chat tag (instance settings), the chat engines, Pond itself and the Studio. */
+const reserved = () => [orchName().toLowerCase(), orchTag(), "orchestrator", "claude", "chatgpt", "pond", "studio"];
 export const NAME_HINT = "One word: letters, numbers and dashes. People tag it as @name in Chat.";
 
 /** What is wrong with a name, in the server's words, or null. `taken`: lower-case names already in use. */
@@ -158,6 +160,8 @@ export const WORDS = {
   working: "Working…",
   stop: "Stop",
   emptyTalk: "Nothing said yet. Ask it something to start.",
+  // Release 3.10 Task 12: the same rule as a delivery's mark (its own sandbox is not outside content)
+  talkMarked: "It read outside content for this answer (email, the calendar, Apollo, a brand answer or another agent's words).",
   archivedBanner: "Archived: it takes no new work and is hidden from the board. Its history and files are kept.",
   archivedEdit: "Bring this agent back to change it.",
   archivedTalk: "Archived: bring it back to talk.",
@@ -313,9 +317,10 @@ const CARRIER_WORDS: Record<string, string> = {
 };
 function labelWords(label: string): string {
   const parts = label.trim().toLowerCase().split(":");
-  const at = parts.findIndex((x) => ORIGIN_WORDS.some(([o]) => x.startsWith(o)));
+  // follow-up 3 (N7): whole parts only ("agent:emailer" is not an email), as agent_tools._label_origins
+  const at = parts.findIndex((x) => ORIGIN_WORDS.some(([o]) => x === o));
   if (at < 0) return CARRIER_WORDS[parts[0]] ?? "text read in this run";
-  const origin = ORIGIN_WORDS.find(([o]) => parts[at].startsWith(o))![1];
+  const origin = ORIGIN_WORDS.find(([o]) => parts[at] === o)![1];
   const via = parts.slice(0, at).map((c) => CARRIER_WORDS[c] ?? "text read in this run");
   return via.length ? `${origin} (${[...new Set(via)].join(", ")})` : origin;
 }

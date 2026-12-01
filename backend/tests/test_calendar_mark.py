@@ -75,14 +75,15 @@ def test_marks_and_hosted_rule_split():
     assert agent_tools.hosted_origins(["calendar", "apollo", "email"]) == ["apollo", "email"]
     assert agent_tools.hosted_origins(["calendar"]) == []
     assert agent_tools.OUTSIDE_TAINTS == ("email", "apollo", "sandbox")  # Release 3.9: a sandbox is outside text
-    assert agent_tools.MARK_ORIGINS == ("email", "apollo", "calendar", "sandbox")
+    # Release 3.10 Task 4: a venture agent's brand answer is a mark origin too (not an outside-hosted one)
+    assert agent_tools.MARK_ORIGINS == ("email", "apollo", "calendar", "sandbox", "brand")
     assert agent_tools.CALENDAR_TAINT == "calendar"
     # the email/Apollo rule is exactly as before
     assert agent_tools.outside_taint(["history:email", "chat:apollo", "evidence", "history"]) == [
         "history:email", "chat:apollo"]
     assert agent_tools.describe_outside(["history:calendar"]) == (
         "text from earlier in this conversation, written after reading the calendar")
-    assert calendar_refusal_text("Wren") == "Wren can't see your calendar. Turn it on in Settings → Calendar or ask me to."
+    assert calendar_refusal_text("Wren") == "Wren can't see your calendar. Turn it on in Settings → Google or ask me to."
 
 
 def test_later_turns_inherit_the_calendar_mark():
@@ -773,3 +774,26 @@ async def test_weekly_taint_detail_stores_calendar_marks_in_words(app, ctx, seco
     detail = await weekly._taint_detail(wctx)
     assert detail == ["Remy", "your calendar", "Owner Two's calendar (a document)"], detail
     assert not any(str(me) in d or str(other) in d for d in detail)
+
+
+@pytest.mark.parametrize("label", ["agent:brandon", "agent:emailer", "session:apollonia", "agent:sandboxer",
+                                   "tracker:calendary", "agent:calendar-bot", "document:emails"])
+def test_a_name_that_starts_like_an_origin_is_not_one(label):
+    """Follow-up 3, N7: origins match whole ':'-parts, so an agent called Brandon or Emailer is not "brand" or
+    "email"."""
+    assert agent_tools._label_origins(label) == set()
+    assert agent_tools.outside_origins([label]) == []
+    assert agent_tools._outside_origin(label) is None
+    assert agent_tools.qualify([label], "11111111-2222-3333-4444-555555555555") == [label]
+
+
+@pytest.mark.parametrize("label,origins", [
+    ("email", {"email"}), ("email:thread-1", {"email"}), ("history:email", {"email"}),
+    ("instructions:email", {"email"}), ("history:apollo", {"apollo"}), ("document:apollo", {"apollo"}),
+    ("chat:calendar", {"calendar"}), ("calendar", {"calendar"}),
+    ("calendar:11111111-2222-3333-4444-555555555555", {"calendar:11111111-2222-3333-4444-555555555555"}),
+    ("idea:calendar:11111111-2222-3333-4444-555555555555", {"calendar:11111111-2222-3333-4444-555555555555"}),
+    ("sandbox", {"sandbox"}), ("history:sandbox", {"sandbox"}), ("brand", {"brand"}), ("brand:northwind", {"brand"}),
+    ("skill:brand", {"brand"}), ("instructions:history:email", {"email"}), (" Email ", {"email"})])
+def test_real_origin_labels_still_match(label, origins):
+    assert agent_tools._label_origins(label) == origins

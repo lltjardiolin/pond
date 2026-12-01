@@ -126,6 +126,7 @@ async def test_bridge_lists_only_tool_names(monkeypatch):
     monkeypatch.setenv("UACC_TOOL_NAMES", "")
     assert mcp_bridge._schemas() == []
     monkeypatch.delenv("UACC_TOOL_NAMES")
+    # Release 3.10 Task 7: deliver_file (the Studio group) is a tool now, so the bridge lists the whole set
     assert {s["name"] for s in mcp_bridge._schemas()} == agent_tools.TOOLSETS["pond"]
     env = claude_code.bridge_server("/tmp/x.sock", "pond", frozenset({"tracker", "remember"}))["env"]
     assert env["UACC_TOOLSET"] == "pond" and env["UACC_TOOL_NAMES"] == "remember,tracker"
@@ -160,12 +161,14 @@ async def test_saves_are_marked_and_leads_pending(app, signed_in, chaser, sandbo
     assert doc["source"] == "pond" and doc["untrusted"] is True and doc["outside_sources"] == ["sandbox"]
 
 
-async def test_save_document_still_chat_only_for_orchestrator(app, signed_in):
+async def test_pending_cards_still_chat_only_for_orchestrator(app, signed_in):
+    """Release 3.10 Task 2 (F1): the orchestrator saves Documents now (tests/test_skill_pack.py); the other Chat-only
+    tools stay."""
     ctx = agent_tools.TurnContext(pool=app.state.pool, registry=app.state.registry, hermes=None,
                                   user_id=signed_in["user_id"], device_id=signed_in["device_id"],
                                   thread_id=uuid.uuid4(), turn_id=uuid.uuid4(), evidence=Evidence())
-    r = await agent_tools.call_tool(ctx, "save_document", {"title": "x", "body": "y"})
-    assert r == {"error": "unknown tool 'save_document'"}
+    r = await agent_tools.call_tool(ctx, "pending_cards", {})
+    assert r == {"error": "unknown tool 'pending_cards'"}
 
 
 # --- calendar, Apollo, the sandbox -----------------------------------------------------------------------------------
@@ -383,11 +386,50 @@ async def test_history_and_marks_carry_to_next_turn(app, client, signed_in, chas
     assert second["thread_id"] == first["thread_id"]
     assert second["tainted_by"][:2] == ["agent:chaser", "history:sandbox"]
     one = (await client.get(f"{API}/{chaser['id']}/threads/{first['thread_id']}")).json()
-    assert [t["marked"] for t in one["turns"]] == [True, True]
+    # Release 3.10 Task 12: the agent's own sandbox is clean (sandbox.outside_labels), as for a delivery
+    assert [t["marked"] for t in one["turns"]] == [False, False]
     # a task's session key finds (or makes) its own thread
     keyed = await _turn(app, signed_in, chaser, via="pond_task", session_key="agent:main:uacc-x")
     again = await _turn(app, signed_in, chaser, via="pond_task", session_key="agent:main:uacc-x")
     assert keyed["thread_id"] == again["thread_id"] != first["thread_id"]
+
+
+@pytest.mark.parametrize("labels,marked", [
+    (["agent:chaser", "sandbox", "history:sandbox"], False),
+    (["agent:chaser", "session:agent:main:x"], True),
+    (["agent:chaser", "agent:other"], True),
+    (["agent:chaser", "history:email"], True),
+    (["agent:chaser", "brand:acme"], True),
+    (["agent:chaser", "tracker"], True),
+    (["agent:chaser", "something-new"], True)])
+async def test_talk_marked_uses_the_delivery_rule(app, client, signed_in, chaser, fake_claude, labels, marked):
+    """Release 3.10 Task 12: a turn shows as marked by sandbox.outside_labels (fail closed on a label it does not
+    know): a session-tainted turn, another agent's words or the tracker are marked; the agent's own sandbox is not."""
+    out = await _turn(app, signed_in, chaser)
+    async with app.state.pool.connection() as conn:
+        await conn.execute("update orchestrator_turns set tainted_by = %s where id = %s", (labels, out["turn_id"]))
+    one = (await client.get(f"{API}/{chaser['id']}/threads/{out['thread_id']}")).json()
+    assert [t["marked"] for t in one["turns"]] == [marked]
+
+
+async def test_talk_sandbox_turn_marked_while_files_carry_outside_text(app, client, signed_in, chaser, fake_claude):
+    """Task 12 fix round 1: a turn that read its sandbox is marked while outside text is in the agent's files (the
+    workspace mark, fail closed); a wipe clears it. A turn that never touched the sandbox stays unmarked."""
+    from uacc import sandbox as sbx
+    first = await _turn(app, signed_in, chaser)
+    second = await _turn(app, signed_in, chaser, prompt="And?", thread_id=uuid.UUID(first["thread_id"]))
+    async with app.state.pool.connection() as conn:
+        await conn.execute("update orchestrator_turns set tainted_by = %s where id = %s",
+                           (["agent:chaser", "history:sandbox"], first["turn_id"]))
+        await conn.execute("update orchestrator_turns set tainted_by = %s where id = %s",
+                           (["agent:chaser"], second["turn_id"]))
+    url = f"{API}/{chaser['id']}/threads/{first['thread_id']}"
+    assert [t["marked"] for t in (await client.get(url)).json()["turns"]] == [False, False]
+    await sbx.mark_workspace(app.state.pool, chaser["id"], ["email"])
+    assert [t["marked"] for t in (await client.get(url)).json()["turns"]] == [True, False]
+    async with app.state.pool.connection() as conn:
+        await sbx.clear_workspace_marks(conn, chaser["id"])
+    assert [t["marked"] for t in (await client.get(url)).json()["turns"]] == [False, False]
 
 
 async def test_instruction_marks_taint_the_turn(app, signed_in, chaser, skill, fake_claude):

@@ -22,8 +22,11 @@ card's payload is returned as is (_out) for the UI to show as text.
 Release 3.9 Task 8: `pond_agent` (a new agent, a change of one, or a skill attached to an agent or to the orchestrator)
 and `pond_skill` (a new skill or a change of one) are approved by uacc.pond_agents.approve_card /
 uacc.skills.approve_card: nothing is created or changed before; each checks the card's base version, the fields and the
-limits again. Snooze hides a card from Decisions until then; it does not move its 24 h expiry, so a card snoozed past
-expiry comes back expired ("Expired: ask again") and can never be approved.
+limits again.
+Release 3.10 Task 4: `brand_note` (keep a venture's brand note) is approved by uacc.brand.approve_card; an
+agent_message card from ask_for_brand carries payload brand_venture_id, which its task keeps (tasks.brand_venture_id).
+Snooze hides a card from Decisions until then; it does not move its 24 h expiry, so a card snoozed past expiry comes
+back expired ("Expired: ask again") and can never be approved.
 """
 import hashlib
 import logging
@@ -306,6 +309,18 @@ async def _card_venture(conn, p: dict) -> UUID | None:
                                  f"card is for ({name}'s ventures: {ventures.titles(mine)}); nothing was sent") from None
 
 
+def _brand_venture(p: dict) -> UUID | None:
+    """Release 3.10 Task 4: the venture a brand-request card (brand.ask_tool, payload brand_venture_id) asks for; its
+    task keeps it, so reading the reply marks the turn brand:<slug>. A malformed id refuses the card (409)."""
+    raw = (p.get("payload") or {}).get("brand_venture_id")
+    if raw is None:
+        return None
+    try:
+        return UUID(str(raw))
+    except ValueError:
+        raise HTTPException(409, f"This card cannot be read; ask {instance.orchestrator()} for a new one.") from None
+
+
 async def _approve_agent_message(conn, principal: Principal, p: dict, opts: dict) -> dict:
     """The original card: a message to a company's main agent -> task + signed card command + worker job.
     Release 3.7 Task 6: a card of an agent session (round 1, or an outside agent's later round) is approved only while
@@ -326,12 +341,14 @@ async def _approve_agent_message(conn, principal: Principal, p: dict, opts: dict
     # Release 3.1 Task 8: a card the owner made by tagging an agent in Chat is a tracked instruction too (its reply is
     # posted back into the conversation), with no orchestrator thread.
     origin = "orchestrator" if p["thread_id"] or chat_conv else "proposal"
+    brand_venture_id = _brand_venture(p)
     task = await (await conn.execute(
         """insert into tasks (owner_user_id, integration_id, profile_key, goal, title, acceptance,
                               execution_state, verification_status, proposal_id, origin, thread_id,
                               chat_conversation_id, from_chat, outside_sources, venture_id, session_id_ref,
-                              session_round, request_kind)
-           values (%s, %s, %s, %s, %s, '[]', 'queued', 'pending_evidence', %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                              session_round, request_kind, brand_venture_id)
+           values (%s, %s, %s, %s, %s, '[]', 'queued', 'pending_evidence', %s, %s, %s, %s, %s, %s, %s, %s, %s, %s,
+                   %s)
            returning id""",
         (principal.user_id, p["integration_id"], p["profile_key"], p["instructions"][:500], p["title"],
          p["id"], origin, p["thread_id"], chat_conv, bool(p.get("from_chat")) or chat_conv is not None,
@@ -339,7 +356,8 @@ async def _approve_agent_message(conn, principal: Principal, p: dict, opts: dict
          in_session["round"] if in_session else None,
          # final fix: an outside agent's summary card is a 'session_summary' task (session_round null)
          sessions.SUMMARY_KIND if in_session and in_session.get("summary")
-         else sessions.REQUEST_KIND if in_session and in_session["round"] >= 2 else None))).fetchone()
+         else sessions.REQUEST_KIND if in_session and in_session["round"] >= 2 else None,
+         brand_venture_id))).fetchone()
     if chat_conv or (p.get("payload") or {}).get("draft_only") is True:
         # Spec 15.6: the owner's own words from Chat go out with the standing TASK footer (drafts, never sends). Release
         # 3.3: so does a weekly plan's draft-only outside card (weekly.DRAFT_ONLY: the agent prepares a draft only).
@@ -368,7 +386,7 @@ async def _approve_agent_message(conn, principal: Principal, p: dict, opts: dict
     await enqueue(conn, p["integration_id"], "send_message", {"command_id": str(cmd["id"]), "text": text, "sig": sig})
     await audit.record(conn, action="proposal.approve", outcome="dispatched", actor_user_id=principal.user_id,
                        device_id=device_id, integration_id=p["integration_id"], profile_key=p["profile_key"],
-                       target=str(p["id"]), detail={"task_id": str(task["id"]), "title": p["title"],
+                       target=str(p["id"]), detail={"task_id": str(task["id"]),  # never the card's title
                                                     "effect": effect, "batch_id": str(p["batch_id"] or "")})
     # Release 3.1: approved while the agent is busy says so (the card was counted toward the cap when it was made,
     # so only busy applies here): it waits in the queue and goes when the agent is free, never failing silently.
@@ -441,7 +459,8 @@ def register_after_approve(kind: str, fn) -> None:
 
 def register_approver(kind: str, fn: Approver) -> None:
     if kind in NOT_APPROVABLE or kind not in ("email_send", "playbook", "morning_plan", "weekly_plan",
-                                                "calendar_event", "calendar_share", "pond_agent", "pond_skill"):
+                                                "calendar_event", "calendar_share", "pond_agent", "pond_skill",
+                                                "brand_note"):
         raise ValueError(f"cards of kind {kind!r} cannot have an approver")
     APPROVERS[kind] = fn
 

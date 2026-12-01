@@ -388,8 +388,7 @@ async def test_orchestrator_has_no_chat_only_tools(app, signed_in):
     assert not names & agent_tools.CHAT_ONLY_TOOLS and "message_agent" in names
     ctx = _chat_ctx(app, signed_in["user_id"])
     ctx.chat = None
-    assert await agent_tools.call_tool(ctx, "save_document", {"title": "x", "body": "y"}) == {
-        "error": "unknown tool 'save_document'"}
+    assert await agent_tools.call_tool(ctx, "pending_cards", {}) == {"error": "unknown tool 'pending_cards'"}
 
 
 @pytest.mark.parametrize("engine", ["claude", "chatgpt"])

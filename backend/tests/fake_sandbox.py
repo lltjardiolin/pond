@@ -7,7 +7,9 @@ reaches Docker or needs root.
 """
 import asyncio
 import json
+import os
 import shutil
+import socket
 import tempfile
 from pathlib import Path
 
@@ -75,12 +77,29 @@ class FakeSystem:
             self.mounted.discard(argv[-1])
 
 
-def make_env(root: Path, docker: FakeDocker, *, mount: bool = False) -> helper.Env:
-    """A helper `Env` over real folders under `root`, with plenty of free disk (tests set `env.free_bytes`)."""
+STUDIO_IMAGE = "sha256:" + "5" * 64  # Release 3.10 Task 6: the Studio image's id in a studio-enabled helper
+
+
+def make_env(root: Path, docker: FakeDocker, *, mount: bool = False, studio_image: str | None = None) -> helper.Env:
+    """A helper `Env` over real folders under `root`, with plenty of free disk (tests set `env.free_bytes`).
+    `studio_image` set: the Studio is set up (Release 3.10 Task 6)."""
     for sub in ("work", "images", "skills", "locks"):
         (root / sub).mkdir(parents=True, exist_ok=True)
     return helper.Env(root=root, image="sha256:" + "0" * 64, uacc_uid=993, system=FakeSystem(), docker=docker,
-                      free_bytes=lambda: 100 * 2**30, mount=mount, run=root / "run")
+                      free_bytes=lambda: 100 * 2**30, mount=mount, run=root / "run", studio_image=studio_image)
+
+
+def _send_with_fd(fileno: int, line: bytes, fd: int) -> None:
+    """socket.send_fds on (a duplicate of) the transport's own socket, blocking, as the real helper sends."""
+    sock = socket.socket(fileno=os.dup(fileno))
+    sock.setblocking(True)  # shared with the transport's socket (one open file): put back before it is closed
+    try:
+        sent = socket.send_fds(sock, [line], [fd])
+        if sent < len(line):
+            sock.sendall(line[sent:])
+    finally:
+        sock.setblocking(False)
+        sock.close()
 
 
 async def serve(path: Path, env: helper.Env) -> asyncio.AbstractServer:
@@ -95,12 +114,20 @@ async def serve(path: Path, env: helper.Env) -> asyncio.AbstractServer:
                 resp = helper.refusal("bad_request")
             else:
                 resp = await asyncio.to_thread(helper.handle, req, env)
-            writer.write(json.dumps(resp).encode() + b"\n")
-            await writer.drain()
+            fd = resp.pop("_fd", None)
+            if fd is None:
+                writer.write(json.dumps(resp).encode() + b"\n")
+                await writer.drain()
+            else:  # Release 3.10 Task 7: open_file's descriptor goes with the line, as the helper's
+                try:
+                    await asyncio.to_thread(_send_with_fd, writer.get_extra_info("socket").fileno(),
+                                            json.dumps(resp).encode() + b"\n", fd)
+                finally:
+                    os.close(fd)
         finally:
             writer.close()
 
-    return await asyncio.start_unix_server(one, path=str(path), limit=helper.REQUEST_BYTES + 1)
+    return await asyncio.start_unix_server(one, path=str(path), limit=helper.LINE_BYTES_MAX + 1)
 
 
 @pytest.fixture
@@ -110,14 +137,23 @@ async def sandbox(tmp_path, monkeypatch):
     docker = FakeDocker()
     env = make_env(tmp_path / "sandbox", docker)
     sockdir = Path(tempfile.mkdtemp(prefix="pond-sbx-"))  # short: a Unix socket path is at most 107 bytes
-    socket = sockdir / "helper.sock"
-    server = await serve(socket, env)
-    monkeypatch.setattr(uacc_sandbox, "SOCKET", socket)  # Task 5: Pond's client talks to this helper
+    sock_path = sockdir / "helper.sock"
+    server = await serve(sock_path, env)
+    monkeypatch.setattr(uacc_sandbox, "SOCKET", sock_path)  # Task 5: Pond's client talks to this helper
     uacc_sandbox.forget_ready()
     try:
-        yield {"env": env, "docker": docker, "socket": socket}
+        yield {"env": env, "docker": docker, "socket": sock_path}
     finally:
         server.close()
         await server.wait_closed()
         shutil.rmtree(sockdir, ignore_errors=True)
         uacc_sandbox.forget_ready()
+
+
+@pytest.fixture
+async def sandbox_with_studio(sandbox):
+    """Release 3.10 Task 6 (Task 7 reuses it): the fake helper with the Studio set up (its config has a
+    `studio_image`), so `usage` says studio true and `exec` takes the studio profile."""
+    sandbox["env"].studio_image = STUDIO_IMAGE
+    uacc_sandbox.forget_ready()
+    return sandbox

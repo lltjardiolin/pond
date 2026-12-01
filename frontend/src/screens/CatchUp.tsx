@@ -1,18 +1,28 @@
 // Catch me up (spec 14.2): what changed since the owner last looked and what is waiting for them, with ages. Built by the
 // server from stored data (no model call). Email subjects are never shown here: mail is counted, not quoted.
-import type { Catchup, CatchupItem } from "../api";
+import { isUuid, type Catchup, type CatchupItem } from "../api";
 import { Icon } from "../icons";
 import { catchupLeadsLink } from "../leadText";
 import { ageWords, localClock } from "../localtime";
+import { CATCHUP_LINES } from "../studioText";
 
 /** Away this long before the block shows again. */
 export const CATCHUP_AWAY_MS = 30 * 60_000;
 
-interface Line { key: string; text: string; age: number; warn?: boolean; link?: string | null; action?: string; leads?: string | null }
+interface Line {
+  key: string; text: string; age: number; warn?: boolean; link?: string | null; action?: string; leads?: string | null;
+  /** Release 3.10 Task 12: a delivery's line opens the agent's Files tab at it. */
+  files?: string | null;
+}
 
 /** Only the board links the server makes are followed (#agents?item=<task>&n=<n>). */
 const boardLink = (link: CatchupItem["link"]) => (typeof link === "string" && /^#agents\?item=[0-9a-f-]{36}(&n=\d+)?$/i.test(link) ? link : null);
 const leadsLink = catchupLeadsLink;
+/** Release 3.10 Task 12: a delivery's link ({screen: "agents", pond, tab: "files", delivery}) as the page's address. */
+function filesLink(link: CatchupItem["link"]): string | null {
+  if (!link || typeof link !== "object" || link.screen !== "agents" || !isUuid(link.pond)) return null;
+  return `#agents?pond=${link.pond}&tab=files${isUuid(link.delivery) ? `&delivery=${link.delivery}` : ""}`;
+}
 
 const who = (i: CatchupItem) => i.agent || "An agent";
 const LATE_S = 86400;  // waiting a day or more is shown in gold
@@ -26,6 +36,8 @@ function changedLine(i: CatchupItem): string {
     case "tracker_done": return `${who(i)} reports done: ${i.title || "an instruction"}`;
     case "tracker_stuck": return `${who(i)} is stuck on ${i.title || "an instruction"}`;
     case "document": return `New document: ${i.title}`;
+    // Release 3.10 Task 12: the three fixed lines of a delivery (the server says them the same way)
+    case "file_ready": case "file_saved": case "file_wait": return CATCHUP_LINES[i.kind](i.title);
     default: return i.title;
   }
 }
@@ -56,7 +68,8 @@ function mailLine(items: CatchupItem[]): Line | null {
 
 function catchupLines(c: Catchup): { changed: Line[]; waiting: Line[] } {
   const changed = c.changed.filter((i) => i.kind !== "mail_needs_reply")
-    .map((i): Line => ({ key: `${i.kind}:${i.id}:${i.n ?? ""}`, text: changedLine(i), age: i.age_s, link: boardLink(i.link), action: "Board" }));
+    .map((i): Line => ({ key: `${i.kind}:${i.id}:${i.n ?? ""}`, text: changedLine(i), age: i.age_s, link: boardLink(i.link), action: "Board",
+      files: filesLink(i.link) }));
   const waiting = c.waiting.filter((i) => i.kind !== "mail_needs_reply")
     .map((i): Line => ({ key: `${i.kind}:${i.id}:${i.n ?? ""}`, text: waitingLine(i), age: i.age_s, warn: i.age_s >= LATE_S,
       link: boardLink(i.link), action: i.kind === "reported_done" ? "Confirm" : "Board", leads: leadsLink(i) }));
@@ -80,7 +93,8 @@ export function CatchUpBlock({ data, decisions, onTellMore, onDecisions, onClose
       <li key={l.key}><i aria-hidden className={l.warn ? "cu-dot warn" : "cu-dot"} /><span className="grow">{l.text}</span>
         <span className={`cu-age${l.warn ? " warn" : ""}`}>{ageWords(l.age)}</span>
         {l.link && onBoard && <button type="button" className="link strong cu-go" onClick={() => onBoard(l.link)}>{l.action} ›</button>}
-        {l.leads && <button type="button" className="link strong cu-go" onClick={() => { onClose(); location.hash = l.leads!.slice(1); }}>Leads ›</button>}</li>
+        {l.leads && <button type="button" className="link strong cu-go" onClick={() => { onClose(); location.hash = l.leads!.slice(1); }}>Leads ›</button>}
+        {l.files && <button type="button" className="link strong cu-go" onClick={() => { onClose(); location.hash = l.files!.slice(1); }}>Files ›</button>}</li>
     ))}</ul>
   );
   return (

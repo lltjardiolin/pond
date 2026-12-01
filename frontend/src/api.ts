@@ -5,6 +5,7 @@ import { parseSse, SSE_START, type RunEvent } from "./orchStream.ts";
 import type { OrchLink, OrchPanel } from "./orchLinks.ts";
 import type { ChatSession, SessionNoteMeta, SessionStep } from "./sessionText.ts";
 import type { PondStatus } from "./pondText.ts";
+import type { DeliveryStatus, DriveState } from "./studioText.ts";
 
 export type { RunEvent } from "./orchStream.ts";
 
@@ -238,12 +239,25 @@ export interface Task {
   session_id: string | null; session_title: string | null; goal: string; title: string | null; acceptance: string[];
   execution_state: string; verification_status: string; result_excerpt: string | null; native_run_id: string | null;
   created_at: string; updated_at: string; decided_at: string | null; decision_reason: string | null;
+  /** Release 3.10: the files the task's turns handed over (owners only), oldest first. */
+  deliveries?: TaskDelivery[];
+}
+/** Release 3.10: a file a task's turn handed over, on its Tasks row. The title is agent text: plain text only. */
+export interface TaskDelivery {
+  id: string; title: string; kind: string; status: DeliveryStatus; marked: boolean; error: string | null; mine: boolean;
+  can_save: boolean; drive_link?: string;
 }
 
 export interface Notice {
   id: number; kind: string; title: string; body: string;
   /** Connector cards link to the card and its conversation (release 2). */
-  link: { session_id?: string; task_id?: string | null; card_id?: string; thread_id?: string; mail_thread?: string; account_id?: string };
+  link: {
+    session_id?: string; task_id?: string | null; card_id?: string; thread_id?: string; mail_thread?: string; account_id?: string;
+    /** Release 3.10: a file notice opens the agent's Files tab; a saved one carries its Drive link. */
+    screen?: string; pond?: string; tab?: string; delivery?: string; drive_link?: string;
+    /** A failed save a retry cannot fix (no Save it again). */
+    final?: boolean;
+  };
   created_at: string; read_at: string | null;
 }
 
@@ -322,8 +336,11 @@ export interface CatchupItem {
   card_kind?: CardKind; expires_in_s?: number; source?: string; account?: string; vip?: boolean; untrusted?: boolean;
   /** Release 3.1: who set the status, its label, the server's wording ("Atlas reports done: …") and a board link. */
   by?: string | null; label?: TrustLabel; line?: string | null; reason?: string | null;
-  /** A board link ("#agents?item=…"), or (release 3.4, stale_leads) {tab: "leads", stale: 5}. */
-  link?: string | { tab: string; stale?: number } | null;
+  /** A board link ("#agents?item=…"), or (release 3.4, stale_leads) {tab: "leads", stale: 5}, or (release 3.10, a
+   * delivery) {screen: "agents", pond, tab: "files", delivery}. */
+  link?: string | { tab: string; stale?: number; screen?: string; pond?: string; delivery?: string } | null;
+  /** Release 3.10: a delivery's kind and (saved) its Drive link. */
+  file_kind?: string; drive_link?: string;
   nudges?: number; n?: number | null; status?: string;
 }
 export interface Catchup { since: string; now: string; changed: CatchupItem[]; waiting: CatchupItem[] }
@@ -407,6 +424,14 @@ export interface PondAgent {
   /** Owners only from here on. */
   instructions?: string; tools?: string[]; calendar?: boolean; outside_sources?: string[]; change_note?: string | null;
   changed_at?: string; created_at?: string; archived_at?: string | null;
+  /** Release 3.10: outside text reached its files, so its deliveries wait for the tap until they are wiped. */
+  files_marked?: boolean;
+  /** Follow-up 2: its instructions, or skills it runs (by name), came partly from another agent: its files wait for
+   * the tap until the owner saves them as their own. */
+  instructions_from_agents?: boolean; skills_from_agents?: string[];
+  /** Follow-up 3: the mark origins (email, apollo, calendar, sandbox, brand) of its instructions and of each skill
+   * version it runs, for a sandbox agent: its files wait for the tap whatever they hold. */
+  instructions_marked?: string[]; skills_marked?: { name: string; origins: string[] }[];
 }
 export type PondFields = Partial<Pick<PondAgent, "name" | "description" | "instructions" | "model" | "tools">> & {
   skills?: { skill_id: string; pin: number | null }[];
@@ -417,15 +442,32 @@ export interface PondVersion {
   skills: { skill_id: string; pin: number | null }[]; outside_sources: string[]; via: string; change_note: string | null;
   changed_at: string; changed_by_name: string | null;
 }
-export interface PondList { agents: PondAgent[]; limit: { used: number; max: number }; sandbox: { ready: boolean } }
+export interface PondList {
+  agents: PondAgent[]; limit: { used: number; max: number }; sandbox: { ready: boolean };
+  /** Release 3.10, owners only: whether the Studio is set up, and whether Add Studio shows (`words`: why not, if said). */
+  studio?: { ready: boolean; can_add: boolean; words: string | null };
+}
 /** One skill of the library (GET /api/v2/pond/skills): the built-in first (read only, never attached to an agent). */
 export interface PondSkill {
-  id: string; name: string; version: number; description: string; files: string[]; outside_sources: string[];
+  id: string; name: string; version: number | string; description: string; files: string[]; outside_sources: string[];
   archived_at: string | null; changed_at: string | null; builtin: boolean;
+  /** Release 3.10: a skill shipped with Pond (id = its name, read only), with its badge, attribution line, license and
+   * who it is for; `loki_on` whether the viewer's orchestrator has it (null: not an orchestrator skill). */
+  shipped?: boolean; badge?: string; attribution?: string; license?: string; for?: string[]; loki_on?: boolean | null;
+  /** Release 3.10: a database skill whose name a shipped skill now has (it keeps working by its id). */
+  hidden_by_shipped?: boolean;
 }
 /** `set_up` false: no helper at all (NOT_SET_UP); a helper that is there but slow or busy is not ready, set up, with
  * its own words. */
-export interface SandboxStatus { ready: boolean; set_up?: boolean; words: string }
+export interface SandboxStatus { ready: boolean; set_up?: boolean; words: string; /** Release 3.10: the Studio is set up. */ studio?: boolean }
+/** Release 3.10: a file an agent handed over (GET …/deliveries). `title` is agent text: plain text only; the Drive link
+ * and `can_save` only on the viewer's own. */
+export type { DeliveryStatus, DriveState };
+export interface Delivery {
+  id: string; agent_id: string; title: string; kind: string; size: number; status: DeliveryStatus; marked: boolean; path: string;
+  venture_id: string | null; venture: string | null; task_id: string | null; turn_id: string | null; created_at: string;
+  saved_at: string | null; error: string | null; mine: boolean; drive_link: string | null; can_save: boolean;
+}
 /** An entry of an agent's files: names come from the sandbox (outside text), shown as text only. */
 export interface PondFile { name: string; type: "file" | "dir" | "link" | "other"; size: number; modified: string | null }
 export interface PondFiles { path: string; entries: PondFile[]; cut: boolean; usage: { used_bytes: number; cap_bytes: number | null } }
@@ -473,13 +515,33 @@ export const pondApi = {
   stop: (id: string, turnId: string) => api.post<{ stopped: boolean }>(pondPath(id, `/runs/${encodeURIComponent(turnId)}/stop`)),
   threads: (id: string) => api.get<{ data: PondTalkThread[] }>(pondPath(id, "/threads")),
   thread: (id: string, threadId: string) => api.get<PondTalkThreadDetail>(pondPath(id, `/threads/${encodeURIComponent(threadId)}`)),
+  /** Release 3.10: the files the agent handed over (newest 50) and what the viewer's Drive needs. */
+  deliveries: (id: string) => api.get<{ deliveries: Delivery[]; drive: DriveState }>(pondPath(id, "/deliveries")),
+  deliveryDownloadUrl: (deliveryId: string) => `/api/v2/pond/deliveries/${encodeURIComponent(deliveryId)}/download`,
+  /** A PDF or MP4 of the agent's files, inline. */
+  previewUrl: (id: string, path: string, delivery?: string) =>
+    pondPath(id, `/files/preview${pathQuery(path)}${delivery ? `&delivery=${encodeURIComponent(delivery)}` : ""}`),
+  /** Final review I1: the preview read inside the app (its cookie), as a Blob for a blob: frame. A home-screen app's
+   *  new tab is a browser sheet without the app's sign-in, so the PDF never opens in a tab of its own. A refusal
+   *  throws an ApiError (its words through errorText), as every call does. */
+  previewBlob: async (id: string, path: string, delivery?: string): Promise<Blob> => {
+    const url = pondApi.previewUrl(id, path, delivery);
+    const resp = await fetch(url, { method: "GET", credentials: "same-origin", cache: "no-store" });
+    if (!resp.ok) throw failure(resp.status, await resp.json().catch(() => ({})), url);
+    return resp.blob();
+  },
+  /** Save to Google Drive (the tap, or Save it again): 202 {status: "saving"}; 409 in plain words. */
+  saveDelivery: (deliveryId: string) => api.post<{ status: string }>(`/api/v2/pond/deliveries/${encodeURIComponent(deliveryId)}/save`),
+  /** Add Studio (one tap, no card): the Studio agent. */
+  addStudio: () => api.post<{ agent: PondAgent }>("/api/v2/pond/studio"),
 };
 
 /** Release 3.9 Task 10: a skill in full (GET /api/v2/pond/skills/{id}): its steps and files with their text. */
 export interface PondSkillFile { path: string; text: string }
 export interface PondSkillFull {
-  id: string; name: string; version: number; description: string; body: string; files: PondSkillFile[];
+  id: string; name: string; version: number | string; description: string; body: string; files: PondSkillFile[];
   outside_sources: string[]; archived_at: string | null; change_note: string | null; changed_at: string | null; builtin: boolean;
+  shipped?: boolean; badge?: string; attribution?: string; license?: string; for?: string[];
 }
 export interface PondSkillFields { name: string; description: string; body: string; files: PondSkillFile[] }
 export interface PondSkillVersion {
@@ -488,8 +550,8 @@ export interface PondSkillVersion {
 }
 /** One of the orchestrator's skills (GET /api/v2/pond/orchestrator/skills): build-an-agent first (always on), then the attached ones. */
 export interface OrchSkill {
-  skill_id: string; name: string | null; version: number | null; pin: number | null; description: string; missing: boolean;
-  builtin: boolean;
+  skill_id: string; name: string | null; version: number | string | null; pin: number | null; description: string; missing: boolean;
+  builtin: boolean; shipped?: boolean;
 }
 /** A SKILL.md or a skill's .zip read in (POST /skills/import): its fields, and what saving them would refuse. */
 export interface SkillImport { skill: PondSkillFields; problem: string | null }
@@ -510,6 +572,9 @@ export const skillsApi = {
   importFile: (file: File) => upload<SkillImport>("/api/v2/pond/skills/import", file).done,
   orch: () => api.get<{ skills: OrchSkill[] }>("/api/v2/pond/orchestrator/skills"),
   setOrch: (skills: { skill_id: string; pin: number | null }[]) => api.put<{ skills: OrchSkill[] }>("/api/v2/pond/orchestrator/skills", { skills }),
+  /** Release 3.10: switch a skill shipped with Pond on or off for this owner's orchestrator (build-an-agent is always on). */
+  setOrchShipped: (name: string, on: boolean) =>
+    api.put<{ ok: true }>(`/api/v2/pond/orchestrator/skills/shipped/${encodeURIComponent(name)}`, { on }),
 };
 
 /** Release 3.9 Task 10: approve or dismiss a card by its id and one-time nonce (the New agent sheet's Create). */
@@ -929,6 +994,9 @@ export type { CalEvent, CalStatus } from "./calendarText.ts";
 export interface CalendarStatus {
   app_configured: boolean; connected: boolean; status: "ok" | "reconnect" | null; google_email: string | null;
   calendars: string[]; last_synced_at: string | null; redirect_uri: string; can_configure: boolean; client_id_hint: string | null;
+  /** Release 3.10: owners only (a member's status has no `drive`). `status` is the connection's, null when Drive was
+   * never granted. */
+  drive?: { connected: boolean; status: "ok" | "reconnect" | null };
 }
 export interface CalendarEvents { events: CalEvent[]; status: CalStatus; last_synced_at?: string | null }
 export interface CalendarAdded { ok: true; existing: boolean; event: CalEvent & { google_id: string } }
@@ -944,7 +1012,7 @@ export const calendarApi = {
     api.put<{ ok: true; client_id_hint: string; reconnect_all: number; message?: string }>(`${CAL}/google/app`,
       { client_id, client_secret }),
   /** Google's consent URL; the browser goes there and comes back to #calendar?connected=1 or ?calendar_error=<code>. */
-  connect: () => api.post<{ url: string }>(`${CAL}/google/connect`),
+  connect: (drive = false) => api.post<{ url: string }>(`${CAL}/google/connect`, drive ? { drive: true } : undefined),
   disconnect: () => api.del<{ ok: true; disconnected: boolean }>(`${CAL}/connection`),
   events: (from: string, days: number) =>
     api.get<CalendarEvents>(`${CAL}/events?from=${encodeURIComponent(from)}&days=${Math.max(1, Math.min(42, Math.round(days)))}`),
@@ -956,4 +1024,22 @@ export const calendarApi = {
   setAgent: (a: { integration_id: string; profile_key: string }, access: "off" | "read", confirm = false) =>
     api.put<{ access: string; name: string }>(`${CAL}/agents/${encodeURIComponent(a.integration_id)}/${encodeURIComponent(a.profile_key)}`,
       { access, confirm }),
+};
+
+// --- Release 3.10: a venture's brand note and logo (Settings → Ventures → <venture> → Brand, owners only) ----------
+/** GET/PUT /api/v2/ventures/{id}/brand. `written_by` is the owner name setting or the agent's name (null with no note);
+ * `outside`: the note came from an agent (a card) and marks what is made from it; `agent`: the venture's main agent
+ * now. */
+export interface BrandNote {
+  text: string; written_by: string | null; outside: boolean; updated_at: string | null; stale: boolean; agent: string | null;
+  logo: { size: number; mime: string } | null;
+}
+const brandPath = (id: string, rest = "") => `/api/v2/ventures/${encodeURIComponent(id)}/brand${rest}`;
+export const brandApi = {
+  get: (ventureId: string) => api.get<BrandNote>(brandPath(ventureId)),
+  /** The owner's own words: saved directly, no card; it clears an agent's outside mark. */
+  save: (ventureId: string, text: string) => api.put<BrandNote>(brandPath(ventureId), { text }),
+  logoUrl: (ventureId: string) => brandPath(ventureId, "/logo"),
+  uploadLogo: (ventureId: string, file: File) => upload<{ logo: { size: number; mime: string } }>(brandPath(ventureId, "/logo"), file).done,
+  removeLogo: (ventureId: string) => api.del<{ logo: null }>(brandPath(ventureId, "/logo")),
 };

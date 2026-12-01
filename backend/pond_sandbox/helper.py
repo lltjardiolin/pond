@@ -2,9 +2,11 @@
 
 Installed as /usr/local/lib/pond-sandbox/helper.py and run under socket activation (`Accept=yes`): one process per
 connection, the connection on fd 0. Pond (the `uacc` user) sends one JSON object on one line; the helper answers one
-JSON line. Only these operations exist: ensure, exec, read, write, list, delete_path, sync_skills, wipe, usage.
+JSON line. Only these operations exist: ensure, exec, read, write, list, delete_path, sync_skills, wipe, usage,
+open_file (Release 3.10: the answer line carries the file's read-only descriptor, SCM_RIGHTS, never its bytes).
 `helper.py --reap` (run by a timer) only removes the containers a killed helper left behind.
-A request cannot name an image, a mount, a user, a network or any Docker option: `docker_argv` is fixed.
+A request cannot name an image, a mount, a user, a network or any Docker option: `docker_argv` is fixed. (Release 3.10:
+exec's optional `profile`, "default" or "studio", picks one of its two fixed forms; the images come from the config.)
 
 Each agent's files live on their own 500 MB ext4 image, loop-mounted nosuid,nodev at /srv/pond-sandbox/work/<uuid>
 and bind-mounted at /workspace in a container with no network, no capabilities and a read-only root. Paths the app
@@ -18,6 +20,7 @@ import base64
 import binascii
 import errno
 import fcntl
+import hashlib
 import json
 import os
 import re
@@ -36,21 +39,43 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 ROOT = Path("/srv/pond-sandbox")  # work/, images/, skills/, locks/
-CONFIG = Path("/etc/pond-sandbox/config.json")  # {"image": "sha256:...", "uacc_uid": 993}
+CONFIG = Path("/etc/pond-sandbox/config.json")  # {"image": "sha256:...", "uacc_uid": 993, "studio_image"?: ...}
 RUN = Path("/run/pond-sandbox")  # the exec slots' lock files
 
 WORKSPACE_BYTES = 500 * 2**20
+SKILL_FILES_MAX = 200  # files per skill, SKILL.md included (Release 3.10: shipped skills carry more)
+# Release 3.10 Task 4: only this skill's files may be binary ({"path", "data_b64"}: a venture's logo), each this big at
+# most; every other skill's files are text
+BINARY_SKILL = "venture-brand"
+SKILL_BINARY_BYTES = 2 * 2**20
+LOGO_TOO_BIG = "The logo is at most 2 MB."
+# Release 3.10 Task 6: a sync carries at most one logo per venture folder (20), so at most 40 MB of logos; that is
+# about 53 MB in base64, over REQUEST_BYTES. So a sync_skills line may be up to LINE_BYTES_MAX; every other op stays
+# at REQUEST_BYTES (parse_request).
+SKILL_BINARY_FILES_MAX = 20
+LOGOS_TOO_MANY = "A sync carries at most 20 logos (one per venture)."
 TOTAL_BYTES = 3 * 2**30
 FREE_MIN_BYTES = 2 * 2**30
 EXEC_TIMEOUT_MAX = 120
 OUTPUT_BYTES = 64 * 1024
 FILE_BYTES = 25 * 2**20
+OPEN_BYTES = 200 * 2**20  # Release 3.10: open_file hands over a file of at most this size (a deck, a PDF, a video)
+OPEN_TOO_BIG = "That file is too big (200 MB at most)."
 REQUEST_BYTES = 40 * 2**20
+LINE_BYTES_MAX = 64 * 2**20  # sync_skills only: 20 logos of 2 MB in base64 (53.4 MB) plus the skills' text
 LIST_MAX = 1000
 COMMAND_CHARS = 8000
 EXEC_SLOTS = 2
 SLOT_WAIT_S = 30
 SANDBOX_UID = 10001
+# Release 3.10 Task 6: the image a command runs in is picked by a profile, never named by a request. "studio" runs the
+# Studio image (config `studio_image`) with more memory, CPU and processes; everything else is the default's.
+PROFILES = ("default", "studio")
+STUDIO_NOT_SET_UP = "The Studio is not set up yet."
+STUDIO_ENV = ("PATH=/opt/studio/py/bin:/usr/local/bin:/usr/bin:/bin", "HOME=/workspace", "LANG=C.UTF-8",
+              "TMPDIR=/workspace/.tmp", "NODE_PATH=/opt/studio/node_modules",
+              "PYTHONPATH=/opt/studio/py/lib/python3.11/site-packages")
+STUDIO_PREFIX = "mkdir -p /workspace/.tmp && "  # TMPDIR exists before the agent's command runs
 
 PATH_CHARS = 1024
 KILL_TIMEOUT_S = 30  # one `docker rm -f` / `docker inspect` / `docker ps`
@@ -77,7 +102,7 @@ WORDS = {
 # op -> (required keys, optional keys), besides "op" itself. Any other key is refused.
 OPS: dict[str, tuple[frozenset[str], frozenset[str]]] = {
     "ensure": (frozenset({"agent"}), frozenset()),
-    "exec": (frozenset({"agent", "command", "timeout"}), frozenset()),
+    "exec": (frozenset({"agent", "command", "timeout"}), frozenset({"profile"})),
     "read": (frozenset({"agent", "path"}), frozenset()),
     "write": (frozenset({"agent", "path", "data_b64"}), frozenset()),
     "list": (frozenset({"agent"}), frozenset({"path"})),
@@ -85,6 +110,7 @@ OPS: dict[str, tuple[frozenset[str], frozenset[str]]] = {
     "sync_skills": (frozenset({"agent", "skills"}), frozenset()),
     "wipe": (frozenset({"agent"}), frozenset()),
     "usage": (frozenset(), frozenset({"agent"})),
+    "open_file": (frozenset({"agent", "path"}), frozenset()),
 }
 
 _UUID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", re.ASCII)
@@ -118,6 +144,7 @@ class Env:
     free_bytes: Callable[[], int]
     mount: bool = True  # False in tests: plain folders, no image
     run: Path = RUN
+    studio_image: str | None = None  # Release 3.10: the Studio image's local id; None: the Studio is not set up
 
 
 # --- agents and their folders ----------------------------------------------------------------------------------------
@@ -421,17 +448,34 @@ def op_ensure(env: Env, agent: str) -> dict:
     return {"created": created}
 
 
-def docker_argv(env: Env, agent: str, name: str, command: str) -> list[str]:
+def check_profile(env: Env, profile) -> str:
+    """"default" or "studio"; anything else is bad_request, and "studio" without a Studio image says so."""
+    if not isinstance(profile, str) or profile not in PROFILES:
+        raise Refused("bad_request")
+    if profile == "studio" and env.studio_image is None:
+        raise Refused("bad_request", STUDIO_NOT_SET_UP)
+    return profile
+
+
+def docker_argv(env: Env, agent: str, name: str, command: str, profile: str = "default") -> list[str]:
+    """The one `docker run` per profile. The studio one differs from the default only in its memory, CPU, process
+    and /tmp limits, an added --shm-size, its image, its environment and the TMPDIR mkdir before the command."""
     root = env.root
+    studio = check_profile(env, profile) == "studio"
+    tmp = "512m" if studio else "64m"
+    pids, memory, cpus = ("1024", "3g", "2") if studio else ("256", "1g", "1")
+    shm = ["--shm-size", "256m"] if studio else []
+    environment = STUDIO_ENV if studio else ("PATH=/usr/local/bin:/usr/bin:/bin", "HOME=/workspace", "LANG=C.UTF-8")
+    image = env.studio_image if studio else env.image
     return ["docker", "run", "--rm", "--name", name, "--pull", "never", "--network", "none", "--read-only",
-            "--tmpfs", "/tmp:rw,nosuid,nodev,size=64m",
+            "--tmpfs", f"/tmp:rw,nosuid,nodev,size={tmp}",
             "--mount", f"type=bind,source={root}/work/{agent},target=/workspace",
             "--mount", f"type=bind,source={root}/skills/{agent},target=/skills,readonly",
             "--workdir", "/workspace", "--user", f"{SANDBOX_UID}:{SANDBOX_UID}", "--cap-drop", "ALL",
-            "--security-opt", "no-new-privileges", "--pids-limit", "256", "--memory", "1g", "--memory-swap", "1g",
-            "--cpus", "1", "--ulimit", "nofile=1024:1024", "--init", "--log-driver", "none",
-            "--hostname", "pond-sandbox", "--env", "PATH=/usr/local/bin:/usr/bin:/bin", "--env", "HOME=/workspace",
-            "--env", "LANG=C.UTF-8", env.image, "/bin/sh", "-c", command]
+            "--security-opt", "no-new-privileges", "--pids-limit", pids, "--memory", memory, "--memory-swap", memory,
+            *shm, "--cpus", cpus, "--ulimit", "nofile=1024:1024", "--init", "--log-driver", "none",
+            "--hostname", "pond-sandbox", *(a for e in environment for a in ("--env", e)),
+            image, "/bin/sh", "-c", (STUDIO_PREFIX + command) if studio else command]
 
 
 def _docker(env: Env, argv: list[str], timeout: float = KILL_TIMEOUT_S) -> tuple[int, bytes]:
@@ -496,11 +540,12 @@ def reap_stale(env: Env, own_slot: int | None = None) -> bool:
     return ok
 
 
-def op_exec(env: Env, agent: str, command, timeout) -> dict:
+def op_exec(env: Env, agent: str, command, timeout, profile="default") -> dict:
     if not isinstance(command, str) or not 1 <= len(command) <= COMMAND_CHARS or "\x00" in command:
         raise Refused("bad_request")
     if isinstance(timeout, bool) or not isinstance(timeout, int | float) or not 1 <= timeout <= EXEC_TIMEOUT_MAX:
         raise Refused("bad_request")
+    profile = check_profile(env, profile)  # studio commands share the same two slots and the same 120 s
     _check_caps(env, agent)  # refuse at once, before waiting for a slot
     with _Slot(env) as slot, _agent_lock(env, agent, exclusive=False):
         if not known(env, agent):  # wiped while waiting
@@ -514,7 +559,7 @@ def op_exec(env: Env, agent: str, command, timeout) -> dict:
         slot.name_container(name)
         started = time.monotonic()
         try:
-            code, out, timed_out = env.docker(docker_argv(env, agent, name, command), float(timeout))
+            code, out, timed_out = env.docker(docker_argv(env, agent, name, command, profile), float(timeout))
         except Exception:
             if not remove_container(env, name):
                 _alarm("exec", agent, "container_left")
@@ -568,6 +613,52 @@ def op_read(env: Env, agent: str, path) -> dict:
         os.close(dfd)
     data = b"".join(chunks)
     return {"data_b64": base64.b64encode(data).decode("ascii"), "size": len(data)}
+
+
+def op_open_file(env: Env, agent: str, path) -> dict:
+    """Release 3.10: the file resolved as op_read does (one folder at a time, O_NOFOLLOW; a link,
+    a folder, a FIFO or a device refused), opened read-only and hashed through that descriptor, which is then
+    rewound and handed over: {"size", "sha256", "_fd"}. serve_connection sends `_fd` with the answer line and closes
+    its copy; it is never written to the journal or the line. Refused beyond OPEN_BYTES (also a file that grows past
+    it while it is hashed)."""
+    dfd, name = resolve(env, agent, path)
+    try:
+        if name == ".":
+            raise Refused("not_file")
+        st = _lstat(dfd, name)
+        if st is None:
+            raise Refused("not_found")
+        if stat.S_ISLNK(st.st_mode):
+            raise Refused("link")
+        if not stat.S_ISREG(st.st_mode):  # never opened: a FIFO would block, a device would read the host
+            raise Refused("not_file")
+        try:
+            fd = os.open(name, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW | os.O_NOCTTY | os.O_CLOEXEC, dir_fd=dfd)
+        except FileNotFoundError:
+            raise Refused("not_found") from None
+        except OSError as e:
+            if e.errno == errno.ELOOP:
+                raise Refused("link") from None
+            raise
+    finally:
+        os.close(dfd)
+    try:
+        st = os.fstat(fd)  # what was opened, not what the name was a moment ago
+        if not stat.S_ISREG(st.st_mode):
+            raise Refused("not_file")
+        if st.st_size > OPEN_BYTES:
+            raise Refused("too_big", OPEN_TOO_BIG)
+        digest, size = hashlib.sha256(), 0
+        while chunk := os.read(fd, 1 << 20):
+            size += len(chunk)
+            if size > OPEN_BYTES:
+                raise Refused("too_big", OPEN_TOO_BIG)
+            digest.update(chunk)
+        os.lseek(fd, 0, os.SEEK_SET)
+    except BaseException:
+        os.close(fd)
+        raise
+    return {"size": size, "sha256": digest.hexdigest(), "_fd": fd}
 
 
 def op_write(env: Env, agent: str, path, data_b64) -> dict:
@@ -751,10 +842,25 @@ def _check_skill_path(raw) -> list[str]:
     return parts
 
 
+def _skill_binary(data_b64) -> bytes:
+    """Release 3.10 Task 4: a venture's logo under the venture-brand skill, decoded; at most SKILL_BINARY_BYTES."""
+    if not isinstance(data_b64, str):
+        raise Refused("bad_request")
+    if len(data_b64) > (SKILL_BINARY_BYTES + 2) // 3 * 4:
+        raise Refused("too_big", LOGO_TOO_BIG)
+    try:
+        data = base64.b64decode(data_b64, validate=True)
+    except (binascii.Error, ValueError):
+        raise Refused("bad_request") from None
+    if len(data) > SKILL_BINARY_BYTES:
+        raise Refused("too_big", LOGO_TOO_BIG)
+    return data
+
+
 def _check_skills(skills) -> list[tuple[str, list[tuple[list[str], bytes]]]]:
     if not isinstance(skills, list) or len(skills) > 100:
         raise Refused("bad_request")
-    out, names = [], set()
+    out, names, binaries = [], set(), 0
     for sk in skills:
         if not isinstance(sk, dict) or set(sk) != {"name", "files"}:
             raise Refused("bad_request")
@@ -762,16 +868,23 @@ def _check_skills(skills) -> list[tuple[str, list[tuple[list[str], bytes]]]]:
         if not isinstance(name, str) or len(name) > 64 or not _SKILL_NAME.fullmatch(name) or name in names:
             raise Refused("bad_request")
         names.add(name)
-        if not isinstance(files, list) or len(files) > 50:
+        if not isinstance(files, list) or len(files) > SKILL_FILES_MAX:
             raise Refused("bad_request")
         checked, paths = [], set()
         for f in files:
-            if not isinstance(f, dict) or set(f) != {"path", "text"} or not isinstance(f["text"], str):
+            binary = name == BINARY_SKILL and isinstance(f, dict) and set(f) == {"path", "data_b64"}
+            if not binary and (not isinstance(f, dict) or set(f) != {"path", "text"} or not isinstance(f["text"], str)):
                 raise Refused("bad_request")
             parts = _check_skill_path(f["path"])
             if f["path"] in paths:
                 raise Refused("bad_request")
             paths.add(f["path"])
+            if binary:
+                binaries += 1
+                if binaries > SKILL_BINARY_FILES_MAX:  # so a sync's logos are at most 20 x 2 MB
+                    raise Refused("too_big", LOGOS_TOO_MANY)
+                checked.append((parts, _skill_binary(f["data_b64"])))
+                continue
             try:
                 checked.append((parts, f["text"].encode("utf-8")))
             except UnicodeEncodeError:
@@ -865,6 +978,7 @@ def op_wipe(env: Env, agent: str) -> dict:
 def op_usage(env: Env, agent: str | None = None) -> dict:
     agents = {a: workspace_used(env, a) for a in _agents(env)}
     out = {"total_bytes": total_used(env), "free_bytes": env.free_bytes(), "agents": agents,
+           "studio": env.studio_image is not None,
            "caps": {"workspace_bytes": WORKSPACE_BYTES, "total_bytes": TOTAL_BYTES, "free_min_bytes": FREE_MIN_BYTES,
                     "exec_timeout_max": EXEC_TIMEOUT_MAX, "output_bytes": OUTPUT_BYTES, "file_bytes": FILE_BYTES}}
     if agent is not None:
@@ -873,8 +987,9 @@ def op_usage(env: Env, agent: str | None = None) -> dict:
 
 
 _HANDLERS = {"ensure": op_ensure, "exec": op_exec, "read": op_read, "write": op_write, "list": op_list,
-             "delete_path": op_delete_path, "sync_skills": op_sync_skills, "wipe": op_wipe, "usage": op_usage}
-_REMOUNT = frozenset({"exec", "read", "write", "list", "delete_path", "sync_skills"})
+             "delete_path": op_delete_path, "sync_skills": op_sync_skills, "wipe": op_wipe, "usage": op_usage,
+             "open_file": op_open_file}
+_REMOUNT = frozenset({"exec", "read", "write", "list", "delete_path", "sync_skills", "open_file"})
 
 
 def _log(op, agent, outcome: str, seconds: float, command_chars) -> None:
@@ -891,7 +1006,8 @@ def _alarm(op: str, agent: str | None, what: str) -> None:
 
 
 def handle(req: dict, env: Env) -> dict:
-    """One request -> one answer. Never raises."""
+    """One request -> one answer. Never raises. An open_file answer holds the open descriptor under "_fd": the
+    caller (serve_connection, or the tests' fake) sends and closes it; it is never logged."""
     started = time.monotonic()
     op = req.get("op") if isinstance(req, dict) else None
     agent = None
@@ -965,12 +1081,16 @@ def load_env() -> Env:
         raise ValueError("config image must be a local image id sha256:<64 hex>")
     if isinstance(uid, bool) or not isinstance(uid, int):
         raise ValueError("config uacc_uid must be an integer")
+    studio = cfg.get("studio_image")  # optional: install.sh writes it only when pond-studio:3.10.0 was built
+    if "studio_image" in cfg and (not isinstance(studio, str) or not re.fullmatch(r"sha256:[0-9a-f]{64}", studio)):
+        raise ValueError("config studio_image must be a local image id sha256:<64 hex>")
     return Env(root=ROOT, image=image, uacc_uid=uid, system=run_system, docker=run_docker,
-               free_bytes=lambda: shutil.disk_usage(ROOT).free)
+               free_bytes=lambda: shutil.disk_usage(ROOT).free, studio_image=studio)
 
 
 def _read_line(conn: socket.socket) -> bytes | None:
-    """The request line, or None when it is longer than REQUEST_BYTES or not all there within READ_TIMEOUT_S."""
+    """The request line, or None when it is longer than LINE_BYTES_MAX or not all there within READ_TIMEOUT_S
+    (parse_request then holds every op but sync_skills to REQUEST_BYTES)."""
     deadline = time.monotonic() + READ_TIMEOUT_S
     buf = bytearray()
     while b"\n" not in buf:
@@ -985,23 +1105,29 @@ def _read_line(conn: socket.socket) -> bytes | None:
         if not chunk:
             break
         buf.extend(chunk)
-        if len(buf) > REQUEST_BYTES + 1:
+        if len(buf) > LINE_BYTES_MAX + 1:
             return None
     line, sep, _ = bytes(buf).partition(b"\n")
-    if not sep or len(line) > REQUEST_BYTES:
+    if not sep or len(line) > LINE_BYTES_MAX:
         return None
     return line
 
 
 def parse_request(line: bytes | None) -> dict | None:
-    """The request object, or None for anything that is not one JSON object (also one nested too deep to parse)."""
-    if line is None:
+    """The request object, or None for anything that is not one JSON object (also one nested too deep to parse), and
+    for a line over REQUEST_BYTES that is not a sync_skills (only a brand sync's logos need more, up to
+    LINE_BYTES_MAX)."""
+    if line is None or len(line) > LINE_BYTES_MAX:
         return None
     try:
         req = json.loads(line)
     except (ValueError, RecursionError):
         return None
-    return req if isinstance(req, dict) else None
+    if not isinstance(req, dict):
+        return None
+    if len(line) > REQUEST_BYTES and req.get("op") != "sync_skills":
+        return None
+    return req
 
 
 def serve_connection(conn: socket.socket, env: Env) -> None:
@@ -1020,8 +1146,19 @@ def serve_connection(conn: socket.socket, env: Env) -> None:
         else:
             conn.settimeout(None)
             resp = handle(req, env)
-    conn.settimeout(READ_TIMEOUT_S)
-    conn.sendall(json.dumps(resp).encode() + b"\n")
+    fd = resp.pop("_fd", None)  # open_file: the descriptor goes with the line (SCM_RIGHTS), never in it
+    try:
+        conn.settimeout(READ_TIMEOUT_S)
+        line = json.dumps(resp).encode() + b"\n"
+        if fd is None:
+            conn.sendall(line)
+        else:
+            sent = socket.send_fds(conn, [line], [fd])
+            if sent < len(line):
+                conn.sendall(line[sent:])
+    finally:
+        if fd is not None:
+            os.close(fd)
 
 
 def reap_only(env: Env) -> int:

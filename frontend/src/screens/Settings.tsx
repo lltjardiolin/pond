@@ -25,6 +25,7 @@ import SkillSettings from "./SkillSettings";
 import { ConfirmDialog } from "../ConfirmDialog";
 import { hasUnsaved, leaveWords, setLeaveGuard } from "../leaveGuard";
 import { NEW_WORDS } from "../pondText";
+import { GOOGLE_LABEL, GOOGLE_LEAD } from "../studioText";
 
 const APPEARANCES: { id: Appearance; label: string }[] = [
   { id: "device", label: "Follow device" }, { id: "dark", label: "Dark" }, { id: "light", label: "Light" },
@@ -565,7 +566,8 @@ const SECTIONS: { id: SettingsSection; label: string; lead: string }[] = [
   { id: "connections", label: "Connections", lead: "Connections: apps that reach Pond from outside, and outside services Pond reads from." },
   { id: "chat", label: "Chat", lead: "Claude and ChatGPT for the Chat tab. Both use your own sign-ins and can only read." },
   { id: "notifications", label: "Notifications", lead: "Pushes to this phone for things waiting for you. Never mail text, contact names or amounts." },
-  { id: "calendar", label: "Calendar", lead: "Your Google Calendar: what Pond shows, and which agents may see it. Nothing is added without your tap." },
+  // Release 3.10: Settings → Google (the id stays "calendar", so old #settings?section=calendar links keep working)
+  { id: "calendar", label: GOOGLE_LABEL, lead: GOOGLE_LEAD },
   { id: "email", label: "Email", get lead() { return `Mail accounts ${orchName()} can read and draft from. Nothing is sent without your tap. Each person adds their own.`; } },
   { id: "automations", label: "Automations", get lead() { return `Runs ${orchName()} does on its own, local time. Anything that leaves the company still waits for your tap.`; } },
   { id: "skills", label: "Skills", get lead() { return NEW_WORDS.skillsLead; } },

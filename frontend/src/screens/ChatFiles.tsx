@@ -102,13 +102,13 @@ export function FileMenu({ a, anchor, busy, note, onClose, ...act }: {
       </div>
       {text && item("doc", "Open text", "See exactly what Claude and ChatGPT read", () => act.onText(a))}
       {a.removed ? <p className="small muted att-menu-note">The original was removed. The text Claude and ChatGPT read stays in this conversation.</p>
-        : item("download", isImage(a.kind) ? "Open image" : "Download original", "The file as you sent it", () => act.onDownload(a))}
+        : item("download", isImage(a.kind) ? "Open picture" : "Download original", "The file as you sent it", () => act.onDownload(a))}
       {text && item("saveDoc", "Save to Documents", `Makes an untrusted document ${orchName()} can read`, () => act.onSave(a))}
       {text && item("quote", "Quote", "Puts it in your message, marked as read from Chat", () => act.onQuote(a))}
       {!a.removed && item("trash", "Remove file", "Deletes the original now. The text the engines read stays.", () => act.onRemove(a), { danger: true })}
       {note}
       <p className="meta att-menu-foot">
-        {isImage(a.kind) ? "Claude and ChatGPT see an image only with the message it came with. Attach it again to show it again."
+        {isImage(a.kind) ? "Claude and ChatGPT see a picture only with the message it came with. Attach it again to show it again."
           : "Saved copies are marked untrusted. Remove keeps the text the engines read."}
       </p>
       <button type="button" className="big att-menu-cancel narrow-only-flex" onClick={onClose}>Cancel</button>

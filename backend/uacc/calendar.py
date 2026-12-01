@@ -73,7 +73,7 @@ def _tz_name(minutes: int) -> str | None:
 
 
 TZ_NAME = _tz_name(instance.get().utc_offset_minutes)
-NOT_CONNECTED = "Google Calendar is not connected. Connect it in Settings → Calendar."
+NOT_CONNECTED = "Google Calendar is not connected. Connect it in Settings → Google."
 _EVENT_ID = re.compile(r"[a-v0-9]{5,1024}")  # Google's rule for a client-chosen event id (base32hex)
 _EMAIL = re.compile(r"[^@\s<>,;:\"'()\[\]\\]+@[^@\s<>,;:\"'()\[\]\\]+\.[^@\s<>,;:\"'()\[\]\\]+")
 # a "<" starting a complete tag (open, self-closing, close), a comment or a doctype; any other "<" is text

@@ -23,25 +23,6 @@ def temp_master(tmp_path, monkeypatch):
     vault.init_master()
 
 
-@pytest.fixture
-def engines(monkeypatch):
-    """Orchestrator's model stubbed per model name: `script[model]` is a function (ctx) -> TurnResult that may raise.
-    `calls` lists (model, api_key, the ctx's steps and taint as the attempt started)."""
-    calls, script = [], {}
-
-    async def build_evidence(*a, **kw):
-        return orchestrator.Evidence()
-
-    async def run_turn(provider, api_key, ctx, history, prompt, **kw):
-        calls.append({"model": provider["model"], "api_key": api_key, "steps": [dict(s) for s in ctx.steps],
-                      "taint": list(ctx.tainted_by), "prompt": prompt, "history": history})
-        return await script[provider["model"]](ctx)
-
-    monkeypatch.setattr(orchestrator, "build_evidence", build_evidence)
-    monkeypatch.setattr(agent_loop, "run_turn", run_turn)
-    return {"calls": calls, "script": script}
-
-
 def _fails(message: str, usage: dict | None = None, before=None):
     async def run(ctx):
         if before:
